@@ -1,0 +1,45 @@
+name: Hardware report
+description: Tell us how bloodrgb does with your light, working or not
+title: "Hardware: "
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Exact model and id (VID:PID, on the Devices page). One device per report; delete the others.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: bloodrgb version
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Works
+        - Works partly
+        - Does nothing
+        - Made something worse (flicker, freeze, stuck device)
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What you saw
+      description: Wrong colours, dark LEDs, how long it ran, other RGB programs that were open.
+    validations:
+      required: true
+  - type: input
+    id: code
+    attributes:
+      label: Proof code (only to have it listed as tested)
+      description: "The commit of your build, used with: bloodrgb prove --plugin NAME --code COMMIT"
+  - type: textarea
+    id: video
+    attributes:
+      label: Video (only to have it listed as tested)
+      description: Drag in a video of the device showing the colours of `bloodrgb prove`. Keep yourself and private things out of it.

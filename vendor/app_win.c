@@ -6,6 +6,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <shobjidl.h>
+#include <shellapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -248,4 +249,87 @@ int32_t app_pick_poll(uint8_t *out, size_t cap) {
     int32_t n = g_picked[0] ? app_to_utf8(g_picked, out, cap) : 0;
     InterlockedExchange(&g_pick, PICK_IDLE);
     return n < 0 ? 0 : n;
+}
+
+// ---------------------------------------------------------------- unfinished starts
+
+static wchar_t g_guard_path[APP_PATH_CAP];
+static int g_guard_armed;
+static SRWLOCK g_guard_lock = SRWLOCK_INIT;
+
+static int app_guard_read(void) {
+    char c = '0';
+    DWORD n = 0;
+    HANDLE f = CreateFileW(g_guard_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    if (!ReadFile(f, &c, 1, &n, NULL) || n != 1) c = '0';
+    CloseHandle(f);
+    return c >= '0' && c <= '9' ? c - '0' : 0;
+}
+
+// Written through to the disk: the next thing to happen may be a frozen computer.
+static int app_guard_write(int count) {
+    char c = (char)('0' + (count > 9 ? 9 : count));
+    DWORD n = 0;
+    HANDLE f = CreateFileW(g_guard_path, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_FLAG_WRITE_THROUGH, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    int ok = WriteFile(f, &c, 1, &n, NULL) && n == 1 && FlushFileBuffers(f);
+    CloseHandle(f);
+    return ok;
+}
+
+// This start went well: nothing to count. Does nothing while hardware is off.
+int32_t app_guard_end(void) {
+    AcquireSRWLockExclusive(&g_guard_lock);
+    int ok = g_guard_armed ? app_guard_write(0) : 1;
+    g_guard_armed = 0;
+    ReleaseSRWLockExclusive(&g_guard_lock);
+    return ok;
+}
+
+static DWORD WINAPI app_guard_wait(LPVOID ms) {
+    Sleep((DWORD)(uintptr_t)ms);
+    app_guard_end();
+    return 0;
+}
+
+int32_t app_guard_retry(int32_t settle_ms) {
+    if (!g_guard_path[0]) return 0;
+    AcquireSRWLockExclusive(&g_guard_lock);
+    g_guard_armed = 1;
+    ReleaseSRWLockExclusive(&g_guard_lock);
+    HANDLE t = CreateThread(NULL, 0, app_guard_wait, (LPVOID)(uintptr_t)(uint32_t)settle_ms, 0, NULL);
+    if (t) CloseHandle(t);
+    return t != NULL;
+}
+
+// Returns 1 when `limit` starts in a row ended early, so this one must leave hardware
+// alone; otherwise counts this one until `settle_ms` passed or app_guard_end.
+int32_t app_guard_begin(const char *path, int32_t limit, int32_t settle_ms) {
+    if (!path || !MultiByteToWideChar(CP_UTF8, 0, path, -1, g_guard_path, APP_PATH_CAP)) {
+        g_guard_path[0] = 0;
+        return 0;
+    }
+    g_guard_armed = 0;
+    // The settings folder does not exist on the first start.
+    wchar_t *cut = NULL;
+    for (wchar_t *p = g_guard_path; *p; p++) if (*p == L'\\' || *p == L'/') cut = p;
+    if (cut) {
+        wchar_t sep = *cut;
+        *cut = 0;
+        CreateDirectoryW(g_guard_path, NULL);
+        *cut = sep;
+    }
+    int before = app_guard_read();
+    if (before >= limit) return 1;
+    app_guard_write(before + 1);
+    app_guard_retry(settle_ms);
+    return 0;
+}
+
+// Opens a web page in the user's browser. Only https, so nothing else can be started.
+int32_t app_open_url(const char *url) {
+    wchar_t w[APP_PATH_CAP];
+    if (!url || strncmp(url, "https://", 8) != 0 || !MultiByteToWideChar(CP_UTF8, 0, url, -1, w, APP_PATH_CAP)) return 0;
+    return (INT_PTR)ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL) > 32;
 }

@@ -37,6 +37,7 @@ extern service Bus {
     fn port() -> i32 = "bus_port"
     fn set_port(port: i32) -> i32 = "bus_set_port"
     fn last_error() -> i32 = "bus_last_error"
+    fn write_blocked(addr: i32, protocol: i32) -> i32 = "bus_write_blocked"
     fn read_byte(addr: i32, reg: i32, mut out: [u8]) -> i32 = "bus_read_byte"
     fn write_byte(addr: i32, reg: i32, val: u8) -> i32 = "bus_write_byte"
     fn read_byte_val(addr: i32, reg: i32) -> i32 = "bus_read_byte_val"

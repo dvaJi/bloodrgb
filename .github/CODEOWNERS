@@ -1,2 +1,7 @@
 # The workflows and their scripts can publish releases.
 /.github/ @dvaJi
+# These decide what bloodrgb may do to hardware and what counts as tested.
+/hardware.blood @dvaJi
+/hardware_tests.blood @dvaJi
+/vendor/bus_win.c @dvaJi
+/vendor/nvbus_win.c @dvaJi

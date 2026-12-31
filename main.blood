@@ -25,6 +25,8 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     say_line("  bloodrgb service-discover PATH [IP]  (no IP = mDNS browse)")?
     say_line("  bloodrgb mdns-browse SERVICE [TIMEOUT_MS]")?
     say_line("  bloodrgb nvbus-devices")?
+    say_line("  bloodrgb prove --plugin NAME --code COMMIT [--dir DIR]...   film this to show a real device works")?
+    say_line("  bloodrgb proof-code COMMIT                                  the colours that film must show")?
     say_line("  bloodrgb bus | bus-read ADDR REG | bus-quick ADDR")?
     say_line("  bloodrgb service-run PATH CONTROLLER_JSON [--effect SPEC] [--frames N] [--fps N]")?
     say_line("  bloodrgb dl-devices")?
@@ -132,6 +134,7 @@ fn effect_display_name(spec: str) -> str {
         .RadialRainbow => "Radial Rainbow",
         .Scanner => "Scanner",
         .Twinkle => "Twinkle",
+        .Proof => "Hardware test",
     }
 }
 
@@ -1599,7 +1602,16 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
                 }
             }
         }
-    } else if cmd == "run" {
+    } else if cmd == "proof-code" {
+        let code = args.get_cloned(1) ?? ""
+        if !proof_code_ok(code) {
+            say_line("give the first 7 or more digits of the tested commit")?
+            return
+        }
+        say_line(proof_text(code))?
+    } else if cmd == "run" || cmd == "prove" {
+        let prove = cmd == "prove"
+        let code: str = ""
         let dirs: Vec<str> = []
         let plugin_name: str = ""
         let effect_spec: str = "rainbow"
@@ -1618,6 +1630,9 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
             } else if a == "--effect" || a == "-e" {
                 effect_spec = args.get_cloned(i + 1) ?? ""
                 effect_given = true
+                i += 2
+            } else if a == "--code" {
+                code = args.get_cloned(i + 1) ?? ""
                 i += 2
             } else if a == "--frames" {
                 let v = args.get_cloned(i + 1) ?? ""
@@ -1649,6 +1664,21 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
         if plugin_name.is_empty() {
             print_usage()?
             return
+        }
+        if prove {
+            if !proof_code_ok(code) {
+                say_line("prove needs --code with the first 7 or more digits of the tested commit (git rev-parse --short=7 HEAD)")?
+                return
+            }
+            if sim {
+                say_line("prove needs the real device, not --sim")?
+                return
+            }
+            // The whole sequence twice.
+            effect_spec = "proof:${code}"
+            effect_given = true
+            fps = 30u32
+            frames = 2u32 * PROOF_STEP_TICKS * (PROOF_DARK_STEPS + PROOF_STEPS.to_u32())
         }
         let cfg_path = std.path.join(config_dir(), "settings.json")
         let settings = load_settings_at(cfg_path)
@@ -1694,6 +1724,13 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
         if found_path.is_empty() {
             say_line("plugin not found: ${plugin_name}")?
             return
+        }
+        if prove {
+            say_line("film the device. it must show, twice: ${proof_text(code)}")?
+            say_line("for the pull request or report:")?
+            say_line("  Device: ${plugin_name} (${ui_hex4(found_vid)}:${ui_hex4(found_pid)})")?
+            say_line("  Code: ${code}")?
+            say_line("  Version: ${APP_VERSION}")?
         }
         if kill_conflicts && !found_native {
             let conflicts = js_plugin_conflicts(found_path)

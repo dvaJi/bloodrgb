@@ -35,6 +35,7 @@ extern service NvBus {
     fn connected_outputs(gpu: i32) -> i32 = "nvbus_connected_outputs"
     fn selftest_json(mut out: [u8]) -> i32 = "nvbus_selftest_json"
     fn status_text(status: i32, mut out: [u8]) -> i32 = "nvbus_status_text"
+    fn write_blocked(dev_addr7: i32, reg_len: u64, data_len: i32) -> i32 = "nvbus_write_blocked"
 }
 
 /// One physical NVIDIA GPU as enumerated by NVAPI. The PCI ids decode

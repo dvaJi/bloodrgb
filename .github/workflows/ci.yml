@@ -49,6 +49,9 @@ jobs:
       - name: Versions agree
         run: .github/scripts/version.ps1
 
+      - name: The pull request check works
+        run: .github/scripts/check-pull-request.ps1 -SelfTest
+
       - name: No personal folders in the source
         run: |
           git grep -nIiE '[a-z]:[\\/]+users[\\/]+[a-z0-9._-]+[\\/]' -- . ':!vendor/quickjs' ':!*_tests.blood' ':!testdata' ':!.github/workflows/ci.yml'

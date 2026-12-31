@@ -13,6 +13,10 @@ extern service Desktop {
     fn pick_start(title: std.ffi.CStr, kind: std.ffi.CStr, spec: std.ffi.CStr) -> i32 = "app_pick_start"
     fn pick_poll(mut out: [u8]) -> i32 = "app_pick_poll"
     fn error(text: std.ffi.CStr) = "app_error"
+    fn guard_begin(path: std.ffi.CStr, limit: i32, settle_ms: i32) -> i32 = "app_guard_begin"
+    fn guard_retry(settle_ms: i32) -> i32 = "app_guard_retry"
+    fn guard_end() -> i32 = "app_guard_end"
+    fn open_url(url: std.ffi.CStr) -> i32 = "app_open_url"
 }
 
 /// The per-user registry key whose `Run` subkey lists what starts at sign-in.

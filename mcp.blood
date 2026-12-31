@@ -214,6 +214,7 @@ pub fn effect_kind_name(e: Effect) -> str {
         .RadialRainbow => "radial",
         .Scanner => "scanner",
         .Twinkle => "twinkle",
+        .Proof => "proof",
     }
 }
 

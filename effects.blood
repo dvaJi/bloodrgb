@@ -87,10 +87,14 @@ fn parse_pair_from(spec: str, start: u64) -> Option<((u8, u8, u8), (u8, u8, u8))
 /// "#rrggbb" / "rrggbb". For "ambience" the monitor index (0 = primary, default 0)
 /// is stored in `Effect.r`. freeRGB-style extras: "colorcycle" (alias
 /// "color_cycle"), "radial" (alias "radial_rainbow"), "scanner[:#rrggbb[:#rrggbb]]"
-/// and "twinkle[:#rrggbb[:#rrggbb]]".
+/// and "twinkle[:#rrggbb[:#rrggbb]]". "proof:<commit>" plays the colours of a hardware test
+/// (`proof_steps`).
 pub fn parse_effect(spec: str) -> Effect {
     if spec.is_empty() || spec == "rainbow" {
         Effect { kind: .Rainbow, r: 0, g: 0, b: 0 }
+    } else if spec.starts_with("proof:") {
+        let seed = proof_seed(spec[6u64..])
+        Effect { kind: .Proof, r: (seed >> 24u32).to_u8(), g: (seed >> 16u32 & 255u32).to_u8(), b: (seed >> 8u32 & 255u32).to_u8(), r2: (seed & 255u32).to_u8() }
     } else if spec == "colorcycle" || spec == "color_cycle" {
         Effect { kind: .ColorCycle, r: 0, g: 0, b: 0 }
     } else if spec == "radial" || spec == "radial_rainbow" {
@@ -296,6 +300,7 @@ pub fn effect_canvas_color(e: Effect, x: u32, y: u32, w: u32, h: u32, tick: u32)
         .RadialRainbow => radial_rgb(x, y, w, h, tick),
         .Scanner => scanner_rgb(e, x, tick),
         .Twinkle => twinkle_rgb(e, x, y, tick),
+        .Proof => proof_rgb((e.r.to_u32() << 24u32) | (e.g.to_u32() << 16u32) | (e.b.to_u32() << 8u32) | e.r2.to_u32(), tick),
     }
 }
 
