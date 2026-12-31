@@ -1,0 +1,74 @@
+/// Tests for the desktop program helpers and the tray/autostart window messages.
+namespace bloodrgb
+
+test "autostart turns on and off in a registry key of its own" {
+    provide { Desktop } {
+        let key = r"Software\bloodrgb-tests"
+        let _ = autostart_set(key, false)
+        assert !autostart_enabled(key)
+        assert autostart_set(key, true)
+        assert autostart_enabled(key)
+        autostart_repair(key)
+        assert autostart_enabled(key)
+        assert autostart_set(key, false)
+        assert !autostart_enabled(key)
+        assert autostart_set(key, false)
+    }
+}
+
+test "program paths are absolute" {
+    provide { Desktop } {
+        assert app_exe_dir().contains(":\\")
+        assert app_full_path("plugins").ends_with("\\plugins")
+        assert app_full_path("plugins").contains(":\\")
+        assert app_full_path(r"C:\a\..\b") == r"C:\b"
+    }
+}
+
+test "default plugin folders sit beside the program and the settings" {
+    let dirs = default_plugin_dirs("C:/app", "C:/cfg")
+    assert dirs.len() == 2u64
+    assert dirs[0] == std.path.join("C:/app", "plugins") && dirs[1] == std.path.join("C:/cfg", "plugins")
+    assert default_plugin_dirs("", "C:/cfg").len() == 1u64
+}
+
+test "closing hides to the tray only when there is one and it is wanted" {
+    let cmds = ui.Cmds.new<UiMsg>()
+    let s = UiState { tray: true }
+    assert !ui_apply(mut s, .CloseWindow, mut cmds)
+    assert s.hidden
+    assert !ui_apply(mut s, .ShowWindow, mut cmds)
+    assert !s.hidden
+    let no_tray = UiState {}
+    assert !ui_apply(mut no_tray, .CloseWindow, mut cmds)
+    assert !no_tray.hidden
+    assert !ui_apply(mut s, .ToggleCloseToTray, mut cmds)
+    assert !s.settings.close_to_tray
+    assert !ui_apply(mut s, .CloseWindow, mut cmds)
+    assert !s.hidden
+}
+
+test "settings remember the plugin, its folders and whether it was playing" {
+    provide { std.sys.MemFs } {
+        let s = UiState {
+            plugins: [PluginEntry { path: "a.js", info: PluginInfo { name: "A" }, native: false }, PluginEntry { path: "b.js", info: PluginInfo { name: "B" }, native: false }],
+            plugin_choice: 1u64,
+            running: true,
+        }
+        s.settings.plugin_dirs = ["D:/plugins"]
+        ui_persist_settings_at(mut s, "/cfg/settings.json")
+        let back = load_settings_at("/cfg/settings.json")
+        assert back.plugin == "B" && back.playing && back.close_to_tray
+        assert back.plugin_dirs.len() == 1u64 && back.plugin_dirs[0] == "D:/plugins"
+        assert ui_plugin_index(s.plugins, "B") == 1u64
+        assert ui_plugin_index(s.plugins, "gone") == 0u64
+        // Without plugins the remembered name stays.
+        s.plugins = []
+        ui_persist_settings_at(mut s, "/cfg/settings.json")
+        assert load_settings_at("/cfg/settings.json").plugin == "B"
+        // Settings from before these fields still load.
+        std.sys.write_text("/cfg/old.json", "{\"effect\":\"wave\",\"brightness\":40}") ?? ()
+        let old = load_settings_at("/cfg/old.json")
+        assert old.effect == "wave" && old.close_to_tray && !old.playing && old.plugin_dirs.len() == 0u64
+    }
+}

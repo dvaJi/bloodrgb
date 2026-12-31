@@ -6,6 +6,7 @@ extern service Tray {
     fn start() -> i32 = "tray_start"
     fn poll_event() -> i32 = "tray_poll_event"
     fn set_tip(tip: std.ffi.CStr) -> i32 = "tray_set_tip"
+    fn hint(title: std.ffi.CStr, text: std.ffi.CStr) -> i32 = "tray_hint"
     fn stop() = "tray_stop"
 }
 
@@ -13,7 +14,8 @@ pub const TRAY_EVENT_NONE: i32 = 0i32
 pub const TRAY_EVENT_SHOW: i32 = 1i32
 pub const TRAY_EVENT_EXIT: i32 = 2i32
 
-/// Starts the tray icon thread (idempotent); false when the icon could not be added.
+/// Starts the tray icon thread (idempotent). Events wake the calling thread's message
+/// loop, so call it from the window's thread; false when the icon could not be added.
 pub fn tray_start() -> bool needs { Tray } {
     Tray.start() == 1
 }
@@ -28,6 +30,13 @@ pub fn tray_set_tip(tip: str) -> bool needs { Tray } {
     provide { std.mem.Arena } {
         let c = std.ffi.CStr.from_str(tip) ?? c""
         Tray.set_tip(c) == 1
+    }
+}
+
+/// Shows a notification from the tray icon; false when the tray is not running.
+pub fn tray_hint(title: str, text: str) -> bool needs { Tray } {
+    provide { std.mem.Arena } {
+        Tray.hint(std.ffi.CStr.from_str(title) ?? c"", std.ffi.CStr.from_str(text) ?? c"") == 1
     }
 }
 

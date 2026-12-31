@@ -24,8 +24,10 @@ A SignalRGB alternative written in **Blood** (https://github.com/anomalyco/blood
   (`%LOCALAPPDATA%/bloodrgb/settings.json`), playlist helpers, `set-effect`.
 - **Macros** — SignalRGB Macroscripts Actions/Inputs evaluated on QuickJS (`system.action` URL routing,
   foreground/idle probes).
-- **Native UI** — a `pkg/ui` window (`bloodrgb ui`) laid out like SignalRGB: Library, Lighting, Devices,
-  Macros, Monitoring, LCD and Settings, with a player bar along the bottom.
+- **Native UI** — open `bloodrgb.exe` for a `pkg/ui` window laid out like SignalRGB: Library, Lighting,
+  Devices, Macros, Monitoring, LCD and Settings, with a player bar along the bottom.
+- **Runs in the background** — closing the window keeps the lighting going from the tray icon (Show / Exit),
+  and Settings has a "start with Windows" switch.
 
 Feature coverage and gaps: see [PARITY.md](./PARITY.md).
 
@@ -46,6 +48,16 @@ To release: raise the version in `package.blood` and `mcp.blood`, add `changelog
 then run the **Release** workflow. `check` tries everything without publishing; `stable` publishes `v<version>`.
 
 ## Usage
+
+Open `bloodrgb.exe`. Plugins are not included: put them in a `plugins` folder next to the program or in
+`%LOCALAPPDATA%\bloodrgb\plugins`, or start once with `bloodrgb ui --dir <folder>`, which is remembered.
+
+- Closing the window hides it to the tray. Exit from the tray icon's menu, or turn "keep running when closed"
+  off in Settings. Opening the program again shows the running window.
+- "Start with Windows" (off by default) starts it in the tray and resumes the lighting if it was playing.
+
+Everything is also available as commands. `bloodrgb.exe` is a windowed program, so a terminal does not wait for
+it: pipe the output (`bloodrgb devices | more`) or, in `cmd`, use `start /wait bloodrgb devices` when that matters.
 
 ```bat
 bloodrgb devices
@@ -80,7 +92,8 @@ bloodrgb fusion2-run --leds 1 --effect "solid:#000000" --frames 1 --fps 30
 - `set-effect SPEC` — saves the default effect in `settings.json`; `run` without `--effect` uses it.
 - `macros DIR` / `macro-run FILE` / `input-state` — Macroscripts Actions/Inputs, `system.action` URLs,
   foreground process and idle time.
-- `ui [--dir DIR]...` — opens the native window (devices, plugins, effect picker, Start/Stop, Render frame).
+- `ui [--dir DIR]... [--background]` — opens the window, like starting without a command. `--dir` folders are
+  remembered; `--background` starts in the tray and resumes the lighting that was playing.
 - `run --plugin NAME ...` — bind the matched HID device (or `--sim` to count writes without hardware),
   call `Initialize`, then `Render` per frame with a canvas effect and the saved layout entry, then `Shutdown`.
   On a real device the plugin writes real HID reports.
@@ -143,7 +156,8 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `config.blood` | `Settings` (`%LOCALAPPDATA%/bloodrgb/settings.json`, incl. `brightness`, `onboarding_done`), `load/save_settings_at`, `config_dir` |
 | `playlist.blood` | `Playlist`/`PlayItem`, `next_item`/`prev_item`/`item_at`, playback state (`PlaybackState`, `start_playback`, `advance_playback`, `next_playback`/`prev_playback`, `current_playback`), `shuffle_order` |
 | `presets.blood` | Named effect presets + 32-entry history ring (`PresetStore`, `load/save_presets_at`, `upsert_preset`, `find_preset`, `remove_preset`, `history_push/prev/next/current`) |
-| `tray.blood` | Windows tray icon (`Tray`): `tray_start`, `tray_set_tip`, `tray_poll_event`, `tray_stop`, event constants |
+| `app.blood` | `Desktop` service: console output for commands, start with Windows (`autostart_*`), one running window (`app_claim`), default plugin folders |
+| `tray.blood` | Windows tray icon (`Tray`): `tray_start`, `tray_set_tip`, `tray_poll_event`, `tray_hint`, `tray_stop`, event constants |
 | `rawusb.blood` | WinUSB raw-USB transport (`RawUsb`): `usb_list`, `usb_open`/`usb_close`, `usb_control_transfer`, `usb_bulk_transfer`; `UsbDevice` |
 | `serial.blood` | COM port list, `serial_open_ex` framing, `serial_port_info` (`SerialPortInfo`, SetupAPI VID/PID), read/write/close (`Serial`) |
 | `sysinfo.blood` | `SysInfo`, `process_names`, `process_running`, `kill_processes` (`Sys`) |
@@ -169,9 +183,9 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `macro_runtime.blood` | input runtime (snapshot/diff events, key/mouse/idle/lock probes) + `ActionState`/`apply_route`/`run_macro_action` |
 | `components.blood` | `Components/**/*.json` loader (`ComponentDef`, `ComponentEntry`, `load_components`) |
 | `mcp.blood` | Streamable-HTTP MCP server on `/mcp` (default port 16037): tools `devices`/`plugins`/`effect`/`app`/`read`/`sensors`/`presets`, SSE GET pull pump (keepalives + `notifications/message` pushes), `run_mcp`, `claude_desktop_config_json`, `merge_mcp_config`/`install_mcp_config` |
-| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood`, `fonts_tests.blood`, `effects_free_tests.blood`, `gigabyte_tests.blood`, `netleds_tests.blood` | 382 tests |
+| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood`, `fonts_tests.blood`, `effects_free_tests.blood`, `gigabyte_tests.blood`, `netleds_tests.blood`, `app_tests.blood` | 387 tests |
 | `assets/` | The icon: `icon.svg` / `icon.png`, `icon-small.svg` (20-32 px) and `icon-16.svg` without the tile, and `bloodrgb.ico` made from the three (exe, window and tray icon) |
-| `vendor/*.c` | `rjs_host.c` (QuickJS host + service/UDP/WinHTTP XHR + real HID info/endpoints + `@SignalRGB/*` modules with real SMBIOS data + relative `./x.js` module loading), `hid_win.c` (enumeration, I/O, caps), `native_host.c`, `serial_win.c` (COM open_ex framing + port info) / `serial_win.h`, `rawusb_win.c`/`rawusb_win.h` (WinUSB enumeration + control/bulk transfers), `tray_win.c` (Shell_NotifyIcon tray), `html_effect_win.c` (QuickJS HTML-effect canvas host), `splash_win.c` (animated GDI splash window), `fonts_win.c` (embeds `vendor/fonts/*.ttf`, both under the SIL Open Font License, see `vendor/fonts/*-OFL.txt`), `winrt_lights_win.c` (WinRT Dynamic Lighting LampArray), `mdns_win.c` (mDNS browse + DNS response parser), `nvbus_win.c` (NVAPI GPU PCI identity + public DDC I2C + private `NvAPI_I2CReadEx`/`I2CWriteEx` GPU-port transport with port/speed control), `bus_win.c` (PawnIO-backed SMBus backend), `sys_win.c`, `bus_win.c`, `macro_win.c` (Action/Input metadata + onApplication/onKey/onMouse/onLcdInput host + key names/send), `os_events_win.c` (WASAPI peak meter + interrupt clocks + OS notification hook window), `capture_win.c`, `providers_win.c` (DXGI/NVAPI/SMBIOS motherboard/BIOS/RAM) |
+| `vendor/*.c` | `rjs_host.c` (QuickJS host + service/UDP/WinHTTP XHR + real HID info/endpoints + `@SignalRGB/*` modules with real SMBIOS data + relative `./x.js` module loading), `hid_win.c` (enumeration, I/O, caps), `native_host.c`, `serial_win.c` (COM open_ex framing + port info) / `serial_win.h`, `rawusb_win.c`/`rawusb_win.h` (WinUSB enumeration + control/bulk transfers), `tray_win.c` (Shell_NotifyIcon tray), `app_win.c` (console, autostart, single window), `html_effect_win.c` (QuickJS HTML-effect canvas host), `splash_win.c` (animated GDI splash window), `fonts_win.c` (embeds `vendor/fonts/*.ttf`, both under the SIL Open Font License, see `vendor/fonts/*-OFL.txt`), `winrt_lights_win.c` (WinRT Dynamic Lighting LampArray), `mdns_win.c` (mDNS browse + DNS response parser), `nvbus_win.c` (NVAPI GPU PCI identity + public DDC I2C + private `NvAPI_I2CReadEx`/`I2CWriteEx` GPU-port transport with port/speed control), `bus_win.c` (PawnIO-backed SMBus backend), `sys_win.c`, `bus_win.c`, `macro_win.c` (Action/Input metadata + onApplication/onKey/onMouse/onLcdInput host + key names/send), `os_events_win.c` (WASAPI peak meter + interrupt clocks + OS notification hook window), `capture_win.c`, `providers_win.c` (DXGI/NVAPI/SMBIOS motherboard/BIOS/RAM) |
 | `testdata/` | Sample SignalRGB plugins + macroscripts + `gpubus/` synthetic GPU-bus plugins for tests |
 
 Dependencies: `ui` + `ui.app` (FFI allowed), `mcp`, `mcp.http`, `http` (capability-gated via grants) — all `source: .Blood`, locked in `package.lock` (20 deps).

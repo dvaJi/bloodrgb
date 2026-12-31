@@ -16,6 +16,8 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     say_line("bloodrgb ${APP_VERSION} - SignalRGB alternative in Blood")?
     say_line("")?
     say_line("usage:")?
+    say_line("  bloodrgb                 open the window")?
+    say_line("  bloodrgb ui [--dir DIR]... [--background]")?
     say_line("  bloodrgb devices")?
     say_line("  bloodrgb usb-devices")?
     say_line("  bloodrgb tray [SECONDS]")?
@@ -86,7 +88,6 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     say_line("  bloodrgb power-watch [TICKS] [INTERVAL_MS] [INPUTS_DIR]")?
     say_line("  bloodrgb input-state")?
     say_line("  bloodrgb input-poll")?
-    say_line("  bloodrgb ui [--dir DIR]...")?
     say_line("  bloodrgb run --plugin NAME [--effect SPEC] [--frames N] [--fps N] [--dir DIR]... [--sim] [--kill-conflicts] [--address N]")?
 }
 
@@ -182,13 +183,11 @@ fn fire_effect_event(effect_name: str) needs { std.sys.Env, std.sys.Fs, std.sys.
     }
 }
 
-fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker, Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus } fails { std.sys.IoError } {
+fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker, Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus, Desktop } fails { std.sys.IoError } {
     let args = std.os.args()
-    if args.len() == 0 {
-        print_usage()?
-        return
-    }
-    let cmd = args.get_cloned(0) ?? ""
+    // Opened without a command (a double click): the window.
+    let cmd = args.get_cloned(0) ?? "ui"
+    app_console(cmd != "ui")
     if cmd == "version" {
         say_line("bloodrgb ${APP_VERSION} (Blood, SignalRGB plugin compatible)")?
     } else if cmd == "devices" {
@@ -1472,9 +1471,11 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
     } else if cmd == "ui" {
         let dirs: Vec<str> = []
         push_dirs(args, mut dirs)
-        if dirs.len() == 0 { dirs.push("plugins") }
-        let code = ui_main(dirs)
-        if code != 0u8 { say_line("ui: window could not be opened (exit ${code})")? }
+        let background = false
+        for a in args { if a == "--background" { background = true } }
+        if ui_main(dirs, background) != 0u8 {
+            app_error("The bloodrgb window could not be opened. Updating your graphics driver may help.")
+        }
     } else if cmd == "mcp" {
         let port: u16 = DEFAULT_PORT
         let i: u64 = 1
@@ -1877,7 +1878,7 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker } {
     try {
-        provide { Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus } {
+        provide { Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus, Desktop } {
             dispatch()?
         }
         0

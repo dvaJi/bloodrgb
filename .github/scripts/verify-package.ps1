@@ -27,7 +27,8 @@ $work = Join-Path ([IO.Path]::GetTempPath()) "bloodrgb-verify-$PID"
 try {
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $work)
     $exe = "$work/$name/bloodrgb.exe"
-    $said = & $exe version
+    # A windowed program: PowerShell waits for it and reads it only in a pipeline.
+    $said = & $exe version | Out-String
     if ($LASTEXITCODE -ne 0 -or "$said" -notmatch "^bloodrgb $([regex]::Escape($Version)) ") { throw "'bloodrgb version' said '$said' (exit $LASTEXITCODE)." }
     $info = (Get-Item $exe).VersionInfo
     if ($info.ProductName -ne 'bloodrgb' -or "$($info.FileVersion)" -notmatch "^$([regex]::Escape($Version))(\.0)?$") { throw "The exe says it is '$($info.ProductName)' $($info.FileVersion)." }
