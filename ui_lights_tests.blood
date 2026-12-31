@@ -1,0 +1,303 @@
+/// Tests of what the window can change besides the effect: plugin folders, which lights
+/// play, network lights, playlists, macros and HTML effects.
+namespace bloodrgb
+
+priv fn uil_send(mut s: UiState, move msg: UiMsg) needs { std.sys.Fs } {
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert !ui_dispatch(mut s, move msg, mut cmds, "/cfg/settings.json")
+}
+
+priv fn uil_dev(vid: u32, pid: u32, iface: i32) -> HidDevice {
+    HidDevice { path: "p${vid}-${iface}", vendor_id: vid, product_id: pid, usage_page: 1u32, usage: 2u32, interface: iface }
+}
+
+priv fn uil_plugin(name: str, vid: u32, pid: u32) -> PluginEntry {
+    PluginEntry { path: "${name}.js", info: PluginInfo { name: name.clone(), vendor_ids: [vid], product_ids: [pid] }, native: false }
+}
+
+test "plugin folders are added once, removed, and fall back to the defaults" {
+    provide { std.sys.MemFs, HtmlFx } {
+        let st = UiState { plugin_dirs: ["C:/app/plugins"], default_dirs: ["C:/app/plugins"], pick: .PluginFolder }
+        ui_picked(mut st, "D:/more", "/cfg/settings.json")
+        assert st.rescan && st.pick is .None
+        assert load_settings_at("/cfg/settings.json").plugin_dirs == ["C:/app/plugins", "D:/more"]
+        // The same folder in other letters, and a cancelled dialog, change nothing.
+        st.rescan = false
+        st.pick = .PluginFolder
+        ui_picked(mut st, "d:/MORE", "/cfg/settings.json")
+        st.pick = .PluginFolder
+        ui_picked(mut st, "", "/cfg/settings.json")
+        assert st.plugin_dirs.len() == 2u64 && !st.rescan && st.pick is .None
+        uil_send(mut st, .RemoveFolder(0u64))
+        assert st.rescan && load_settings_at("/cfg/settings.json").plugin_dirs == ["D:/more"]
+        uil_send(mut st, .RemoveFolder(0u64))
+        assert st.plugin_dirs == ["C:/app/plugins"] && load_settings_at("/cfg/settings.json").plugin_dirs.is_empty()
+        uil_send(mut st, .RemoveFolder(9u64))
+        assert st.plugin_dirs.len() == 1u64
+    }
+}
+
+test "playing lights every connected device unless it is switched off" {
+    provide { std.sys.MemFs } {
+        let ram = uil_plugin("Ram", 0u32, 0u32)
+        ram.info.io_type = "SMBUS"
+        let st = UiState {
+            devices: [uil_dev(1u32, 1u32, 0), uil_dev(1u32, 1u32, 1), uil_dev(2u32, 2u32, 0), uil_dev(9u32, 9u32, 0)],
+            plugins: [uil_plugin("Mouse", 1u32, 1u32), uil_plugin("Keys", 2u32, 2u32), uil_plugin("Keys two", 2u32, 2u32), uil_plugin("Pad", 7u32, 7u32), ram],
+        }
+        assert ui_targets(st) == [0u64, 1u64] && ui_light_count(st) == 2u64
+        // The selected plugin wins the device it shares with another.
+        st.plugin_choice = 2u64
+        assert ui_targets(st) == [0u64, 2u64]
+        // A bus plugin has no device to see, so it plays once chosen or switched on.
+        st.plugin_choice = 4u64
+        assert ui_targets(st) == [0u64, 1u64, 4u64]
+        st.plugin_choice = 0u64
+        uil_send(mut st, .SetLight { id: "plugin:Ram", on: true })
+        uil_send(mut st, .SetLight { id: "plugin:Mouse", on: false })
+        assert ui_targets(st) == [1u64, 4u64]
+        uil_send(mut st, .SetLight { id: "plugin:Ram", on: false })
+        uil_send(mut st, .SetLight { id: "plugin:Keys", on: false })
+        assert load_settings_at("/cfg/settings.json").lights.len() == 3u64
+        // Everything is off, the selected plugin included: nothing runs, not even simulated.
+        assert ui_targets(st).is_empty() && ui_light_count(st) == 0u64
+        // An unconnected selected plugin still runs simulated, but is no light.
+        st.plugin_choice = 3u64
+        assert ui_targets(st) == [3u64] && ui_light_count(st) == 0u64
+    }
+}
+
+test "network lights are added from the form, refused with a reason, and removed" {
+    provide { std.sys.MemFs } {
+        let st = UiState { net_kind: 3u64 }
+        st.net_name_f.set("Desk")
+        st.net_address_f.set("192.168.1.40")
+        uil_send(mut st, .AddNetLed)
+        assert st.net_error.contains("LED count") && st.netleds.devices.is_empty()
+        st.net_leds_f.set(" 60 ")
+        uil_send(mut st, .AddNetLed)
+        assert st.net_error == "" && st.net_name_f.value == ""
+        let saved = load_netleds_at("/cfg/network.json")
+        assert saved.devices.len() == 1u64 && saved.devices[0].protocol == "ddp" && saved.devices[0].leds == 60u32
+        uil_send(mut st, .SetNetKind(0u64))
+        st.net_name_f.set("Other")
+        st.net_address_f.set("192.168.1.40")
+        uil_send(mut st, .AddNetLed)
+        assert st.net_error.contains("already")
+        assert ui_output_plan(st).net.len() == 1u64 && ui_light_count(st) == 1u64
+        uil_send(mut st, .SetLight { id: output_net_id("Desk"), on: false })
+        assert ui_output_plan(st).net.is_empty()
+        // Removing it also forgets its switch, so a new one with that name starts on.
+        uil_send(mut st, .RemoveNetLed("Desk"))
+        assert load_netleds_at("/cfg/network.json").devices.is_empty() && st.settings.lights.is_empty()
+        std.sys.write_text("/cfg/network.json", "{oops") ?? ()
+        uil_send(mut st, .RemoveNetLed("Desk"))
+        assert st.net_error == UI_NET_BROKEN && std.sys.Fs.read_text("/cfg/network.json")? == "{oops"
+    }
+}
+
+test "motherboard headers and lamp arrays join only when asked to" {
+    provide { std.sys.MemFs } {
+        let st = UiState { fusion_boards: [uil_dev(0x048du32, 0x5702u32, 0)], lamps: [LampDevice { id: "L", name: "Bar", led_count: 8u32 }] }
+        assert ui_light_count(st) == 0u64
+        st.fusion_f.set("30,x")
+        uil_send(mut st, .SaveFusionLeds)
+        assert st.fusion_error != "" && st.settings.fusion_leds == ""
+        st.fusion_f.set("30,0,60")
+        uil_send(mut st, .SaveFusionLeds)
+        uil_send(mut st, .SetLight { id: output_lamp_id("L"), on: true })
+        let plan = ui_output_plan(st)
+        assert plan.leds == [30u32, 0u32, 60u32] && plan.fusion.len() == 1u64 && plan.lamps.len() == 1u64
+        assert load_settings_at("/cfg/settings.json").fusion_leds == "30,0,60"
+    }
+}
+
+test "a playlist is built from the window and a file that is not one is kept" {
+    provide { std.sys.MemFs, HtmlFx } {
+        let st = UiState { running: true }
+        ui_set_effect_spec(mut st, "wave")
+        uil_send(mut st, .PlaylistAdd)
+        ui_set_effect_spec(mut st, "solid:#00ff00")
+        uil_send(mut st, .PlaylistAdd)
+        uil_send(mut st, .PlaylistSeconds { i: 0u64, up: true })
+        for _ in 0..9 { uil_send(mut st, .PlaylistSeconds { i: 1u64, up: false }) }
+        let file = load_settings_at("/cfg/settings.json").playlist
+        let saved = ui_playlist_load(file)
+        assert saved.items.len() == 2u64 && saved.items[0].effect == "wave"
+        assert saved.items[0].seconds == 35u32 && saved.items[1].seconds == UI_PLAY_STEP
+        // Playing starts with the first item, not with whatever was active.
+        let list = st.playlist.clone()
+        let _ = ui_playlist_tick(mut st, list, "/cfg/settings.json", 33u64)
+        assert ui_effect_spec(st) == "wave"
+        uil_send(mut st, .PlaylistRemove(0u64))
+        assert st.playlist.items.len() == 1u64 && !st.play_started
+        uil_send(mut st, .PlaylistClose)
+        assert st.playlist.items.is_empty() && load_settings_at("/cfg/settings.json").playlist == ""
+        // The file stays, and adding again continues it.
+        uil_send(mut st, .PlaylistAdd)
+        assert st.playlist.items.len() == 2u64
+        std.sys.write_text(file, "not a playlist") ?? ()
+        uil_send(mut st, .PlaylistAdd)
+        assert st.playlist_note != "" && std.sys.Fs.read_text(file)? == "not a playlist"
+        st.pick = .PlaylistFile
+        ui_picked(mut st, file, "/cfg/settings.json")
+        assert st.playlist_note.contains("no playlist") && st.playlist.items.len() == 2u64
+    }
+}
+
+test "macro bindings are added from two chosen scripts and their routes reach the window" {
+    provide { std.sys.MemFs, HtmlFx } {
+        let st = UiState { macro_dirty: false, brightness: 100 }
+        st.pick = .MacroInput
+        ui_picked(mut st, "C:/m/Inputs/Key Pressed.js", "/cfg/settings.json")
+        uil_send(mut st, .AddMacro)
+        assert st.macros.bindings.is_empty()
+        st.pick = .MacroAction
+        ui_picked(mut st, "C:/m/Actions/Next Effect.js", "/cfg/settings.json")
+        uil_send(mut st, .AddMacro)
+        assert load_bindings_at("/cfg/macros.json").bindings.len() == 1u64 && st.macro_dirty && st.macro_input == ""
+        let after = ActionState { effect: "wave", brightness: 40 }
+        assert !ui_apply_routes(mut st, [], after, "/cfg/settings.json") && st.brightness == 100
+        let routes: Vec<ActionRoute> = [.RaiseWindow, .PauseCanvas { paused: false }, .SetDeviceEnabled { name: "Keys", on: false }]
+        // Paused, and the macro wants it playing: toggle.
+        assert ui_apply_routes(mut st, routes, after, "/cfg/settings.json")
+        assert st.raise && ui_effect_spec(st) == "wave" && st.brightness == 40
+        assert ui_light_choice(st, "plugin:Keys") == .Some(false)
+        st.running = true
+        assert !ui_apply_routes(mut st, routes, after, "/cfg/settings.json")
+        // Names from the library win over the state's own idea of the effect.
+        let _ = ui_apply_routes(mut st, [.ApplyEffect { name: "audio spectrum" }], after, "/cfg/settings.json")
+        assert ui_effect_spec(st) == "audio_spectrum"
+        let _ = ui_apply_routes(mut st, [.NextEffect], after, "/cfg/settings.json")
+        assert ui_effect_tile(st) == .Some(0u64)
+    }
+}
+
+test "a macro script's options become the form, and the form reaches the script" {
+    provide { std.sys.SystemFs, Macro } {
+        let dir = "testdata/macroscripts"
+        let keys: Vec<UiMacroOpt> = []
+        for info in list_inputs("${dir}/inputs/events") { if info.name == "Key Pressed" { keys = ui_macro_opts(info.options) } }
+        assert keys.len() == 3u64 && keys[0].kind == "keycode" && keys[0].field.value == "" && keys[2].field.value == "false"
+        keys[0].field.set("F9")
+        let trigger = ui_macro_options_json(keys)
+        assert trigger == "{\"targetKeyCombo\":\"F9\",\"eatOrig\":false,\"TriggerOnRelease\":false}"
+        assert ui_options_text(trigger) == "F9"
+        let levels: Vec<UiMacroOpt> = []
+        for info in list_actions("${dir}/actions") { if info.name == "Set Global Brightness" { levels = ui_macro_opts(info.options) } }
+        assert levels[0].values == ["Set", "Increase By", "Decrease By"] && levels[1].field.value == "100"
+        levels[1].field.set("40")
+        let b = MacroBindings { bindings: [MacroBinding { input: "Key Pressed", action: "${dir}/actions/Set Global Brightness.js", options: trigger, action_options: ui_macro_options_json(levels) }] }
+        let st = ActionState {}
+        let _ = fire_key_events(b, "${dir}/inputs/events", [KeyEvent { key: "A", vk: 65i32 }], mut st)
+        assert st.brightness == 100
+        let _ = fire_key_events(b, "${dir}/inputs/events", [KeyEvent { key: "F9", vk: 120i32 }], mut st)
+        assert st.brightness == 40
+        // Toggling follows the real pause state both ways.
+        let _ = run_macro_action("${dir}/actions/Play Pause Canvas.js", mut st)
+        assert st.paused
+        let _ = run_macro_action("${dir}/actions/Play Pause Canvas.js", mut st)
+        assert !st.paused
+        // A path from a Windows dialog finds its script's options and its polled trigger.
+        assert macro_script_dir("C:\\m\\Inputs\\Key Pressed.js") == "C:/m/Inputs" && macro_script_dir("Key Pressed") == ""
+        let picked = UiState { macro_input: "testdata\\macroscripts\\inputs\\Application Started.js" }
+        ui_read_macro_options(mut picked, .MacroInput)
+        assert picked.macro_input_opts.len() == 2u64 && picked.macro_input_opts[0].field.value == "notepad.exe"
+        assert ui_macro_options_json([]) == "" && ui_options_text("") == ""
+    }
+}
+
+test "an HTML effect joins the library, plays on a plugin and leaves again" {
+    provide { std.sys.SystemFs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
+        let dir = std.test.TempDir.new_in(std.path.resolve("testdata") ?? "", "ui_html")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let settings = std.test.TempDir.join(dir, "settings.json")?
+        let plugin = std.test.TempDir.join(dir, "px.js")?
+        std.sys.write_text(plugin, "let c;\nexport function Render() { c = device.color(1, 0); }\nexport function Color() { return c.join(','); }\n")?
+        let fx = std.test.TempDir.join(dir, "Teal.html")?
+        std.sys.write_text(fx, "<head><title>Teal</title></head><body><canvas id=\"c\" width=\"320\" height=\"200\"></canvas></body><script>const x = document.getElementById('c').getContext('2d');\nfunction draw() { x.fillStyle = '#00c8c8'; x.fillRect(0, 0, 320, 200); window.requestAnimationFrame(draw); }\nwindow.requestAnimationFrame(draw);</script>")?
+        let st = UiState { plugins: [PluginEntry { path: plugin, info: PluginInfo { name: "Px", size: [4, 2], has_render: true }, native: false }], running: true, brightness: 50 }
+        st.pick = .HtmlEffect
+        ui_picked(mut st, fx, settings)
+        assert ui_effect_label(st) == "Teal" && ui_effect_tile(st) is .None
+        assert st.html[0].thumb.rgb[1] == 200u8
+        assert load_settings_at(settings).html_effects == [fx.clone()]
+        for _ in 0..3 {
+            ui_live_frame(mut st)
+            Qjs.wait(st.live[0].js)
+        }
+        assert qjs_call_json(st.live[0].js, "Color") == "\"0,100,100\""
+        // The lights that are not plugins get the same picture as a strip.
+        if st.out_frame is .Some(f) { assert output_row(f, LiveSample {}, 2) == [0u8, 100u8, 100u8, 0u8, 100u8, 100u8] } else { assert false }
+        let cmds = ui.Cmds.new<UiMsg>()
+        let _ = ui_dispatch(mut st, .RemoveHtml(fx), mut cmds, settings)
+        assert st.html.is_empty() && ui_effect_spec(st) == "rainbow"
+        ui_live_close(mut st)
+    }
+}
+
+test "a plugin that pauses does not hold up the window" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
+        let dir = std.test.TempDir.new_in(std.path.resolve("testdata") ?? "", "ui_slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.join(dir, "slow.js")?
+        std.sys.write_text(path, "let n = 0;\nexport function Render() { device.pause(400); n++; }\nexport function Count() { return n; }\n")?
+        let st = UiState { plugins: [PluginEntry { path, info: PluginInfo { name: "Slow", size: [2, 2], has_render: true }, native: false }], running: true }
+        ui_live_frame(mut st)
+        let started = std.sys.Clock.now()
+        for _ in 0..5 { ui_live_frame(mut st) }
+        assert (std.sys.Clock.now() - started) / 1_000_000u64 < 300u64
+        assert Qjs.busy(st.live[0].js) == 1
+        // The frames it was busy for were skipped, and any other call waits for it.
+        assert qjs_call_json(st.live[0].js, "Count") == "1"
+        ui_live_close(mut st)
+    }
+}
+
+test "canvases are averaged down and repeated up" {
+    let c = Canvas { w: 4, h: 1, rgb: [0u8, 0u8, 0u8, 100u8, 0u8, 0u8, 200u8, 0u8, 0u8, 100u8, 0u8, 0u8].to_vec() }
+    assert canvas_resize(c, 2, 1).rgb == [50u8, 0u8, 0u8, 150u8, 0u8, 0u8]
+    let up = canvas_resize(c, 8, 2)
+    assert up.rgb.len() == 48u64 && up.rgb[6] == 100u8 && up.rgb[9] == 100u8 && up.rgb[24] == 0u8
+    assert canvas_resize(Canvas { w: 0, h: 0, rgb: [] }, 2, 1).rgb == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let f = OutputFrame { effect: parse_effect("solid:#ff0000"), brightness: 50 }
+    assert output_row(f, LiveSample {}, 2) == [127u8, 0u8, 0u8, 127u8, 0u8, 0u8]
+}
+
+test "the new controls draw and work through their buttons" {
+    provide { std.sys.MemFs } {
+        let st = UiState {
+            page: .Devices,
+            devices: [uil_dev(1u32, 1u32, 0)],
+            plugins: [uil_plugin("Mouse", 1u32, 1u32)],
+            netleds: NetLedStore { devices: [NetLedDevice { name: "Desk", address: "192.168.1.40", protocol: "wled" }] },
+            fusion_boards: [uil_dev(0x048du32, 0x5702u32, 0)],
+            lamps: [LampDevice { id: "L", name: "Bar", led_count: 8u32 }],
+            out_failed: ["net:Desk"],
+            running: true,
+        }
+        let w = ui.Scene.open<UiMsg>(1024u64, 1280.0, 2400.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let all = ui_all_text(w)
+        assert all.contains("no answer") && all.contains("RGB Fusion 2") && all.contains("Bar") && all.contains("2 lights")
+        for (page, tab) in [(UiPage.Library, UiSettingsTab.General), (UiPage.Macros, UiSettingsTab.Folders)] {
+            st.page = page
+            st.settings_open = tab is .Folders
+            st.settings_tab = tab
+            w.invalidate()
+            let _ = w.step_with(st, mut sh, text, ui_draw)
+        }
+        assert ui_all_text(w).contains("plugins found: 1")
+        // The options of a chosen script show under it.
+        st.settings_open = false
+        st.macro_input = "C:/m/Key Pressed.js"
+        st.macro_input_opts = [UiMacroOpt { property: "k", label: "Target Key", kind: "keycode" }, UiMacroOpt { property: "r", label: "On Release", kind: "boolean" }]
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let macros = ui_all_text(w)
+        assert macros.contains("Target Key") && macros.contains("a key, like F9 or A") && macros.contains("On Release")
+    }
+}
+

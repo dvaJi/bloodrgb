@@ -1,7 +1,7 @@
 /// Windows HID enumeration and I/O bindings.
 namespace bloodrgb
 
-extern service Hid {
+shareable extern service Hid {
     fn list_json(mut out: [u8]) -> i32 = "hid_list_json"
     fn open(path: std.ffi.CStr) -> i64 = "hid_open"
     fn close(h: i64) = "hid_close"

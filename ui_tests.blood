@@ -21,7 +21,7 @@ priv fn ui_node_text(w: ui.Scene<UiMsg>, id: ui.Id) -> str {
 }
 
 /// Every text node of the last committed frame, one per line, for substring checks.
-priv fn ui_all_text(w: ui.Scene<UiMsg>) -> str {
+fn ui_all_text(w: ui.Scene<UiMsg>) -> str {
     let d = w.slab.v.decl
     let out = ""
     let i: u64 = 0
@@ -130,7 +130,7 @@ test "clicking an effect button selects that effect" {
     let text = ui.OutlineText {}
     let st = ui_test_state()
     let _ = w.step_with(st, mut sh, text, ui_draw)
-    let id = ui_k("shell/main/lighting/stage/effects/eff1")
+    let id = ui_k("shell/main/lighting/stage/effects/#0/eff1")
     w.input_with(mut st, .Activate { id }, ui_draw, ui_test_on)
     assert st.effect_choice == 1u64
     let _ = w.step_with(st, mut sh, text, ui_draw)
@@ -190,7 +190,7 @@ test "apply_brightness scales canvas bytes at 0, 50 and 100 percent" {
 }
 
 test "effect choices cover every native effect kind" {
-    assert UI_EFFECT_LABELS.len() == 6u64
+    assert UI_EFFECT_LABELS.len() == 12u64
     assert UI_EFFECT_SPECS.len() == UI_EFFECT_LABELS.len()
     let e0 = parse_effect(UI_EFFECT_SPECS[0])
     assert e0.kind is .Solid
@@ -211,6 +211,8 @@ test "effect choices cover every native effect kind" {
         let st = UiState { effect_choice: i }
         assert ui_effect_spec(st) == UI_EFFECT_SPECS[i]
         assert ui_effect_label(st) == UI_EFFECT_LABELS[i]
+        assert ui_effect_tile(st) == .Some(i)
+        assert UI_EFFECT_LABELS[i] == ui_effect_label_for_kind(parse_effect(UI_EFFECT_SPECS[i]).kind)
     }
     assert ui_effect_choice_for_spec("unknown-spec") == UI_EFFECT_RAINBOW
     assert ui_effect_choice_for_spec("#ff0000") == 0u64
@@ -222,10 +224,10 @@ test "clicking an effect button selects the last effect choice through Activate"
     let text = ui.OutlineText {}
     let st = ui_test_state()
     let _ = w.step_with(st, mut sh, text, ui_draw)
-    let id = ui_k("shell/main/lighting/stage/effects/eff5")
+    let id = ui_k("shell/main/lighting/stage/effects/#1/eff11")
     w.input_with(mut st, .Activate { id }, ui_draw, ui_test_on)
-    assert st.effect_choice == 5u64
-    assert ui_effect_spec(st) == "ambience"
+    assert st.effect_choice == 11u64
+    assert ui_effect_spec(st) == "audio_spectrum"
     let _ = w.step_with(st, mut sh, text, ui_draw)
 }
 
@@ -378,7 +380,7 @@ test "brightness and effect choices update UiState and persist to settings.json"
         assert st.brightness == 40
         assert load_settings_at(path).brightness == 40
         let _ = w.step_with(st, mut sh, text, ui_draw)
-        w.input_with(mut st, .Activate { id: ui_k("shell/main/lighting/stage/effects/eff1") }, ui_draw,
+        w.input_with(mut st, .Activate { id: ui_k("shell/main/lighting/stage/effects/#0/eff1") }, ui_draw,
             { mut s, move msg, move cmds => {
                 let _ = ui_dispatch(mut s, move msg, mut cmds, path)
                 cmds
@@ -426,7 +428,7 @@ test "settings dialog opens over the page, switches sections and closes" {
     assert ui_all_text(w).contains("kbd.gain = 7")
     w.input_with(mut st, .Activate { id: menu.child("set_folders") }, ui_draw, ui_test_on)
     let _ = w.step_with(st, mut sh, text, ui_draw)
-    assert ui_node_text(w, ui_k("settings/center/middle/panel/split/content/body/dir0")) == "plugins"
+    assert ui_node_text(w, ui_k("settings/center/middle/panel/split/content/body/dirs/dir0/path")) == "plugins"
     w.input_with(mut st, .Activate { id: ui_k("settings/center/middle/panel/split/content/bar/close") }, ui_draw, ui_test_on)
     assert !st.settings_open
     let _ = w.step_with(st, mut sh, text, ui_draw)
@@ -1117,13 +1119,13 @@ test "player bar shows playlist controls and Next/Prev persist via dispatch" {
         let bad = UiState { settings: Settings { playlist: "missing-mix" }, page: .Library, lib_tab: .Playlist }
         let wb = ui.Scene.open<UiMsg>(96u64, 1280.0, 820.0)
         let _ = wb.step_with(bad, mut sh, text, ui_draw)
-        assert ui_all_text(wb).contains("could not read the playlist")
+        assert ui_all_text(wb).contains("\"missing-mix\" is empty or could not be read")
         assert wb.slab.shown.find(restart_id) is .None
         wb.input_with(mut bad, .Activate { id: next_id }, ui_draw, ui_test_on)
         assert bad.effect_choice == 1u64
         wb.input_with(mut bad, .Activate { id: prev_id }, ui_draw, ui_test_on)
         wb.input_with(mut bad, .Activate { id: prev_id }, ui_draw, ui_test_on)
-        assert bad.effect_choice == 5u64
+        assert bad.effect_choice == 11u64
     }
 }
 
@@ -1579,7 +1581,11 @@ test "devices merge HID interfaces and point at the plugin that supports them" {
     assert list[0].plugin == .Some(0u64) && list[1].plugin is .None
     assert ui_hex4(0x046du32) == "046d"
     assert ui_target_line(st) == "Test Rainbow"
+    // Playing lights the connected device, whatever is selected; switched off, the
+    // selected plugin runs simulated.
     st.plugin_choice = 1u64
+    assert ui_target_line(st) == "Test Rainbow"
+    st.settings.lights = [LightChoice { id: "plugin:Test Rainbow", on: false }]
     assert ui_target_line(st) == "Test Native (simulated)"
     assert ui_fit("Keyboard", 8u64) == "Keyboard" && ui_fit("Keyboards", 8u64) == "Keyboar…"
     // 8 characters of 10 pt OpenMono are 48 points; the ellipsis takes two of them.
@@ -1600,7 +1606,7 @@ test "ticks advance the shared animation and wrap" {
 }
 
 test "playback keeps one plugin open and reopens it when the selection changes" {
-    provide { std.sys.SystemFs, Qjs, Native, Capture, Bus, NvBus } {
+    provide { std.sys.SystemFs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
         let base = std.path.resolve("testdata") ?? ""
         let dir = std.test.TempDir.new_in(base, "ui_live")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -1616,19 +1622,25 @@ test "playback keeps one plugin open and reopens it when the selection changes" 
             brightness: 50,
         }
         ui_set_effect_spec(mut st, "solid:#c80000")
-        for _ in 0..3 { ui_live_frame(mut st) }
+        // The first frame opens the plugin; each later one waits for the one before.
+        for _ in 0..4 {
+            ui_live_frame(mut st)
+            Qjs.wait(st.live[0].js)
+        }
         assert st.frames == 3u64
-        assert qjs_call_json(st.live.js, "Log") == "\"i,100,100,100\""
+        assert qjs_call_json(st.live[0].js, "Log") == "\"i,100,100,100\""
         // A plugin that cannot be read closes the open one and is not retried.
         st.plugin_choice = 1u64
         ui_live_frame(mut st)
         ui_live_frame(mut st)
-        assert st.live.js == 0i64 && st.live.key != "" && st.status == "could not open Gone"
+        assert st.live.is_empty() && st.live_key != "" && st.status == "could not open Gone"
         assert st.frames == 3u64
         st.plugin_choice = 0u64
         ui_live_frame(mut st)
-        assert qjs_call_json(st.live.js, "Log") == "\"i,100\""
+        Qjs.wait(st.live[0].js)
+        ui_live_frame(mut st)
+        assert qjs_call_json(st.live[0].js, "Log") == "\"i,100\""
         ui_live_close(mut st)
-        assert st.live.js == 0i64 && st.live.key == ""
+        assert st.live.is_empty() && st.live_key == ""
     }
 }

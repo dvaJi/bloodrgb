@@ -683,8 +683,11 @@ pub fn apply_route(mut st: ActionState, route: ActionRoute) {
 /// Runs an Action script, interprets every emitted URL, applies each route to `st`
 /// and returns the routes in emission order (empty when the script fails or emits
 /// nothing; see `macro_error_text`).
-pub fn run_macro_action(file: str, mut st: ActionState) -> Vec<ActionRoute> needs { Macro } {
-    let urls = execute_action(file)
+pub fn run_macro_action(file: str, mut st: ActionState) -> Vec<ActionRoute> needs { Macro } { run_macro_action_opts(file, "", mut st) }
+
+/// `run_macro_action` with option values for the script (see `execute_action_opts`).
+pub fn run_macro_action_opts(file: str, options: str, mut st: ActionState) -> Vec<ActionRoute> needs { Macro } {
+    let urls = execute_action_opts(file, options, st.paused)
     let routes: Vec<ActionRoute> = []
     for u in urls {
         let r = parse_action_url(u)

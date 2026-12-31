@@ -88,7 +88,19 @@ typedef struct RjsHost {
     uint32_t gpu_sub_device;
     uint32_t gpu_bus_id;
     char gpu_name[64];
+    // Background calls (rjs_start): one worker, created on first use.
+    HANDLE worker, kick, idle;
+    volatile LONG quit;
+    char start_fn[32];
 } RjsHost;
+
+// Waits for a background call to finish and makes this thread the runtime's current one
+// (QuickJS measures its stack from there).
+static void rjs_sync(RjsHost *h) {
+    if (!h->worker) return;
+    WaitForSingleObject(h->idle, INFINITE);
+    JS_UpdateStackTop(h->rt);
+}
 
 static void set_err(RjsHost *h, const char *msg) {
     snprintf(h->err, sizeof h->err, "%s", msg ? msg : "");
@@ -2726,6 +2738,15 @@ int64_t rjs_new(void) {
 void rjs_free(int64_t hh) {
     if (!hh) return;
     RjsHost *h = (RjsHost *)(intptr_t)hh;
+    if (h->worker) {
+        rjs_sync(h);
+        InterlockedExchange(&h->quit, 1);
+        SetEvent(h->kick);
+        WaitForSingleObject(h->worker, INFINITE);
+        CloseHandle(h->worker);
+    }
+    if (h->kick) CloseHandle(h->kick);
+    if (h->idle) CloseHandle(h->idle);
     if (h->hid) hid_close(h->hid);
     if (h->serial_handle) {
         serial_close(h->serial_handle);
@@ -2823,9 +2844,7 @@ int32_t rjs_describe(int64_t hh, char *out, int32_t cap) {
     return rc;
 }
 
-int32_t rjs_call(int64_t hh, const char *fn, char *out, int32_t cap) {
-    RjsHost *h = (RjsHost *)(intptr_t)hh;
-    if (!h || !fn || !out || cap <= 0) return -1;
+static int32_t rjs_call_now(RjsHost *h, const char *fn, char *out, int32_t cap) {
     if (!h->has_ns) {
         set_err(h, "no plugin loaded");
         return -1;
@@ -2859,6 +2878,67 @@ int32_t rjs_call(int64_t hh, const char *fn, char *out, int32_t cap) {
     int32_t rc = copy_js_string(h, json, out, cap);
     JS_FreeValue(h->ctx, json);
     return rc;
+}
+
+int32_t rjs_call(int64_t hh, const char *fn, char *out, int32_t cap) {
+    RjsHost *h = (RjsHost *)(intptr_t)hh;
+    if (!h || !fn || !out || cap <= 0) return -1;
+    rjs_sync(h);
+    return rjs_call_now(h, fn, out, cap);
+}
+
+// GPU plugins share one NVAPI port, so their background calls take turns.
+static SRWLOCK g_gpu_turn = SRWLOCK_INIT;
+
+static DWORD WINAPI rjs_worker(LPVOID arg) {
+    RjsHost *h = (RjsHost *)arg;
+    char out[4096];
+    for (;;) {
+        WaitForSingleObject(h->kick, INFINITE);
+        if (h->quit) return 0;
+        JS_UpdateStackTop(h->rt);
+        int gpu = h->gpu_bus;
+        if (gpu) AcquireSRWLockExclusive(&g_gpu_turn);
+        rjs_call_now(h, h->start_fn, out, sizeof out);
+        if (gpu) ReleaseSRWLockExclusive(&g_gpu_turn);
+        SetEvent(h->idle);
+    }
+}
+
+// Calls the plugin's `fn` on the host's own thread and returns at once: 1 when started,
+// 0 while the previous call is still running. Without a thread it is called here.
+int32_t rjs_start(int64_t hh, const char *fn) {
+    RjsHost *h = (RjsHost *)(intptr_t)hh;
+    if (!h || !fn || strlen(fn) >= sizeof h->start_fn) return -1;
+    if (!h->worker) {
+        if (!h->kick) h->kick = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!h->idle) h->idle = CreateEventW(NULL, TRUE, TRUE, NULL);
+        // Like the main thread, room for QuickJS's own 1 MiB limit and the C below it.
+        if (h->kick && h->idle)
+            h->worker = CreateThread(NULL, 8u << 20, rjs_worker, h, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!h->worker) {
+            char out[4096];
+            rjs_call_now(h, fn, out, sizeof out);
+            return 1;
+        }
+    }
+    if (WaitForSingleObject(h->idle, 0) != WAIT_OBJECT_0) return 0;
+    snprintf(h->start_fn, sizeof h->start_fn, "%s", fn);
+    ResetEvent(h->idle);
+    SetEvent(h->kick);
+    return 1;
+}
+
+// 1 while a background call is running.
+int32_t rjs_busy(int64_t hh) {
+    RjsHost *h = (RjsHost *)(intptr_t)hh;
+    return h && h->worker && WaitForSingleObject(h->idle, 0) != WAIT_OBJECT_0;
+}
+
+// Waits for the background call, if any.
+void rjs_wait(int64_t hh) {
+    RjsHost *h = (RjsHost *)(intptr_t)hh;
+    if (h) rjs_sync(h);
 }
 
 // rjs_scan_bus_json(h, out, cap): calls the loaded plugin's exported
@@ -3241,6 +3321,7 @@ int32_t rjs_validate(int64_t hh, int32_t iface, int32_t usage, int32_t usage_pag
 void rjs_set_param(int64_t hh, const char *name, const char *json_literal) {
     RjsHost *h = (RjsHost *)(intptr_t)hh;
     if (!h || !name || !json_literal) return;
+    rjs_sync(h);
     JSValue v = JS_ParseJSON(h->ctx, json_literal, strlen(json_literal), name);
     if (JS_IsException(v)) {
         JSValue e = JS_GetException(h->ctx);
@@ -3278,6 +3359,7 @@ void rjs_set_param(int64_t hh, const char *name, const char *json_literal) {
 void rjs_set_canvas(int64_t hh, const uint8_t *rgb, size_t len, int32_t w, int32_t hgt) {
     RjsHost *h = (RjsHost *)(intptr_t)hh;
     if (!h || !rgb || w <= 0 || hgt <= 0) return;
+    rjs_sync(h);
     size_t n = (size_t)w * (size_t)hgt * 3;
     if (len < n) return;
     uint8_t *nb = (uint8_t *)malloc(n);

@@ -214,8 +214,8 @@ test "GPU bus shim routes writes to the GPU port and rejects on absent addresses
 }
 
 
-test "ui_render_one routes GPU plugins through the GPU bus branch" {
-    provide { std.sys.SystemFs, Qjs, Native, Capture, std.sys.Clock.Live, Bus, NvBus } {
+test "ui_send_once routes GPU plugins through the GPU bus branch" {
+    provide { HtmlFx, std.sys.SystemFs, Qjs, Native, Capture, std.sys.Clock.Live, Bus, NvBus } {
         let plugins: Vec<PluginEntry> = [
             PluginEntry {
                 path: "testdata/gpubus/syn_gpu_bound.js",
@@ -229,17 +229,18 @@ test "ui_render_one routes GPU plugins through the GPU bus branch" {
             },
         ].to_vec()
         let s = UiState { plugins }
-        ui_render_one(mut s)
-        assert s.frames == 1u64
+        ui_send_once(mut s)
         assert s.smbus_scanned
         assert s.smbus_plugin == "Syn GPU Bound"
         if nvbus_available() && nvbus_gpu_count() > 0 {
             assert s.smbus_addr == 66
             assert s.smbus_gpu == 0
             assert s.status.contains("gpu frame rendered (device gpu=0 0x42)")
+            assert s.frames == 1u64
         } else {
             assert s.smbus_addr == -1
-            assert s.status.contains("(simulated)")
+            // Without its card it must not run: the bus it would write to is another one.
+            assert s.status == "Syn GPU Bound was not found on this computer" && s.frames == 0u64
         }
         assert ui_smbus_line(s).starts_with("GPU:")
     }

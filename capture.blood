@@ -2,7 +2,7 @@
 /// device's RMS level (see `vendor/capture_win.c`).
 namespace bloodrgb
 
-extern service Capture {
+shareable extern service Capture {
     fn screen_count() -> i32 = "capture_screen_count"
     fn sample(index: i32, mut out: [u8], w: i32, h: i32) -> i32 = "capture_screen_sample"
     fn audio_level() -> i32 = "capture_audio_level"

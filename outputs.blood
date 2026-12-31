@@ -1,0 +1,134 @@
+/// Lights that are not plugins: network LEDs, Gigabyte Fusion 2 headers and Windows
+/// Dynamic Lighting. `outputs_work` drives them on its own thread, because a bulb that
+/// is switched off may take seconds to answer; the window only posts what to show.
+namespace bloodrgb
+
+/// Pixels in the strip that carries a screen or HTML picture to the worker.
+pub const OUTPUT_STRIP: i32 = 64
+
+/// Which lights to drive. Nothing (the default) releases all of them.
+pub struct OutputPlan {
+    pub net: Vec<NetLedDevice> = []
+    pub fusion: Vec<HidDevice> = []
+    /// LED count per Fusion 2 header.
+    pub leds: Vec<u32> = []
+    pub lamps: Vec<LampDevice> = []
+}
+
+/// One moment of the effect. `strip` holds `OUTPUT_STRIP` RGB pixels for effects that
+/// come from a picture, and is empty for the ones that are computed.
+pub struct OutputFrame {
+    pub effect: Effect
+    pub tick: u32 = 0u32
+    pub brightness: i32 = 100
+    pub strip: Vec<u8> = []
+}
+
+/// What the window and the worker exchange. The window writes the first group and
+/// bumps `plan_seq` / `frame_seq`; the worker writes the second.
+pub struct OutputPost {
+    pub plan: OutputPlan = OutputPlan {}
+    pub plan_seq: u64 = 0u64
+    pub frame: Option<OutputFrame> = .None
+    pub frame_seq: u64 = 0u64
+    pub stop: bool = false
+
+    /// What the audio effects hear, sampled here since recording takes a while.
+    pub sample: LiveSample = LiveSample {}
+    /// Ids (`output_*_id`) of the lights that could not be reached.
+    pub failed: Vec<str> = []
+}
+
+pub fn output_net_id(name: str) -> str { "net:${name}" }
+pub fn output_lamp_id(id: str) -> str { "lamp:${id}" }
+pub const OUTPUT_FUSION_ID: str = "fusion2"
+
+/// The row of `width` pixels a light shows for `f`, dimmed by its brightness.
+pub fn output_row(f: OutputFrame, sample: LiveSample, width: i32) -> Vec<u8> {
+    let row = if f.strip.is_empty() {
+        sampled_canvas(f.effect, sample, width, 1, f.tick)
+    } else {
+        canvas_resize(Canvas { w: OUTPUT_STRIP, h: 1, rgb: f.strip.clone() }, width, 1)
+    }
+    apply_brightness(row, f.brightness).rgb
+}
+
+/// Drives the posted lights until `stop`. Every change of the plan closes the old ones
+/// (ending E1.31 streams and giving Fusion 2 back to the board) and opens the new.
+pub fn outputs_work(post: std.sync.Mutex<OutputPost>)
+    needs { Hid, WinRtLights, Capture, std.sys.Net, std.sys.Clock } {
+    let seen_frame: u64 = 0u64
+    let stop = false
+    while !stop {
+        let (plan, plan_seq): (OutputPlan, u64) = post.with { mut p => (p.plan.clone(), p.plan_seq) }
+        let failed: Vec<str> = []
+        let sessions: Vec<NetLedSession> = []
+        let net_ids: Vec<str> = []
+        let fds = Vec.new_linear<std.os.Fd>()
+        for d in plan.net {
+            // Opening may take seconds; leave at once when the window is closing.
+            if outputs_moved_on(post, plan_seq) { break }
+            let before = sessions.len()
+            netled_open(d, mut sessions, mut fds)
+            let id = output_net_id(d.name)
+            if sessions.len() == before { failed.push(id) } else { net_ids.push(id) }
+        }
+        let boards: Vec<FusionSession> = []
+        for d in plan.fusion { boards.push(fusion2_session_open(d.path, d.vendor_id, d.product_id, plan.leds, false)) }
+        for b in boards { if !b.ok { failed.push(OUTPUT_FUSION_ID.clone()) } }
+        let lamps_on: Vec<bool> = Vec.filled<bool>(plan.lamps.len(), true)
+        let reported: u64 = failed.len()
+        post.with { mut p => { p.failed = failed.clone() } }
+
+        while true {
+            let (gone, now_seq, frame_seq, frame): (bool, u64, u64, Option<OutputFrame>) =
+                post.with { mut p => (p.stop, p.plan_seq, p.frame_seq, p.frame.clone()) }
+            stop = gone
+            if gone || now_seq != plan_seq { break }
+            if frame is .Some(f) && frame_seq != seen_frame {
+                seen_frame = frame_seq
+                let sample = live_sample(f.effect)
+                post.with { mut p => { p.sample = sample.clone() } }
+                for i in 0..sessions.len() {
+                    if sessions[i].failed { continue }
+                    netled_frame(fds[i], mut sessions[i], output_row(f, sample, sessions[i].width))
+                    if sessions[i].failed { failed.push(net_ids[i].clone()) }
+                }
+                for i in 0..boards.len() {
+                    if !boards[i].ok { continue }
+                    for h in 0..boards[i].orders.len() {
+                        let count = boards[i].counts[h]
+                        if count > 0u32 && boards[i].ok {
+                            fusion2_session_pixels(mut boards[i], h, output_row(f, sample, count.to_i32()))
+                        }
+                    }
+                    if !boards[i].ok { failed.push(OUTPUT_FUSION_ID.clone()) }
+                }
+                for i in 0..plan.lamps.len() {
+                    if !lamps_on[i] { continue }
+                    let d = plan.lamps[i]
+                    let n = std.num.clamp(d.led_count, 1u32, 1024u32).to_i32()
+                    if wdl_set_canvas(d.id, Canvas { w: n, h: 1, rgb: output_row(f, sample, n) }) < 0 {
+                        lamps_on[i] = false
+                        failed.push(output_lamp_id(d.id))
+                    }
+                }
+                if failed.len() != reported {
+                    reported = failed.len()
+                    post.with { mut p => { p.failed = failed.clone() } }
+                }
+            } else {
+                // Nothing new: look again soon while playing, seldom otherwise.
+                std.time.sleep(std.time.millis(if frame is .Some(_) { 4i64 } else { 60i64 }))
+            }
+        }
+
+        for i in 0..sessions.len() { netled_end(fds[i], mut sessions[i]) }
+        Vec.drain_with(move fds) { move fd => std.sys.Net.close_quiet(move fd) }
+        for i in 0..boards.len() { fusion2_session_close(mut boards[i], true) }
+    }
+}
+
+priv fn outputs_moved_on(post: std.sync.Mutex<OutputPost>, plan_seq: u64) -> bool {
+    post.with { mut p => p.stop || p.plan_seq != plan_seq }
+}

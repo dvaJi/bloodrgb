@@ -248,7 +248,7 @@ static const char *MACRO_BOOTSTRAP_JS =
     "  IncrementGlobalBrightness(v) { __macroRec('brightness/increment/' + Math.trunc(Number(v) || 0)); },\n"
     "  ApplyEffectPreset(e, p) { __macroRec('effect/preset/' + String(e) + '/' + String(p)); },\n"
     "  SetCanvasPauseState(p) { __macroRec('canvas/pause/' + (p ? 'true' : 'false')); },\n"
-    "  GetCanvasPauseState() { return false; },\n"
+    "  GetCanvasPauseState() { return !!globalThis.__canvasPaused; },\n"
     "  SetDeviceEnabled(n, e) { __macroRec('device/enabled/' + String(n) + '/' + (e ? 'true' : 'false')); },\n"
     "  GetDeviceEnabled(n) { return true; },\n"
     "  SetEffectShuffle(b) { __macroRec('effect/shuffle/' + (b ? 'true' : 'false')); },\n"
@@ -678,7 +678,11 @@ int32_t macro_list_json(const char *dir, char *out, int32_t cap) {
     return rc;
 }
 
-int32_t macro_execute_json(const char *file, char *out, int32_t cap) {
+static void macro_apply_overrides(JSContext *ctx, JSValueConst obj, const char *opts_json);
+
+// Runs an Action script with `opts_json` (a flat JSON object, may be NULL or empty) over
+// its Options defaults. `paused` is what signalrgb.GetCanvasPauseState() answers.
+int32_t macro_execute_json_opts(const char *file, const char *opts_json, int32_t paused, char *out, int32_t cap) {
     macro_set_error("");
     if (!file || !out || cap <= 0) {
         macro_set_error("macro_execute_json: bad arguments");
@@ -726,6 +730,10 @@ int32_t macro_execute_json(const char *file, char *out, int32_t cap) {
     if (!JS_IsUndefined(ns)) JS_FreeValue(ctx, ns);
 
     if (err == 0) {
+        JSValue g = JS_GetGlobalObject(ctx);
+        JS_SetPropertyStr(ctx, g, "__canvasPaused", JS_NewBool(ctx, paused != 0));
+        JS_FreeValue(ctx, g);
+        macro_apply_overrides(ctx, obj, opts_json);
         JSValue on_exec = JS_GetPropertyStr(ctx, obj, "onExecute");
         if (JS_IsException(on_exec)) {
             macro_clear_exception(ctx);
@@ -770,6 +778,10 @@ int32_t macro_execute_json(const char *file, char *out, int32_t cap) {
     }
     sb_free(&b);
     return rc;
+}
+
+int32_t macro_execute_json(const char *file, char *out, int32_t cap) {
+    return macro_execute_json_opts(file, NULL, 0, out, cap);
 }
 
 int32_t macro_foreground_name(char *out, size_t cap) {

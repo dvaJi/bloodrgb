@@ -5,7 +5,7 @@
 /// a negative result when WinRT activation or the device is unavailable.
 namespace bloodrgb
 
-extern service WinRtLights {
+shareable extern service WinRtLights {
     fn list_json(mut out: [u8]) -> i32 = "wdl_list_json"
     fn set_colors(id: std.ffi.CStr, rgb: [u8], count: i32) -> i32 = "wdl_set_colors"
     fn set_color_all(id: std.ffi.CStr, r: u8, g: u8, b: u8) -> i32 = "wdl_set_color_all"

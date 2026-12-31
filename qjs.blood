@@ -8,6 +8,9 @@ extern service Qjs {
     fn error(h: i64, mut out: [u8]) -> i32 = "rjs_error"
     fn describe(h: i64, mut out: [u8]) -> i32 = "rjs_describe"
     fn call(h: i64, fn_name: std.ffi.CStr, mut out: [u8]) -> i32 = "rjs_call"
+    fn start(h: i64, fn_name: std.ffi.CStr) -> i32 = "rjs_start"
+    fn busy(h: i64) -> i32 = "rjs_busy"
+    fn wait(h: i64) = "rjs_wait"
     fn scan_bus(h: i64, mut out: [u8]) -> i32 = "rjs_scan_bus_json"
     fn bus_bind(h: i64, addr: i32) -> i32 = "rjs_bus_bind"
     fn bus_set_gpu(h: i64, gpu_index: i32, port_id: i32) -> i32 = "rjs_bus_set_gpu"
@@ -64,6 +67,13 @@ pub fn qjs_call_json(h: i64, name: str) -> str needs { Qjs } {
         if n <= 0 { return "" }
         std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
     }
+}
+
+/// Calls the plugin's `name` on the host's own thread, so its pauses and slow writes do
+/// not hold up the caller. False while the previous call is still running; every other
+/// call on the host waits for it.
+pub fn qjs_start(h: i64, name: str) -> bool needs { Qjs } {
+    provide { std.mem.Arena } { Qjs.start(h, std.ffi.CStr.from_str(name) ?? c"") == 1 }
 }
 
 /// Calls the loaded plugin's exported `Scan(bus)` with the JS `bus` global and

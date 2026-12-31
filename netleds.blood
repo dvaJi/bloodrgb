@@ -153,7 +153,7 @@ priv fn netled_local_address(address: str) -> bool {
     }
 }
 
-priv fn netled_protocol_ok(protocol: str) -> bool {
+fn netled_protocol_ok(protocol: str) -> bool {
     protocol == "ddp" || protocol == "e131" || protocol == "wled" || protocol == "lifx" || protocol == "yeelight"
 }
 
@@ -634,7 +634,7 @@ pub fn netled_probe_wled(address: str, port: u16) -> Option<WledInfo> needs { st
 
 /// One device being driven. Its socket sits at the same index in a separate
 /// list, because sockets are linear.
-priv struct NetLedSession {
+struct NetLedSession {
     protocol: str,
     addr: std.sys.SocketAddr,
     width: i32,
@@ -667,7 +667,7 @@ priv fn netled_send(fd: std.os.Fd, mut s: NetLedSession, bytes: [u8]) needs { st
 
 /// Opens `d` and appends its session and socket; a device that cannot be reached
 /// or is not usable appends nothing.
-priv fn netled_open(d: NetLedDevice, mut sessions: Vec<NetLedSession>, mut fds: Vec<std.os.Fd>) needs { std.sys.Net, std.sys.Clock } {
+fn netled_open(d: NetLedDevice, mut sessions: Vec<NetLedSession>, mut fds: Vec<std.os.Fd>) needs { std.sys.Net, std.sys.Clock } {
     let port: u16 = if d.protocol == "ddp" || d.protocol == "wled" { NETLEDS_PORT_DDP }
         else if d.protocol == "e131" { NETLEDS_PORT_E131 }
         else if d.protocol == "lifx" { NETLEDS_PORT_LIFX }
@@ -716,7 +716,7 @@ priv fn netled_open(d: NetLedDevice, mut sessions: Vec<NetLedSession>, mut fds: 
 
 /// Sends one tick's canvas to one device. Single lights skip unchanged colours,
 /// and Yeelight also skips colours that would exceed its command quota.
-priv fn netled_frame(fd: std.os.Fd, mut s: NetLedSession, rgb: Vec<u8>) needs { std.sys.Net, std.sys.Clock } {
+fn netled_frame(fd: std.os.Fd, mut s: NetLedSession, rgb: Vec<u8>) needs { std.sys.Net, std.sys.Clock } {
     if s.failed { return }
     if s.protocol == "ddp" || s.protocol == "wled" {
         let (pkts, next) = ddp_packets(rgb, s.rgbw, s.seq)
@@ -753,6 +753,14 @@ priv fn netled_e131_frame(fd: std.os.Fd, mut s: NetLedSession, rgb: Vec<u8>, ter
     for p in pkts { netled_send(fd, mut s, p.view_of()) }
 }
 
+/// Ends the stream of one device: E1.31 receivers get three terminated packets per
+/// universe, the others need nothing.
+fn netled_end(fd: std.os.Fd, mut s: NetLedSession) needs { std.sys.Net } {
+    if s.protocol != "e131" || s.packets == 0u64 { return }
+    let black: Vec<u8> = Vec.zeroed_u8(s.width.to_u64() * 3u64)
+    for _round in 0u32..3u32 { netled_e131_frame(fd, mut s, black, true) }
+}
+
 /// Renders `effect` to every device for `frames` ticks at `fps` (0 = no pacing).
 /// All devices are opened first and then get each tick together, so they stay in
 /// step. Returns (devices that sent at least one packet, packets/lines sent).
@@ -787,10 +795,7 @@ pub fn netled_run(devices: Vec<NetLedDevice>, effect: Effect, frames: u32, fps: 
     let packets_sent: u64 = 0u64
     let k: u64 = 0u64
     while k < sessions.len() {
-        if sessions[k].protocol == "e131" && sessions[k].packets > 0u64 {
-            let black: Vec<u8> = Vec.zeroed_u8(sessions[k].width.to_u64() * 3u64)
-            for _round in 0u32..3u32 { netled_e131_frame(fds[k], mut sessions[k], black, true) }
-        }
+        netled_end(fds[k], mut sessions[k])
         if sessions[k].packets > 0u64 {
             devices_sent += 1u64
             packets_sent += sessions[k].packets
