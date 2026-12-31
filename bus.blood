@@ -1,0 +1,230 @@
+/// SMBus/bus backend surface for SMBUS-type SignalRGB plugins.
+/// Backed by PawnIO, the open-source signed Windows I/O driver by namazso
+/// (never SignalRGB's driver): when PawnIO and one of the official signed SMBus
+/// modules is installed, real SMBus transactions run through ioctl_smbus_xfer.
+/// Module lookup (lazy, on first use): %LOCALAPPDATA%\bloodrgb\pawnio\ then
+/// <exe dir>\pawnio\ with SmbusPIIX4.bin (AMD, kind 1), SmbusI801.bin (Intel,
+/// kind 2), SmbusNCT6793.bin (Nuvoton, kind 3). Without PawnIO or a signed
+/// module every operation fails cleanly: bus_available() is false, bus_kind()
+/// is 0, reads/writes return negative errors instead of faking success.
+namespace bloodrgb
+
+/// Identity snapshot decoded from `bus_identity_json`:
+/// `available`, `kind` (0 none, 1 PIIX4/AMD, 2 i801/Intel, 3 NCT6793/Nuvoton),
+/// `controller` tag, `base` I/O base, `pci` controller PCI ids
+/// (vendor|device<<16|subvendor<<32|subdevice<<48), split fields and `error`.
+@derive(std.Json)
+pub struct BusIdentity {
+    available: bool = false,
+    kind: i32 = 0,
+    controller: str = "",
+    base: u32 = 0,
+    pci: u64 = 0,
+    vendor: u32 = 0,
+    product: u32 = 0,
+    subvendor: u32 = 0,
+    subdevice: u32 = 0,
+    error: i32 = 0,
+}
+
+extern service Bus {
+    fn available() -> i32 = "bus_available"
+    fn init() -> i32 = "bus_init"
+    fn kind() -> i32 = "bus_kind"
+    fn identity_json(mut out: [u8]) -> i32 = "bus_identity_json"
+    fn name(mut out: [u8]) -> i32 = "bus_name"
+    fn load_module(path: std.ffi.CStr) -> i32 = "bus_load_module"
+    fn port() -> i32 = "bus_port"
+    fn set_port(port: i32) -> i32 = "bus_set_port"
+    fn last_error() -> i32 = "bus_last_error"
+    fn read_byte(addr: i32, reg: i32, mut out: [u8]) -> i32 = "bus_read_byte"
+    fn write_byte(addr: i32, reg: i32, val: u8) -> i32 = "bus_write_byte"
+    fn read_byte_val(addr: i32, reg: i32) -> i32 = "bus_read_byte_val"
+    fn write_byte_val(addr: i32, reg: i32, val: i32) -> i32 = "bus_write_byte_val"
+    fn read_word_val(addr: i32, reg: i32) -> i32 = "bus_read_word_val"
+    fn write_word_val(addr: i32, reg: i32, val: i32) -> i32 = "bus_write_word_val"
+    fn quick_write(addr: i32) -> i32 = "bus_quick_write"
+    fn read_byte_noreg(addr: i32) -> i32 = "bus_read_byte_noreg"
+    fn block_read(addr: i32, reg: i32, mut out: [u8]) -> i32 = "bus_block_read"
+    fn block_write(addr: i32, reg: i32, data: [u8]) -> i32 = "bus_block_write"
+    fn block_read_noreg(addr: i32, len: i32, mut out: [u8]) -> i32 = "bus_block_read_noreg"
+    fn block_write_noreg(addr: i32, data: [u8]) -> i32 = "bus_block_write_noreg"
+    fn build_execute_input(name: std.ffi.CStr, ins: [u64], mut out: [u8]) -> i32 = "bus_build_execute_input"
+}
+
+/// True only when PawnIO opened AND a signed SMBus module initialized.
+pub fn bus_available() -> bool needs { Bus } {
+    Bus.available() == 1
+}
+
+/// Forces a fresh lazy-init attempt (open PawnIO + scan module dirs).
+/// Returns true when a controller became available. Subsequent `bus_available`
+/// calls use the cached result; calling this again retries after a failure.
+pub fn bus_init() -> bool needs { Bus } {
+    Bus.init() == 1
+}
+
+/// Detected controller kind: 0 none/unavailable, 1 PIIX4 (AMD), 2 i801
+/// (Intel), 3 NCT6793 (Nuvoton).
+pub fn bus_kind() -> i32 needs { Bus } {
+    Bus.kind()
+}
+
+/// Raw JSON identity document, e.g.
+/// `{"available":false,"kind":0,"controller":"","base":0,"pci":0,"vendor":0,
+///   "product":0,"subvendor":0,"subdevice":0,"error":-1}`.
+pub fn bus_identity_json() -> str needs { Bus } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = Bus.identity_json(mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Decoded identity; .None when the JSON fails to decode (never on the normal
+/// unavailable path, which yields `available == false`).
+pub fn bus_identity() -> Option<BusIdentity> needs { Bus } {
+    let text = bus_identity_json()
+    if text.is_empty() { return .None }
+    try {
+        .Some(std.json.decode<BusIdentity>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Controller tag ("PIIX4", "i801", "NCT6793"); "" while unavailable.
+pub fn bus_name() -> str needs { Bus } {
+    let buf = Vec.filled<u8>(64, 0)
+    let n = Bus.name(mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Loads one signed PawnIO SMBus module binary from `path` (e.g. the official
+/// SmbusPIIX4.bin). Opens a fresh PawnIO handle, LOAD_BINARY, then
+/// ioctl_identity; adopts only recognised PIIX4/i801/NCT tags. Returns 1 on
+/// adoption, negative when the file is missing/unreadable/not a valid signed
+/// module or PawnIO is absent.
+pub fn bus_load_module(path: str) -> i32 needs { Bus } {
+    if path.is_empty() { return -2 }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? c""
+        Bus.load_module(cpath)
+    }
+}
+
+/// Current PIIX4 controller port (0..4); 0 when unset/unavailable.
+pub fn bus_port() -> i32 needs { Bus } {
+    Bus.port()
+}
+
+/// Selects the PIIX4 SMBus port (0..4, or -1 to query the current port and
+/// store it). Only valid on kind 1; returns 0 on success, negative otherwise.
+/// Uses PawnIO ioctl_piix4_port_sel under the named SMBus mutant best-effort.
+pub fn bus_set_port(port: i32) -> i32 needs { Bus } {
+    Bus.set_port(port)
+}
+
+/// Last negative error observed by the backend (0 while healthy).
+pub fn bus_last_error() -> i32 needs { Bus } {
+    Bus.last_error()
+}
+
+/// Reads one SMBus register byte (BYTE_DATA read) from 7-bit address `addr`;
+/// .None while unavailable or on a negative bus error.
+pub fn bus_read_byte(addr: i32, reg: i32) -> Option<u8> needs { Bus } {
+    let out = Vec.filled<u8>(1, 0)
+    let n = Bus.read_byte(addr, reg, mut out)
+    let b = out.get_cloned(0) ?? 0u8
+    if n == 1 { .Some(b) } else { .None }
+}
+
+/// Writes one SMBus register byte (BYTE_DATA write); returns 0 on success,
+/// negative error code (including -1 while unavailable).
+pub fn bus_write_byte(addr: i32, reg: i32, val: u8) -> i32 needs { Bus } {
+    Bus.write_byte(addr, reg, val)
+}
+
+/// Direct value read: 0..255 on success, negative error code.
+pub fn bus_read_byte_value(addr: i32, reg: i32) -> i32 needs { Bus } {
+    Bus.read_byte_val(addr, reg)
+}
+
+/// Direct write: 0 on success, negative error code.
+pub fn bus_write_byte_value(addr: i32, reg: i32, val: u8) -> i32 needs { Bus } {
+    Bus.write_byte(addr, reg, val)
+}
+
+/// Reads one SMBus word (WORD_DATA read, little-endian); .None on failure.
+pub fn bus_read_word(addr: i32, reg: i32) -> Option<u16> needs { Bus } {
+    let v = Bus.read_word_val(addr, reg)
+    if v >= 0 && v <= 65535 { .Some(v.to_u16()) } else { .None }
+}
+
+/// Writes one SMBus word (WORD_DATA write, little-endian); 0 on success.
+pub fn bus_write_word(addr: i32, reg: i32, val: u16) -> i32 needs { Bus } {
+    Bus.write_word_val(addr, reg, val.to_i32())
+}
+
+/// SMBus quick write probe (protocol 0). 0 when a device ACKed the address,
+/// negative when there is no response or the bus is unavailable.
+pub fn bus_write_quick(addr: i32) -> i32 needs { Bus } {
+    Bus.quick_write(addr)
+}
+
+/// SMBus receive byte without a command/register (protocol 1): 0..255 on
+/// success, negative error code.
+pub fn bus_read_byte_noreg(addr: i32) -> i32 needs { Bus } {
+    Bus.read_byte_noreg(addr)
+}
+
+/// SMBus block read (protocol 5) max 32 bytes; empty on failure/unavailable.
+pub fn bus_read_block(addr: i32, reg: i32) -> Vec<u8> needs { Bus } {
+    let buf = Vec.filled<u8>(32, 0)
+    let n = Bus.block_read(addr, reg, mut buf)
+    if n <= 0 { return [] }
+    let take = n.to_u64()
+    if take > 32u64 { return buf.slice(0, 32u64) }
+    buf.slice(0, take)
+}
+
+/// Raw block read returning the byte count (1..32) or negative error.
+pub fn bus_read_block_raw(addr: i32, reg: i32, mut out: [u8]) -> i32 needs { Bus } {
+    Bus.block_read(addr, reg, mut out)
+}
+
+/// SMBus block write (protocol 5): `data` must be 1..32 bytes; 0 on success.
+pub fn bus_write_block(addr: i32, reg: i32, data: [u8]) -> i32 needs { Bus } {
+    Bus.block_write(addr, reg, data)
+}
+
+/// I2C block data read without a register (protocol 8, i801 only): up to `len`
+/// bytes; empty on failure/unavailable.
+pub fn bus_read_block_noreg(addr: i32, len: i32) -> Vec<u8> needs { Bus } {
+    let buf = Vec.filled<u8>(32, 0)
+    let n = Bus.block_read_noreg(addr, len, mut buf)
+    if n <= 0 { return [] }
+    let take = n.to_u64()
+    if take > 32u64 { return buf.slice(0, 32u64) }
+    buf.slice(0, take)
+}
+
+/// Raw no-register block read returning the byte count or negative error.
+pub fn bus_read_block_noreg_raw(addr: i32, len: i32, mut out: [u8]) -> i32 needs { Bus } {
+    Bus.block_read_noreg(addr, len, mut out)
+}
+
+/// I2C block data write without a register (protocol 8, i801 only): 1..32 bytes.
+pub fn bus_write_block_noreg(addr: i32, data: [u8]) -> i32 needs { Bus } {
+    Bus.block_write_noreg(addr, data)
+}
+
+/// Pure contract probe for PawnIO EXECUTE_FN input packing: writes the 32-byte
+/// NUL-padded `name` then the little-endian `ins` cells into `out`; returns
+/// bytes written (32 + 8*ins.len()) or negative on bad arguments.
+pub fn bus_execute_input_probe(name: str, ins: [u64], mut out: [u8]) -> i32 needs { Bus } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c""
+        Bus.build_execute_input(cname, ins, mut out)
+    }
+}

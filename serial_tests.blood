@@ -1,0 +1,298 @@
+/// Tests for the Windows serial backend (serial.blood + vendor/serial_win.c)
+/// and the @SignalRGB/serial JS module bridge (vendor/rjs_host.c).
+/// Deterministic: no test requires a real COM port to be present.
+namespace bloodrgb
+
+@derive(std.Json)
+struct SerialProbeResult {
+    types_ok: bool,
+    ports_is_array: bool,
+    ports_all_strings: bool,
+    ports_have_com: bool,
+    connected: bool,
+    info_shape_ok: bool,
+    read_is_array: bool,
+    read_len: i32,
+}
+
+@derive(std.Json)
+struct SerialConnectProbe {
+    connect_result: bool,
+    connected: bool,
+    write_ok: bool,
+    read_len: i32,
+    threw: str,
+    after: bool,
+}
+
+@derive(std.Json)
+struct SerialLoopProbe {
+    skipped: bool,
+    connected_first: bool,
+    conn_consistent: bool,
+    write_ok: bool,
+    read_len: i32,
+    after_disconnect: bool,
+    threw: str,
+}
+
+test "serial list returns a well-formed COM port array" {
+    provide { Serial } {
+        let ports = serial_list()
+        for p in ports {
+            assert !p.is_empty()
+            assert p.starts_with("COM")
+        }
+        // No duplicates are reported.
+        let i: u64 = 0
+        while i < ports.len() {
+            let j = i + 1u64
+            while j < ports.len() {
+                assert ports[i] != ports[j]
+                j += 1u64
+            }
+            i += 1u64
+        }
+    }
+}
+
+test "serial port info tolerates unknown and empty ports" {
+    provide { Serial } {
+        assert serial_port_info("").is_none()
+        match serial_port_info("COM999") {
+            .Some(info) => {
+                assert info.vendor_id == 0u32
+                assert info.product_id == 0u32
+                assert info.port_name == "COM999"
+                // JSON round-trip keeps the SignalRGB camelCase field names.
+                let back = std.json.encode<SerialPortInfo>(info)
+                assert back.contains("\"portName\"")
+                assert back.contains("\"vendorId\"")
+                assert back.contains("\"productId\"")
+                assert back.contains("\"serialNumber\"")
+                let reparsed = std.json.decode<SerialPortInfo>(back)?
+                assert reparsed.port_name == "COM999"
+                assert reparsed.vendor_id == 0u32
+            }
+            .None => {}
+        }
+    }
+}
+
+test "serial open_ex rejects missing ports across framing combinations" {
+    provide { Serial } {
+        let stop = 0u32
+        while stop < 3u32 {
+            let parity = 0u32
+            while parity < 5u32 {
+                let h = serial_open_ex("COM999", 115200u32, 8u32, stop, parity)
+                assert h == 0i64
+                serial_close(h)
+                parity += 1u32
+            }
+            stop += 1u32
+        }
+        assert serial_open_ex("", 115200u32, 8u32, 0u32, 0u32) == 0i64
+        let data_bits = 5u32
+        while data_bits <= 8u32 {
+            let h = serial_open_ex("COM999", 9600u32, data_bits, 0u32, 0u32)
+            assert h == 0i64
+            serial_close(h)
+            data_bits += 1u32
+        }
+    }
+}
+
+test "signalrgb serial module exposes all methods and default shapes" {
+    provide { Qjs } {
+        let src = r#"import Serial from "@SignalRGB/serial";
+export function Name() { return "Serial Probe"; }
+export function VendorId() { return 0; }
+export function ProductId() { return 0; }
+export function Size() { return [1, 1]; }
+export function Probe() {
+  const ports = Serial.availablePorts();
+  const names = ["availablePorts", "connect", "disconnect", "isConnected", "write", "read", "getDeviceInfo"];
+  const typesOk = names.every((n) => typeof Serial[n] === "function");
+  const info = Serial.getDeviceInfo("COM1");
+  const infoShapeOk = !!info && typeof info === "object"
+    && info.portName === "COM1"
+    && typeof info.vendorId === "number" && info.vendorId === 0
+    && typeof info.productId === "number" && info.productId === 0
+    && typeof info.manufacturer === "string" && info.manufacturer === ""
+    && typeof info.product === "string" && info.product === ""
+    && typeof info.serialNumber === "string" && info.serialNumber === ""
+    && typeof info.deviceId === "string" && info.deviceId === ""
+    && Object.keys(info).length === 7;
+  const rd = Serial.read(4);
+  return {
+    types_ok: typesOk,
+    ports_is_array: Array.isArray(ports),
+    ports_all_strings: ports.every((p) => p && typeof p === "object" && typeof p.portName === "string" && typeof p.vendorId === "number" && typeof p.productId === "number"),
+    ports_have_com: ports.every((p) => String(p.portName).startsWith("COM")),
+    connected: Serial.isConnected(),
+    info_shape_ok: infoShapeOk,
+    read_is_array: Array.isArray(rd),
+    read_len: Array.isArray(rd) ? rd.length : -1,
+  };
+}
+"#
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "serial_probe.js", src)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        assert !out.is_empty()
+        let r = std.json.decode<SerialProbeResult>(out)?
+        assert r.types_ok
+        assert r.ports_is_array
+        assert r.ports_all_strings
+        assert r.ports_have_com
+        assert !r.connected
+        assert r.info_shape_ok
+        assert r.read_is_array
+        assert r.read_len == 0
+        assert qjs_error_text(h).is_empty()
+    }
+}
+
+test "serial connect failure returns false without throwing" {
+    provide { Qjs } {
+        let src = r#"import Serial from "@SignalRGB/serial";
+export function Name() { return "Serial Connect Probe"; }
+export function VendorId() { return 0; }
+export function ProductId() { return 0; }
+export function Size() { return [1, 1]; }
+export function ConnectFail() {
+  try {
+    const ok = Serial.connect({ port: "COM999", baudRate: 115200, dataBits: 8, stopBits: "One", parity: "None" });
+    const connected = Serial.isConnected();
+    const wr = Serial.write([1, 2, 3]);
+    const rd = Serial.read(4);
+    const after = Serial.isConnected();
+    Serial.disconnect();
+    return {
+      connect_result: ok,
+      connected,
+      write_ok: wr,
+      read_len: Array.isArray(rd) ? rd.length : -1,
+      threw: "",
+      after,
+    };
+  } catch (e) {
+    return {
+      connect_result: true,
+      connected: true,
+      write_ok: true,
+      read_len: -1,
+      threw: String((e && e.message) || e),
+      after: true,
+    };
+  }
+}
+"#
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "serial_connect_probe.js", src)
+        assert rc == 0
+        let out = qjs_call_json(h, "ConnectFail")
+        assert !out.is_empty()
+        let r = std.json.decode<SerialConnectProbe>(out)?
+        assert r.threw.is_empty()
+        assert !r.connect_result
+        assert !r.connected
+        assert !r.write_ok
+        assert r.read_len == 0
+        assert !r.after
+        assert qjs_error_text(h).is_empty()
+    }
+}
+
+test "serial loopback attempt on present port is crash-safe" {
+    provide { Qjs } {
+        let src = r#"import Serial from "@SignalRGB/serial";
+export function Name() { return "Serial Loop Probe"; }
+export function VendorId() { return 0; }
+export function ProductId() { return 0; }
+export function Size() { return [1, 1]; }
+export function LoopProbe() {
+  try {
+    const ports = Serial.availablePorts();
+    if (!ports.length) {
+      return {
+        skipped: true,
+        connected_first: false,
+        conn_consistent: true,
+        write_ok: false,
+        read_len: 0,
+        after_disconnect: false,
+        threw: "",
+      };
+    }
+    const first = String(ports[0] && ports[0].portName ? ports[0].portName : ports[0]);
+    const ok = Serial.connect({ portName: first, baudRate: 115200, dataBits: 8, stopBits: "One", parity: "None" });
+    const conn = Serial.isConnected();
+    let wr = false;
+    let rdLen = 0;
+    if (conn) {
+      wr = Serial.write([0x01, 0x02, 0x03]);
+      const rd = Serial.read(4);
+      rdLen = Array.isArray(rd) ? rd.length : 0;
+    }
+    Serial.disconnect();
+    return {
+      skipped: false,
+      connected_first: ok,
+      conn_consistent: conn === ok,
+      write_ok: wr,
+      read_len: rdLen,
+      after_disconnect: Serial.isConnected(),
+      threw: "",
+    };
+  } catch (e) {
+    return {
+      skipped: false,
+      connected_first: false,
+      conn_consistent: false,
+      write_ok: false,
+      read_len: 0,
+      after_disconnect: false,
+      threw: String((e && e.message) || e),
+    };
+  }
+}
+"#
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "serial_loop_probe.js", src)
+        assert rc == 0
+        let out = qjs_call_json(h, "LoopProbe")
+        assert !out.is_empty()
+        let r = std.json.decode<SerialLoopProbe>(out)?
+        assert r.threw.is_empty()
+        assert r.conn_consistent
+        assert !r.after_disconnect
+        if r.skipped {
+            assert !r.connected_first
+        }
+        assert qjs_error_text(h).is_empty()
+    }
+}
+
+test "serial port info decodes a present COM port when available" {
+    provide { Serial } {
+        let ports = serial_list()
+        if ports.len() > 0u64 {
+            let first = ports[0].clone()
+            match serial_port_info(first) {
+                .Some(info) => {
+                    assert info.port_name == first
+                }
+                .None => assert false,
+            }
+        }
+    }
+}

@@ -1,0 +1,415 @@
+/// Tests for the extended SignalRGB JS host surface: `@SignalRGB/*` modules,
+/// component channels, subdevices, fan control and live parameter callbacks.
+namespace bloodrgb
+
+@derive(std.Json)
+struct HostSnapshot {
+    name: str,
+    size: Vec<i32>,
+    channel_names: Vec<str>,
+    channel_led_count: i32,
+    channel_led_count_method: i32,
+    channel_after_limit: i32,
+    total_leds: i32,
+    colors_inline: Vec<i32>,
+    colors_bgr: Vec<i32>,
+    colors_separate_len: i32,
+    should_pulse: bool,
+    pulse_colors: Vec<i32>,
+    empty_pulse: bool,
+    empty_colors_len: i32,
+    missing_channel_null: bool,
+    component_names: Vec<str>,
+    component_colors: Vec<i32>,
+    override_colors: bool,
+    subdevices: Vec<str>,
+    subdevice_color: Vec<i32>,
+    led_names: Vec<str>,
+    led_positions: Vec<Vec<i32>>,
+    fan_rpm: i32,
+    fan_level_x100: i32,
+    fan_default_x100: i32,
+    fan_disabled: bool,
+    hid_feature: i32,
+    hid_read: i32,
+    hid_write: i32,
+    features: Vec<str>,
+    notify_id: str,
+    notify_count: i32,
+    property_names: Vec<str>,
+    property_label: str,
+    has_property: bool,
+    globals_ok: bool,
+}
+
+@derive(std.Json)
+struct ParamSnapshot {
+    dpi1: i32,
+    mode: str,
+    changes: i32,
+    last_name: str,
+    last_value: str,
+    seen_dpi: i32,
+    boom_seen: i32,
+}
+
+@derive(std.Json)
+struct ModuleSnapshot {
+    errors_default_ok: bool,
+    context_error_name: str,
+    context_error_is_error: bool,
+    context_value: i32,
+    context_missing: i32,
+    virtual_count: i32,
+    virtual_name: str,
+    lcd_width: i32,
+    lcd_height: i32,
+    frame_len: i32,
+    frame_red: i32,
+    frame_green: i32,
+    perm_ok: bool,
+    mobo_model: str,
+    mobo_manufacturer: str,
+    ram_count: i32,
+    ram_part: str,
+    bios_date: str,
+    serial_ports: i32,
+    serial_connected: bool,
+    serial_write_ok: bool,
+    serial_after_disconnect: bool,
+    future_type: str,
+}
+
+test "host exposes channels, subdevices and fan control to plugins" {
+    provide { Qjs } {
+        let src = r#"export function Name() { return "Synthetic Host Device"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x5678]; }
+export function Publisher() { return "bloodrgb"; }
+export function Size() { return [4, 2]; }
+export function ControllableParameters() {
+  return [
+    { property: "dpi1", group: "mouse", label: "DPI", type: "number", default: "800", min: "200", max: "12400" },
+  ];
+}
+export function Initialize() {
+  device.setName("Synthetic Host Device");
+  device.setSize([4, 2]);
+  device.setControllableLeds(["Led A", "Led B"], [[0, 0], [1, 0]]);
+  device.addChannel("Channel 1", 6);
+  device.createSubdevice("Fan");
+  device.setSubdeviceName("Fan", "Front Fan");
+  device.setSubdeviceSize("Fan", 2, 2);
+  device.setSubdeviceLeds("Fan", ["Led 0", "Led 1"], [[0, 0], [1, 0]]);
+  device.setSubdeviceImage("Fan", "fan.png");
+  device.createFanControl("Fan 1");
+  device.setRPM("Fan 1", 1200);
+  device.addFeature("mouse");
+  device.addFeature("battery");
+  device.notify("Title", "Tooltip text", 1);
+  device.addProperty({ property: "dpi1", label: "DPI", type: "number", default: 800 });
+}
+export function Snapshot() {
+  const ch = device.channel("Channel 1");
+  const host = device.__state();
+  const dev = host.device;
+  device.addChannel("Empty", 0);
+  const empty = device.channel("Empty");
+  const globalsOk = typeof console.log === "function"
+    && hexToRgb('#ff0000')[0] === 255
+    && typeof battery.setBatteryLevel === "function"
+    && typeof service.log === "function"
+    && typeof bus.IsSystemBus === "function";
+  const out = {
+    name: dev.name,
+    globals_ok: globalsOk,
+    size: dev.size.slice(),
+    channel_names: device.getChannelNames(),
+    channel_led_count: ch.ledCount,
+    channel_led_count_method: ch.LedCount(),
+    total_leds: device.getLedCount(),
+    colors_inline: ch.getColors("Inline"),
+    colors_bgr: ch.getColors("Inline", "BGR"),
+    colors_separate_len: ch.getColors("Separate").length,
+    should_pulse: ch.shouldPulseColors(),
+    pulse_colors: ch.getPulse(2, "Inline"),
+    empty_pulse: empty.shouldPulseColors(),
+    empty_colors_len: empty.getColors("Inline").length,
+    missing_channel_null: device.channel("Nope") === null,
+    component_names: ch.getComponentNames(),
+    component_colors: ch.getComponentColors("Fan", "Inline"),
+    override_colors: ch.OverrideColors(),
+    subdevices: device.getCurrentSubdevices(),
+    subdevice_color: device.subdeviceColor("Fan", 1, 0),
+    led_names: dev.ledNames,
+    led_positions: dev.ledPositions,
+    fan_rpm: dev.fans["Fan 1"].rpm,
+    fan_level_x100: Math.round(device.getNormalizedFanlevel("Fan 1") * 100),
+    fan_default_x100: Math.round(device.getNormalizedFanlevel("Missing Fan") * 100),
+    fan_disabled: device.fanControlDisabled(),
+    hid_feature: device.getHidInfo().featureLength,
+    hid_read: device.getHidInfo().readLength,
+    hid_write: device.getHidInfo().writeLength,
+    features: dev.featureList.slice(),
+    notify_id: Object.keys(dev.notifications)[0] || "",
+    notify_count: Object.keys(dev.notifications).length,
+    property_names: device.getPropertyNames(),
+    property_label: device.getProperty("dpi1").label,
+    has_property: device.hasProperty("dpi1"),
+  };
+  ch.SetLedLimit(4);
+  out.channel_after_limit = ch.ledCount;
+  return out;
+}
+"#
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "synthetic_host.js", src)
+        assert rc == 0
+        let info = std.json.decode<PluginInfo>(qjs_describe_json(h))?
+        assert info.name == "Synthetic Host Device"
+        assert info.param_count == 1u32
+        assert info.has_initialize
+        assert !info.has_render
+        let _ = qjs_defaults(h)
+        let effect = parse_effect("solid:#ff0000")
+        let canvas = make_canvas(effect, 4, 2, 0u32)
+        qjs_set_canvas(h, canvas.rgb, 4, 2)
+        let _ = qjs_call_json(h, "Initialize")
+        let out = qjs_call_json(h, "Snapshot")
+        let snap = std.json.decode<HostSnapshot>(out)?
+        assert snap.name == "Synthetic Host Device"
+        assert snap.size.len() == 2u64 && snap.size[0] == 4 && snap.size[1] == 2
+        assert snap.channel_names.len() == 2u64
+        assert snap.channel_names[0] == "Channel 1"
+        assert snap.channel_names[1] == "Empty"
+        assert snap.channel_led_count == 6
+        assert snap.channel_led_count_method == 6
+        assert snap.channel_after_limit == 4
+        assert snap.total_leds == 6
+        assert snap.colors_inline.len() == 18u64
+        assert snap.colors_inline[0] == 255 && snap.colors_inline[1] == 0 && snap.colors_inline[2] == 0
+        assert snap.colors_bgr.len() == 18u64
+        assert snap.colors_bgr[0] == 0 && snap.colors_bgr[1] == 0 && snap.colors_bgr[2] == 255
+        assert snap.colors_separate_len == 6
+        assert !snap.should_pulse
+        assert snap.pulse_colors.len() == 6u64
+        assert snap.pulse_colors[0] == 255 && snap.pulse_colors[1] == 255 && snap.pulse_colors[2] == 255
+        assert snap.empty_pulse
+        assert snap.empty_colors_len == 0
+        assert snap.missing_channel_null
+        assert snap.component_names.len() == 1u64 && snap.component_names[0] == "Fan"
+        assert snap.component_colors.len() == 6u64
+        assert snap.component_colors[0] == 255 && snap.component_colors[1] == 0
+        assert !snap.override_colors
+        assert snap.subdevices.len() == 1u64 && snap.subdevices[0] == "Fan"
+        assert snap.subdevice_color.len() == 3u64
+        assert snap.subdevice_color[0] == 255 && snap.subdevice_color[1] == 0 && snap.subdevice_color[2] == 0
+        assert snap.led_names.len() == 2u64 && snap.led_names[0] == "Led A" && snap.led_names[1] == "Led B"
+        assert snap.led_positions.len() == 2u64
+        assert snap.led_positions[0].len() == 2u64 && snap.led_positions[0][0] == 0
+        assert snap.led_positions[1].len() == 2u64 && snap.led_positions[1][0] == 1
+        assert snap.fan_rpm == 1200
+        assert snap.fan_level_x100 == 50
+        assert snap.fan_default_x100 == 50
+        assert !snap.fan_disabled
+        assert snap.hid_feature == 64 && snap.hid_read == 64 && snap.hid_write == 64
+        assert snap.features.len() == 2u64 && snap.features[0] == "mouse" && snap.features[1] == "battery"
+        assert snap.notify_id == "alert1"
+        assert snap.notify_count == 1
+        assert snap.property_names.len() == 1u64 && snap.property_names[0] == "dpi1"
+        assert snap.property_label == "DPI"
+        assert snap.has_property
+        assert snap.globals_ok
+    }
+}
+
+test "live parameter change fires the on<name>Changed export" {
+    provide { Qjs } {
+        let src = r#"export function Name() { return "Param Change Device"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x9999]; }
+export function Size() { return [1, 1]; }
+export function ControllableParameters() {
+  return [
+    { property: "dpi1", group: "mouse", label: "DPI", type: "number", default: "800", min: "200", max: "12400" },
+    { property: "LightingMode", label: "Mode", type: "combobox", values: ["Canvas", "Forced"], default: "Canvas" },
+  ];
+}
+let changes = [];
+let last = "";
+let lastValue = "";
+let seenDpi = 0;
+let boomSeen = 0;
+export function ondpi1Changed(value) { changes.push("dpi1"); last = "dpi1"; lastValue = value; seenDpi = dpi1; }
+export function onLightingModeChanged(value) { changes.push("LightingMode"); last = "LightingMode"; lastValue = value; }
+export function onboomChanged(value) { boomSeen = value; throw new Error("handler boom"); }
+export function Snapshot() {
+  return {
+    dpi1: dpi1,
+    mode: LightingMode,
+    changes: changes.length,
+    last_name: last,
+    last_value: String(lastValue),
+    seen_dpi: seenDpi,
+    boom_seen: boomSeen,
+  };
+}
+"#
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "param_change.js", src)
+        assert rc == 0
+        let applied = qjs_defaults(h)
+        assert applied == 2
+        let before = std.json.decode<ParamSnapshot>(qjs_call_json(h, "Snapshot"))?
+        assert before.dpi1 == 800
+        assert before.mode == "Canvas"
+        assert before.changes == 0
+        qjs_set_param_json(h, "dpi1", "1600")
+        qjs_set_param_json(h, "LightingMode", "\"Forced\"")
+        let after = std.json.decode<ParamSnapshot>(qjs_call_json(h, "Snapshot"))?
+        assert after.dpi1 == 1600
+        assert after.mode == "Forced"
+        assert after.changes == 2
+        assert after.last_name == "LightingMode"
+        assert after.last_value == "Forced"
+        assert after.seen_dpi == 1600
+        // A property without an on<name>Changed export is fine.
+        qjs_set_param_json(h, "notAProperty", "42")
+        // A throwing handler is ignored and does not wedge the host.
+        qjs_set_param_json(h, "boom", "7")
+        assert qjs_error_text(h).len() == 0u64
+        let mid = std.json.decode<ParamSnapshot>(qjs_call_json(h, "Snapshot"))?
+        assert mid.boom_seen == 7
+        assert mid.changes == 2
+        // Malformed literals are ignored without changing the global.
+        qjs_set_param_json(h, "dpi1", "not json")
+        let still = std.json.decode<ParamSnapshot>(qjs_call_json(h, "Snapshot"))?
+        assert still.dpi1 == 1600
+        assert still.changes == 2
+    }
+}
+
+test "signalrgb builtin modules load and answer basic calls" {
+    provide { Qjs } {
+        let src = r#"import Errors from "@SignalRGB/Errors";
+import { Assert, globalContext, ContextError } from "@SignalRGB/Errors.js";
+import DeviceDiscovery from "@SignalRGB/DeviceDiscovery";
+import LCD from "@SignalRGB/lcd";
+import permissions from "@SignalRGB/permissions";
+import systeminfo from "@SignalRGB/systeminfo";
+import Serial from "@SignalRGB/serial";
+import Future from "@SignalRGB/future";
+
+export function Name() { return "Module Host Device"; }
+export function VendorId() { return 0x1b1c; }
+export function ProductId() { return [0x0c39]; }
+export function Size() { return [4, 2]; }
+
+export function Exercise() {
+  Assert.isOk(true, "truthy");
+  Assert.softIsDefined(1, "defined");
+  globalContext.set("Motherboard Config", { zones: 2 });
+  const ctxErr = new ContextError("with context", { a: 1 });
+  DeviceDiscovery.foundVirtualDevice({ type: "aio", name: "Virtual AIO", supported: true, vendorId: 0x1234 });
+  LCD.initialize({ width: 4, height: 2, circular: false });
+  const frame = LCD.getFrame({ format: "RGB" });
+  let permOk = false;
+  permissions.setCallback(() => {});
+  const perms = permissions.permissions();
+  const target = perms["Lian-Li"];
+  permOk = !!target && target.color === true;
+  const mobo = systeminfo.GetMotherboardInfo();
+  const ram = systeminfo.GetRamInfo();
+  const bios = systeminfo.GetBiosInfo();
+  const ports = Serial.availablePorts();
+  const connected = Serial.isConnected();
+  const writeOk = Serial.write([1, 2, 3]);
+  Serial.disconnect();
+  return {
+    errors_default_ok: !!(Errors.Assert && typeof Errors.Assert.isOk === "function"),
+    context_error_name: ctxErr.name,
+    context_error_is_error: ctxErr instanceof Error,
+    context_value: globalContext.get("Motherboard Config", null).zones,
+    context_missing: globalContext.get("Missing", -1),
+    virtual_count: DeviceDiscovery.getFoundDevices().length,
+    virtual_name: DeviceDiscovery.getFoundDevices()[0].name,
+    lcd_width: LCD.getSize().width,
+    lcd_height: LCD.getSize().height,
+    frame_len: frame.length,
+    frame_red: frame[0],
+    frame_green: frame[1],
+    perm_ok: permOk,
+    mobo_model: mobo.model,
+    mobo_manufacturer: mobo.manufacturer,
+    ram_count: ram.length,
+    ram_part: ram[0].partNumber,
+    bios_date: bios.releaseDate,
+    serial_ports: ports.length,
+    serial_connected: connected,
+    serial_write_ok: writeOk,
+    serial_after_disconnect: Serial.isConnected(),
+    future_type: typeof Future,
+  };
+}
+
+export function FailCaught() {
+  try {
+    Assert.fail("boom", { code: 1 });
+    return "not thrown";
+  } catch (e) {
+    return e.name;
+  }
+}
+
+export function UnreachableCaught() {
+  try {
+    Assert.unreachable("bad state");
+    return "not thrown";
+  } catch (e) {
+    return e.name + ":" + (e instanceof ContextError);
+  }
+}
+"#
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "module_plugin.js", src)
+        assert rc == 0
+        let info = std.json.decode<PluginInfo>(qjs_describe_json(h))?
+        assert info.name == "Module Host Device"
+        let effect = parse_effect("solid:#ff0000")
+        let canvas = make_canvas(effect, 4, 2, 0u32)
+        qjs_set_canvas(h, canvas.rgb, 4, 2)
+        let out = qjs_call_json(h, "Exercise")
+        let snap = std.json.decode<ModuleSnapshot>(out)?
+        assert snap.errors_default_ok
+        assert snap.context_error_name == "ContextError"
+        assert snap.context_error_is_error
+        assert snap.context_value == 2
+        assert snap.context_missing == -1
+        assert snap.virtual_count == 1
+        assert snap.virtual_name == "Virtual AIO"
+        assert snap.lcd_width == 4 && snap.lcd_height == 2
+        assert snap.frame_len == 24
+        assert snap.frame_red == 255 && snap.frame_green == 0
+        assert snap.perm_ok
+        assert snap.mobo_model.len() > 0u64
+        assert snap.mobo_manufacturer.len() > 0u64
+        assert snap.ram_count >= 1
+        assert snap.ram_part.len() > 0u64
+        assert snap.bios_date.len() > 0u64
+        assert snap.serial_ports == 0
+        assert !snap.serial_connected
+        assert !snap.serial_write_ok
+        assert !snap.serial_after_disconnect
+        assert snap.future_type == "object"
+        let failed = qjs_call_json(h, "FailCaught")
+        assert failed == "\"ContextError\""
+        let unreachable = qjs_call_json(h, "UnreachableCaught")
+        assert unreachable == "\"ContextError:true\""
+    }
+}

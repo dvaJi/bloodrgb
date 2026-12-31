@@ -1,0 +1,595 @@
+/// Tests for WS-W: the SignalRGB HTML effect parser, props JSON coercion,
+/// the QuickJS canvas-2D raster renderer (vendor/html_effect_win.c) and the
+/// run_js_html engine path.
+namespace bloodrgb
+
+fn load_effect(name: str) -> HtmlEffect needs { std.sys.Fs } {
+    let path = std.path.join("testdata/effects", name)
+    let txt = std.sys.Fs.read_text(path) ?? ""
+    parse_html_effect(txt)
+}
+
+fn iabs(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+fn px_sum(c: Canvas, x: u64, y: u64) -> i32 {
+    let o = (y * c.w.to_u64() + x) * 3u64
+    c.rgb[o].to_i32() + c.rgb[o + 1u64].to_i32() + c.rgb[o + 2u64].to_i32()
+}
+
+fn px_diff(c: Canvas, x1: u64, y1: u64, x2: u64, y2: u64) -> i32 {
+    let o1 = (y1 * c.w.to_u64() + x1) * 3u64
+    let o2 = (y2 * c.w.to_u64() + x2) * 3u64
+    iabs(c.rgb[o1].to_i32() - c.rgb[o2].to_i32())
+        + iabs(c.rgb[o1 + 1u64].to_i32() - c.rgb[o2 + 1u64].to_i32())
+        + iabs(c.rgb[o1 + 2u64].to_i32() - c.rgb[o2 + 2u64].to_i32())
+}
+
+test "parse_html_effect reads Solid Color title, meta, canvas and script" {
+    provide { std.sys.SystemFs } {
+        let e = load_effect("Solid Color.html")
+        assert e.title == "Solid Color"
+        assert e.publisher == "SignalRGB"
+        assert e.description.contains("Solid Color")
+        assert e.width == 320 && e.height == 200
+        assert e.props.len() == 3u64
+        assert e.props[0].property == "color"
+        assert e.props[0].label == "Color"
+        assert e.props[0].kind == "color"
+        assert e.props[0].min == "0" && e.props[0].max == "360"
+        assert e.props[0].default == "#00BBff"
+        assert e.props[1].property == "breathe"
+        assert e.props[1].label == "Breathing"
+        assert e.props[1].kind == "boolean"
+        assert e.props[1].default == "1"
+        assert e.props[2].property == "speed"
+        assert e.props[2].kind == "number"
+        assert e.props[2].min == "0" && e.props[2].max == "100"
+        assert e.props[2].default == "75"
+        assert e.script.contains("requestAnimationFrame(update)")
+        assert e.script.contains("function oncolorChanged")
+    }
+}
+
+test "parse_html_effect reads Rainbow multi-line meta and canvas" {
+    provide { std.sys.SystemFs } {
+        let e = load_effect("Rainbow.html")
+        assert e.title == "Rainbow"
+        assert e.publisher == "SignalRGB"
+        assert e.description.contains("Rainbow")
+        assert e.width == 320 && e.height == 200
+        assert e.props.len() == 2u64
+        assert e.props[0].property == "speed"
+        assert e.props[0].label == "Rainbow Speed"
+        assert e.props[0].kind == "number"
+        assert e.props[0].min == "0" && e.props[0].max == "100"
+        assert e.props[0].default == "50"
+        assert e.props[1].property == "vertical"
+        assert e.props[1].label == "Vertical"
+        assert e.props[1].kind == "boolean"
+        assert e.props[1].default == "0"
+        assert e.script.contains("drawOgRainbow")
+    }
+}
+
+test "parse_html_effect reads Screen Ambience seven props and combobox values" {
+    provide { std.sys.SystemFs } {
+        let e = load_effect("Screen Ambience.html")
+        assert e.title == "Screen Ambience"
+        assert e.publisher == "WhirlwindFX"
+        assert e.description.contains("Screen Ambience")
+        assert e.width == 320 && e.height == 200
+        assert e.props.len() == 7u64
+        assert e.props[0].property == "picture_mode"
+        assert e.props[0].label == "Picture Mode"
+        assert e.props[0].kind == "combobox"
+        assert e.props[0].values == "Standard,Cinema,Mono,Vivid,Dominant,HD"
+        assert e.props[0].default == "Standard"
+        assert e.props[1].property == "blur_amount"
+        assert e.props[1].label == "Blur"
+        assert e.props[1].min == "0" && e.props[1].max == "20"
+        assert e.props[1].default == "4"
+        assert e.props[2].property == "motion_smoothing" && e.props[2].default == "50"
+        assert e.props[3].property == "boost"
+        assert e.props[3].min == "-180" && e.props[3].max == "180"
+        assert e.props[3].default == "0"
+        assert e.props[4].property == "brightness"
+        assert e.props[4].min == "-100" && e.props[4].max == "100"
+        assert e.props[5].property == "saturation"
+        assert e.props[6].property == "contrast"
+        assert e.script.contains("engine.zone.imagedata")
+        assert e.script.contains("canvas.style.filter")
+    }
+}
+
+test "parse_html_effect skips HTML comments and reads single-quoted attributes" {
+    provide { std.sys.SystemFs } {
+        let s = load_effect("Side To Side.html")
+        assert s.title == "Side to Side"
+        assert s.publisher == "SignalRGB"
+        assert s.width == 320 && s.height == 200
+        assert s.props.len() == 5u64
+        assert s.props[0].property == "direction"
+        assert s.props[0].kind == "combobox"
+        assert s.props[0].values == "Side to Side,Up and Down,All Directions"
+        assert s.props[0].default == "All Directions"
+        assert s.props[1].property == "color1"
+        assert s.props[1].default == "#082EFF"
+        assert s.props[2].property == "color2"
+        assert s.props[2].default == "#FF03AF"
+        assert s.props[3].property == "rainbow"
+        assert s.props[3].kind == "boolean"
+        assert s.props[3].default == "0"
+        assert s.props[4].property == "speed"
+        assert s.props[4].default == "15"
+        assert s.script.contains("oncolor1Changed")
+        assert s.script.contains("oncolor2Changed")
+        let n = load_effect("Neon Shift.html")
+        assert n.title == "Neon Shift"
+        assert n.width == 320 && n.height == 200
+        assert n.props.len() == 1u64
+        assert n.props[0].property == "speed"
+        assert n.props[0].label == "Shift Speed"
+        assert n.props[0].kind == "number"
+        assert n.props[0].default == "50"
+        assert n.script.contains("drawSignalRgbShift")
+    }
+}
+
+test "parse_html_effect defaults and clamps the canvas size" {
+    let bare = parse_html_effect("<script>var x = 1;</script>")
+    assert bare.title == "" && bare.width == 320 && bare.height == 200
+    assert bare.script == "var x = 1;"
+    let big = parse_html_effect("<canvas width=\"2000\" height=\"0\"></canvas>")
+    assert big.width == 1024 && big.height == 200
+    let small = parse_html_effect("<CANVAS ID='c' WIDTH='64' HEIGHT='48'></CANVAS>")
+    assert small.width == 64 && small.height == 48
+    let two = parse_html_effect("<title>A</title><title>B</title><script>one()</script><script>two()</script>")
+    assert two.title == "A"
+    assert two.script.contains("one()") && two.script.contains("two()")
+}
+
+test "html_effect_props_json coerces defaults deterministically" {
+    provide { std.sys.SystemFs } {
+        let solid = load_effect("Solid Color.html")
+        let j = html_effect_props_json(solid)
+        assert j == "{\"color\":\"#00BBff\",\"breathe\":true,\"speed\":75}"
+        let rain = load_effect("Rainbow.html")
+        assert html_effect_props_json(rain) == "{\"speed\":50,\"vertical\":false}"
+        let amb = load_effect("Screen Ambience.html")
+        let j3 = html_effect_props_json(amb)
+        assert j3.contains("\"picture_mode\":\"Standard\"")
+        assert j3.contains("\"blur_amount\":4")
+        assert j3.contains("\"boost\":0")
+        assert j3.contains("\"contrast\":0")
+        let html = "<meta property=\"n\" type=\"number\" default=\"12.5\" /><meta property=\"i\" type=\"number\" default=\"-3\" /><meta property=\"b0\" type=\"boolean\" default=\"0\" /><meta property=\"b1\" type=\"boolean\" default=\"1\" /><meta property=\"bt\" type=\"boolean\" default=\"true\" /><meta property=\"be\" type=\"boolean\" default=\"\" /><meta property=\"m\" type=\"combobox\" values=\"A,B\" default=\"B\" /><meta property=\"q\" type=\"color\" default=\"#fff\" />"
+        let e = parse_html_effect(html)
+        assert e.props.len() == 8u64
+        assert html_effect_props_json(e) == "{\"n\":12.5,\"i\":-3,\"b0\":false,\"b1\":true,\"bt\":true,\"be\":false,\"m\":\"B\",\"q\":\"#fff\"}"
+    }
+}
+
+test "Solid Color renders red-dominant non-black pixels after color change" {
+    provide { HtmlFx, std.sys.SystemFs } {
+        let e = load_effect("Solid Color.html")
+        let h = html_effect_open(e)
+        assert h != 0
+        defer HtmlFx.free(h)
+        // Default #00BBff with breathing: blue-dominant, non-black.
+        let c0 = html_effect_frame(h, 4, 2)
+        assert c0.w == 4 && c0.h == 2 && c0.rgb.len() == 24u64
+        let blue_px: u64 = 0u64
+        let i: u64 = 0
+        while i < 8u64 {
+            let r = c0.rgb[i * 3u64].to_i32()
+            let b = c0.rgb[i * 3u64 + 2u64].to_i32()
+            if b > 20 && b > r { blue_px += 1u64 }
+            i += 1u64
+        }
+        assert blue_px == 8u64
+        // Switch the color prop to red: oncolorChanged redraws red.
+        html_effect_set_prop(h, "color", "\"#ff0000\"")
+        let c1 = html_effect_frame(h, 4, 2)
+        let red_px: u64 = 0u64
+        let k: u64 = 0
+        while k < 8u64 {
+            let r = c1.rgb[k * 3u64].to_i32()
+            let g = c1.rgb[k * 3u64 + 1u64].to_i32()
+            let b = c1.rgb[k * 3u64 + 2u64].to_i32()
+            if r > 40 && r > g + 20 && r > b + 20 { red_px += 1u64 }
+            k += 1u64
+        }
+        assert red_px == 8u64
+    }
+}
+
+test "Rainbow renders non-black hues varying along x and along y when vertical" {
+    provide { HtmlFx, std.sys.SystemFs } {
+        let e = load_effect("Rainbow.html")
+        let h = html_effect_open(e)
+        assert h != 0
+        defer HtmlFx.free(h)
+        let c = html_effect_frame(h, 8, 4)
+        assert c.w == 8 && c.h == 4 && c.rgb.len() == 96u64
+        let lit: u64 = 0u64
+        let i: u64 = 0
+        while i < 32u64 {
+            if px_sum(c, i % 8u64, i / 8u64) > 60 { lit += 1u64 }
+            i += 1u64
+        }
+        assert lit == 32u64
+        // Horizontal: hue varies along x, constant down a column.
+        assert px_diff(c, 0u64, 0u64, 4u64, 0u64) > 100
+        assert px_diff(c, 0u64, 0u64, 0u64, 2u64) == 0
+
+        // Vertical variant: flip the vertical prop default to "1".
+        let e2 = load_effect("Rainbow.html")
+        e2.props[1].default = "1"
+        let h2 = html_effect_open(e2)
+        assert h2 != 0
+        defer HtmlFx.free(h2)
+        let cv = html_effect_frame(h2, 8, 4)
+        assert cv.w == 8 && cv.h == 4 && cv.rgb.len() == 96u64
+        let litv: u64 = 0u64
+        let j: u64 = 0
+        while j < 32u64 {
+            if px_sum(cv, j % 8u64, j / 8u64) > 60 { litv += 1u64 }
+            j += 1u64
+        }
+        assert litv == 32u64
+        // Vertical: hue varies along y, constant across a row.
+        assert px_diff(cv, 0u64, 0u64, 0u64, 2u64) > 100
+        assert px_diff(cv, 0u64, 0u64, 4u64, 0u64) == 0
+    }
+}
+
+test "Neon Shift accumulates non-black pixels over frames" {
+    provide { HtmlFx, std.sys.SystemFs } {
+        let e = load_effect("Neon Shift.html")
+        let h = html_effect_open(e)
+        assert h != 0
+        defer HtmlFx.free(h)
+        let c = html_effect_frame(h, 8, 4)
+        assert c.w == 8 && c.h == 4 && c.rgb.len() == 96u64
+        let cur = c
+        let k: u32 = 0
+        while k < 9u32 {
+            cur = html_effect_frame(h, 8, 4)
+            k += 1u32
+        }
+        let lit: u64 = 0u64
+        let i: u64 = 0
+        while i < 32u64 {
+            if px_sum(cur, i % 8u64, i / 8u64) > 0 { lit += 1u64 }
+            i += 1u64
+        }
+        assert lit == 32u64
+        // Ten .05-alpha fills accumulate to a clearly visible level.
+        assert px_sum(cur, 0u64, 0u64) >= 30
+    }
+}
+
+test "Side To Side renders non-black pixels after a few frames" {
+    provide { HtmlFx, std.sys.SystemFs } {
+        let e = load_effect("Side To Side.html")
+        let h = html_effect_open(e)
+        assert h != 0
+        defer HtmlFx.free(h)
+        let c = html_effect_frame(h, 8, 4)
+        assert c.w == 8 && c.h == 4 && c.rgb.len() == 96u64
+        // First frame paints color1 (#082EFF) across the whole canvas.
+        assert px_sum(c, 0u64, 0u64) > 200
+        let cur = c
+        let k: u32 = 0
+        while k < 4u32 {
+            cur = html_effect_frame(h, 8, 4)
+            k += 1u32
+        }
+        let lit: u64 = 0u64
+        let i: u64 = 0
+        while i < 32u64 {
+            if px_sum(cur, i % 8u64, i / 8u64) > 0 { lit += 1u64 }
+            i += 1u64
+        }
+        assert lit > 0u64
+    }
+}
+
+test "run_js_html renders Solid Color into the Rival 650 plugin and missing HTML returns 0" {
+    provide { Qjs, HtmlFx, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+        assert src.len() > 0u64
+        let probe = Qjs.new_host()
+        assert probe != 0
+        defer Qjs.free_host(probe)
+        let rc = qjs_load_module(probe, "testdata/Steelseries_Rival_650_Mouse.js", src)
+        assert rc == 0
+        let info = std.json.decode<PluginInfo>(qjs_describe_json(probe))?
+        assert info.name == "SteelSeries Rival 650"
+        let writes = run_js_html(
+            "testdata/Steelseries_Rival_650_Mouse.js",
+            info,
+            "",
+            0,
+            0,
+            "testdata/effects/Solid Color.html",
+            1u32,
+            1000u32,
+            true,
+            0,
+            0,
+            0,
+        )
+        assert writes > 0u64
+        let missing = run_js_html(
+            "testdata/Steelseries_Rival_650_Mouse.js",
+            PluginInfo { name: "SteelSeries Rival 650", size: [8, 1] },
+            "",
+            0,
+            0,
+            "testdata/effects/__missing_effect__.html",
+            1u32,
+            1000u32,
+            true,
+            0,
+            0,
+            0,
+        )
+        assert missing == 0u64
+    }
+}
+
+test "html_effect_error captures script and callback exceptions without crashing" {
+    provide { HtmlFx } {
+        let bad = HtmlEffect {
+            title: "Thrower",
+            width: 4,
+            height: 4,
+            script: "throw new Error('boom');",
+            props: [],
+        }
+        let h = html_effect_open(bad)
+        assert h != 0
+        defer HtmlFx.free(h)
+        assert html_effect_error(h).contains("boom")
+        let c = html_effect_frame(h, 2, 2)
+        assert c.w == 2 && c.h == 2 && c.rgb.len() == 12u64
+        let sum: i32 = 0
+        let i: u64 = 0
+        while i < 12u64 {
+            sum += c.rgb[i].to_i32()
+            i += 1u64
+        }
+        assert sum == 0
+
+        let cb_bad = HtmlEffect {
+            title: "Callback Thrower",
+            width: 4,
+            height: 4,
+            script: "function tick() { missingFn(); window.requestAnimationFrame(tick); }\nwindow.requestAnimationFrame(tick);",
+            props: [],
+        }
+        let h2 = html_effect_open(cb_bad)
+        assert h2 != 0
+        defer HtmlFx.free(h2)
+        assert html_effect_error(h2).is_empty()
+        let c2 = html_effect_frame(h2, 2, 2)
+        assert c2.w == 2 && c2.h == 2
+        assert html_effect_error(h2).contains("missingFn")
+        // The host keeps running: a second frame still succeeds.
+        let c3 = html_effect_frame(h2, 2, 2)
+        assert c3.rgb.len() == 12u64
+    }
+}
+
+// ------------------------------------------------------------------ WS-AB canvas-2D depth tests
+
+fn render_script(w: i32, hh: i32, script: str) -> Canvas needs { HtmlFx } {
+    let e = HtmlEffect { title: "probe", width: w, height: hh, script: script.clone(), props: [] }
+    let h = html_effect_open(e)
+    assert h != 0
+    let c = html_effect_frame(h, w, hh)
+    HtmlFx.free(h)
+    c
+}
+
+fn px_ch(c: Canvas, x: u64, y: u64, ch: u64) -> i32 {
+    let o = (y * c.w.to_u64() + x) * 3u64
+    c.rgb[o + ch].to_i32()
+}
+
+fn lit_count(c: Canvas, threshold: i32) -> u64 {
+    let n: u64 = 0u64
+    let total = c.w.to_u64() * c.h.to_u64()
+    let i: u64 = 0u64
+    while i < total {
+        if px_sum(c, i % c.w.to_u64(), i / c.w.to_u64()) > threshold { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+fn lit_centroid_x(c: Canvas, threshold: i32) -> u64 {
+    let cnt: u64 = 0u64
+    let sumx: u64 = 0u64
+    let total = c.w.to_u64() * c.h.to_u64()
+    let i: u64 = 0u64
+    while i < total {
+        let x = i % c.w.to_u64()
+        let y = i / c.w.to_u64()
+        if px_sum(c, x, y) > threshold {
+            cnt += 1u64
+            sumx += x
+        }
+        i += 1u64
+    }
+    if cnt == 0u64 { return 0u64 }
+    sumx / cnt
+}
+
+test "linear gradient fillRect varies horizontally red to blue" {
+    provide { HtmlFx } {
+        let script = "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); var g=ctx.createLinearGradient(0,0,16,0); g.addColorStop(0,'#ff0000'); g.addColorStop(1,'#0000ff'); ctx.fillStyle=g; ctx.fillRect(0,0,16,4);"
+        let c = render_script(16, 4, script)
+        assert c.w == 16 && c.h == 4
+        let lr = px_ch(c, 0u64, 0u64, 0u64)
+        let lb = px_ch(c, 0u64, 0u64, 2u64)
+        let rr = px_ch(c, 15u64, 0u64, 0u64)
+        let rb = px_ch(c, 15u64, 0u64, 2u64)
+        let mr = px_ch(c, 8u64, 0u64, 0u64)
+        let mb = px_ch(c, 8u64, 0u64, 2u64)
+        assert lr > 200 && lb < 40 && lr > lb + 150
+        assert rb > 200 && rr < 40 && rb > rr + 150
+        assert iabs(mr - mb) <= 50
+    }
+}
+
+test "linear gradient addColorStop mid stop interpolates" {
+    provide { HtmlFx } {
+        let script = "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); var g=ctx.createLinearGradient(0,0,15,0); g.addColorStop(0,'red'); g.addColorStop(0.5,'lime'); g.addColorStop(1,'blue'); ctx.fillStyle=g; ctx.fillRect(0,0,16,1);"
+        let c = render_script(16, 1, script)
+        assert c.w == 16 && c.h == 1
+        // x=7 has pixel centre 7.5 -> t = 7.5/15 = 0.5, the lime stop exactly.
+        assert px_ch(c, 7u64, 0u64, 0u64) < 10
+        assert px_ch(c, 7u64, 0u64, 1u64) > 240
+        assert px_ch(c, 7u64, 0u64, 2u64) < 10
+        assert px_ch(c, 0u64, 0u64, 0u64) > 200 && px_ch(c, 0u64, 0u64, 2u64) < 15
+        assert px_ch(c, 15u64, 0u64, 2u64) > 240 && px_ch(c, 15u64, 0u64, 0u64) < 10
+    }
+}
+
+test "radial gradient differs centre vs edge" {
+    provide { HtmlFx } {
+        let script = "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); var g=ctx.createRadialGradient(8,8,0,8,8,8); g.addColorStop(0,'red'); g.addColorStop(1,'blue'); ctx.fillStyle=g; ctx.fillRect(0,0,16,16);"
+        let c = render_script(16, 16, script)
+        let cr = px_ch(c, 8u64, 8u64, 0u64)
+        let cb = px_ch(c, 8u64, 8u64, 2u64)
+        assert cr > 200 && cb < 40 && cr > cb + 150
+        let er = px_ch(c, 0u64, 0u64, 0u64)
+        let eb = px_ch(c, 0u64, 0u64, 2u64)
+        assert eb > 230 && er < 20
+    }
+}
+
+test "fillText draws lit pixels and measureText width is positive" {
+    provide { HtmlFx } {
+        let e = HtmlEffect {
+            title: "text",
+            width: 64,
+            height: 24,
+            script: "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='white'; ctx.font='16px Arial'; var m=ctx.measureText('A'); if (!(m.width > 0)) throw new Error('measureText width not positive'); ctx.fillText('A', 4, 18);",
+            props: [],
+        }
+        let h = html_effect_open(e)
+        assert h != 0
+        defer HtmlFx.free(h)
+        let c = html_effect_frame(h, 64, 24)
+        assert html_effect_error(h).is_empty()
+        assert lit_count(c, 10) > 10u64
+    }
+}
+
+test "textAlign shifts glyph centroid between left, center and right" {
+    provide { HtmlFx } {
+        let left = render_script(64, 24, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='white'; ctx.font='16px Arial'; ctx.textAlign='left'; ctx.fillText('A', 32, 18);")
+        let center = render_script(64, 24, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='white'; ctx.font='16px Arial'; ctx.textAlign='center'; ctx.fillText('A', 32, 18);")
+        let right = render_script(64, 24, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='white'; ctx.font='16px Arial'; ctx.textAlign='right'; ctx.fillText('A', 32, 18);")
+        let cl = lit_centroid_x(left, 15)
+        let cc = lit_centroid_x(center, 15)
+        let cr = lit_centroid_x(right, 15)
+        assert cl > cc + 2u64
+        assert cc > cr + 2u64
+    }
+}
+
+test "lineTo plus stroke draws a diagonal line" {
+    provide { HtmlFx } {
+        let c = render_script(16, 16, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.strokeStyle='white'; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(1,1); ctx.lineTo(14,14); ctx.stroke();")
+        assert px_sum(c, 3u64, 3u64) > 0
+        assert px_sum(c, 7u64, 7u64) > 0
+        assert px_sum(c, 12u64, 12u64) > 0
+        assert px_sum(c, 0u64, 15u64) == 0
+        assert lit_count(c, 5) >= 12u64
+    }
+}
+
+test "arc plus fill lights the circle centre and leaves the corner dark" {
+    provide { HtmlFx } {
+        let c = render_script(32, 32, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='white'; ctx.beginPath(); ctx.arc(16,16,10,0,Math.PI*2); ctx.fill();")
+        assert px_sum(c, 16u64, 16u64) > 0
+        assert px_sum(c, 0u64, 0u64) == 0
+        assert lit_count(c, 10) > 200u64
+    }
+}
+
+test "strokeRect lineWidth thick stroke lights more pixels" {
+    provide { HtmlFx } {
+        let thin = render_script(16, 16, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.strokeStyle='white'; ctx.lineWidth=1; ctx.strokeRect(4,4,8,8);")
+        let thick = render_script(16, 16, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.strokeStyle='white'; ctx.lineWidth=5; ctx.strokeRect(4,4,8,8);")
+        let nt = lit_count(thin, 10)
+        let nk = lit_count(thick, 10)
+        assert nt > 0u64
+        assert nk > nt + 40u64
+    }
+}
+
+test "quadraticCurveTo and bezierCurveTo fills produce lit pixels" {
+    provide { HtmlFx } {
+        let q = render_script(32, 16, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='white'; ctx.beginPath(); ctx.moveTo(2,14); ctx.quadraticCurveTo(16,0,30,14); ctx.closePath(); ctx.fill();")
+        assert lit_count(q, 10) > 30u64
+        assert px_sum(q, 16u64, 10u64) > 0
+        assert px_sum(q, 0u64, 0u64) == 0
+        let b = render_script(32, 16, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='white'; ctx.beginPath(); ctx.moveTo(2,14); ctx.bezierCurveTo(8,0,24,0,30,14); ctx.closePath(); ctx.fill();")
+        assert lit_count(b, 10) > 30u64
+        assert px_sum(b, 16u64, 10u64) > 0
+        assert px_sum(b, 0u64, 0u64) == 0
+    }
+}
+
+test "drawImage of ImageData copies pixels to destination" {
+    provide { HtmlFx } {
+        let script = "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); var img=new ImageData(4,4); for (let i=0;i<16;i++){ img.data[i*4]=200; img.data[i*4+1]=100; img.data[i*4+2]=50; img.data[i*4+3]=255; } ctx.drawImage(img,4,2);"
+        let c = render_script(16, 16, script)
+        assert px_ch(c, 4u64, 2u64, 0u64) == 200
+        assert px_ch(c, 4u64, 2u64, 1u64) == 100
+        assert px_ch(c, 7u64, 5u64, 2u64) == 50
+        assert px_sum(c, 3u64, 2u64) == 0
+        assert px_sum(c, 0u64, 0u64) == 0
+    }
+}
+
+test "getImageData returns previously filled pixel values and putImageData copies them" {
+    provide { HtmlFx } {
+        let e = HtmlEffect {
+            title: "image-data",
+            width: 8,
+            height: 8,
+            script: "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='rgb(10,20,30)'; ctx.fillRect(2,3,1,1); var d=ctx.getImageData(2,3,1,1); if (d.data[0] !== 10 || d.data[1] !== 20 || d.data[2] !== 30 || d.data[3] !== 255) throw new Error('getImageData mismatch'); var z=ctx.getImageData(0,0,1,1); if (z.data[3] !== 0) throw new Error('unpainted pixel not transparent'); ctx.putImageData(d,5,5);",
+            props: [],
+        }
+        let h = html_effect_open(e)
+        assert h != 0
+        defer HtmlFx.free(h)
+        let c = html_effect_frame(h, 8, 8)
+        assert html_effect_error(h).is_empty()
+        assert px_ch(c, 5u64, 5u64, 0u64) == 10
+        assert px_ch(c, 5u64, 5u64, 1u64) == 20
+        assert px_ch(c, 5u64, 5u64, 2u64) == 30
+        assert px_sum(c, 0u64, 0u64) == 0
+    }
+}
+
+test "drawImage of canvas-like object copies the current framebuffer" {
+    provide { HtmlFx } {
+        let c = render_script(8, 8, "var c=document.getElementById('exCanvas'); var ctx=c.getContext('2d'); ctx.fillStyle='red'; ctx.fillRect(0,0,4,4); ctx.drawImage(c,4,0);")
+        let r0 = px_ch(c, 0u64, 0u64, 0u64)
+        let r1 = px_ch(c, 4u64, 0u64, 0u64)
+        let r2 = px_ch(c, 6u64, 3u64, 0u64)
+        assert r0 > 200
+        assert r1 > 200
+        assert r2 > 200
+        assert px_ch(c, 4u64, 0u64, 2u64) < 30
+        assert px_sum(c, 0u64, 7u64) == 0
+    }
+}

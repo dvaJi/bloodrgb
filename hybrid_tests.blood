@@ -1,0 +1,229 @@
+/// Tests for hybrid dual-handle JS host binding (WS-Y): HID device.write via
+/// `rjs_bind_device`/`rjs_bind_both` and WinUSB control/bulk transfers via
+/// `rjs_bind_rawusb`/`rjs_bind_both` are independent handles on one host.
+/// Deterministic, no hardware: only nonexistent device paths are attempted for
+/// the open failures; simulated bindings exercise the plugin Probe path.
+namespace bloodrgb
+
+@derive(std.Json)
+struct HybridProbe {
+    c1_arr: bool,
+    b1_arr: bool,
+    c2_arr: bool,
+    b2_arr: bool,
+    c1_len: i32,
+    b1_len: i32,
+    threw: str,
+}
+
+const HYBRID_PROBE_SRC: str = r#"export function Name() { return "hybrid-probe"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x5678]; }
+export function Probe() {
+  try {
+    device.write([1, 2, 3, 4], 4);
+    const c1 = device.control_transfer(0xC0, 0x81, 0, 0, [0, 0, 0, 0], 4, 100);
+    const b1 = device.bulk_transfer(0x81, [0, 0, 0, 0], 4, 100);
+    const c2 = device.control_transfer(0x40, 0x80, 0, 0, [1, 2], 2, 100);
+    const b2 = device.bulk_transfer(0x01, [1, 2, 3], 3, 100);
+    return {
+      c1_arr: Array.isArray(c1),
+      b1_arr: Array.isArray(b1),
+      c2_arr: Array.isArray(c2),
+      b2_arr: Array.isArray(b2),
+      c1_len: Array.isArray(c1) ? c1.length : -1,
+      b1_len: Array.isArray(b1) ? b1.length : -1,
+      threw: "",
+    };
+  } catch (e) {
+    return {
+      c1_arr: false,
+      b1_arr: false,
+      c2_arr: false,
+      b2_arr: false,
+      c1_len: -1,
+      b1_len: -1,
+      threw: String((e && e.message) || e),
+    };
+  }
+}
+"#
+
+test "hybrid bind_both empty paths simulates a dual handle host" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+
+        // Both paths empty: nothing requested -> 0, no real handles, works as sim.
+        assert qjs_bind_both(h, "", "", 0, 0) == 0
+        assert qjs_bind_both(h, "", "", 0x1234, 0x5678) == 0
+        assert qjs_error_text(h).is_empty()
+        assert Qjs.has_device(h) == 0i32
+
+        let rc = qjs_load_module(h, "hybrid_probe.js", HYBRID_PROBE_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        assert !out.is_empty()
+        let r = std.json.decode<HybridProbe>(out)?
+        assert r.c1_arr
+        assert r.b1_arr
+        assert r.c2_arr
+        assert r.b2_arr
+        assert r.c1_len == 0
+        assert r.b1_len == 0
+        assert r.threw.is_empty()
+        // device.write still counts writes on a sim dual host.
+        assert Qjs.write_count(h) == 1u64
+        assert qjs_error_text(h).is_empty()
+    }
+}
+
+test "hybrid bind_both rejects nonexistent hid raw and both paths" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let bad_hid = r"\\?\hid#vid_0000&pid_0000#nonexistent"
+        let bad_raw = r"\\?\usb#vid_0000&pid_0000#nonexistent"
+
+        // Nonexistent HID only -> negative (hid_open failed).
+        assert qjs_bind_both(h, bad_hid.clone(), "", 0x1234, 0x5678) < 0
+        // Nonexistent raw only -> negative (rusb_open failed).
+        assert qjs_bind_both(h, "", bad_raw.clone(), 0x1234, 0x5678) < 0
+        // Both nonexistent -> negative.
+        assert qjs_bind_both(h, bad_hid.clone(), bad_raw.clone(), 0x1234, 0x5678) < 0
+        assert !qjs_error_text(h).is_empty()
+        assert Qjs.has_device(h) == 0i32
+
+        // After the failed dual binds a normal simulated HID bind still works.
+        assert qjs_bind(h, "", 0x1234, 0x5678) == 0
+        let rc = qjs_load_module(h, "hybrid_probe.js", HYBRID_PROBE_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        let r = std.json.decode<HybridProbe>(out)?
+        assert r.c1_arr
+        assert r.b1_arr
+        assert r.c2_arr
+        assert r.b2_arr
+        assert r.c1_len == 0
+        assert r.b1_len == 0
+        assert r.threw.is_empty()
+        assert Qjs.write_count(h) == 1u64
+    }
+}
+
+test "hybrid sim HID probe counts writes and raw transfers stay empty" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+
+        // Simulated HID-only binding: device.write counts, raw transfers return [].
+        assert qjs_bind(h, "", 0x1234, 0x5678) == 0
+        let rc = qjs_load_module(h, "hybrid_probe.js", HYBRID_PROBE_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        let r = std.json.decode<HybridProbe>(out)?
+        assert r.c1_arr
+        assert r.b1_arr
+        assert r.c2_arr
+        assert r.b2_arr
+        assert r.c1_len == 0
+        assert r.b1_len == 0
+        assert r.threw.is_empty()
+        assert Qjs.write_count(h) == 1u64
+
+        let out2 = qjs_call_json(h, "Probe")
+        let r2 = std.json.decode<HybridProbe>(out2)?
+        assert r2.c1_arr
+        assert r2.b1_arr
+        assert r2.c1_len == 0
+        assert r2.b1_len == 0
+        assert r2.threw.is_empty()
+        assert Qjs.write_count(h) == 2u64
+
+        // A failed raw-USB bind leaves the sim HID host usable.
+        assert qjs_bind_rawusb(h, r"\\?\usb#vid_0000&pid_0000#nonexistent") < 0
+        let out3 = qjs_call_json(h, "Probe")
+        let r3 = std.json.decode<HybridProbe>(out3)?
+        assert r3.c1_arr
+        assert r3.b1_arr
+        assert r3.c2_arr
+        assert r3.b2_arr
+        assert r3.c1_len == 0
+        assert r3.b1_len == 0
+        assert r3.threw.is_empty()
+        assert Qjs.write_count(h) == 3u64
+
+        // Re-binding both handles with empty paths is still a working sim host.
+        assert qjs_bind_both(h, "", "", 0x1234, 0x5678) == 0
+        let out4 = qjs_call_json(h, "Probe")
+        let r4 = std.json.decode<HybridProbe>(out4)?
+        assert r4.c1_len == 0
+        assert r4.b1_len == 0
+        assert r4.threw.is_empty()
+        assert Qjs.write_count(h) == 4u64
+    }
+}
+
+test "hybrid bind_js_device recognizes both prefix and failures stay crash-safe" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+
+        // `both:` with empty segments is routed to qjs_bind_both (success clears
+        // the error string; a plain hid_open("both:") would have failed it).
+        qjs_bind_device(h, "both:", 0x1234, 0x5678)
+        assert qjs_error_text(h).is_empty()
+        qjs_bind_device(h, "both:|", 0x1234, 0x5678)
+        assert qjs_error_text(h).is_empty()
+        let rc = qjs_load_module(h, "hybrid_probe.js", HYBRID_PROBE_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        let r = std.json.decode<HybridProbe>(out)?
+        assert r.c1_arr
+        assert r.b1_arr
+        assert r.c1_len == 0
+        assert r.b1_len == 0
+        assert r.threw.is_empty()
+        assert Qjs.write_count(h) == 1u64
+
+        // Composite paths with nonexistent segments fail inside bind_both without crashing.
+        qjs_bind_device(h, r"both:\\?\hid#vid_0000&pid_0000#nonexistent", 0, 0)
+        assert !qjs_error_text(h).is_empty()
+        qjs_bind_device(h, r"both:\\?\hid#vid_0000&pid_0000#nonexistent|\\?\usb#vid_0000&pid_0000#nonexistent", 0, 0)
+        assert !qjs_error_text(h).is_empty()
+        // The usb: prefix still routes to qjs_bind_rawusb and fails crash-safely.
+        qjs_bind_device(h, r"usb:\\?\usb#vid_0000&pid_0000#nonexistent", 0, 0)
+        assert !qjs_error_text(h).is_empty()
+        let out2 = qjs_call_json(h, "Probe")
+        let r2 = std.json.decode<HybridProbe>(out2)?
+        assert r2.c1_arr
+        assert r2.b1_arr
+        assert r2.c2_arr
+        assert r2.b2_arr
+        assert r2.threw.is_empty()
+        assert Qjs.write_count(h) == 2u64
+
+        // C-level independence probes with nonexistent paths only: both single
+        // binders fail cleanly and leave the host unbound, not crashed.
+        assert qjs_bind(h, r"\\?\hid#vid_0000&pid_0000#nonexistent", 0, 0) < 0
+        assert qjs_bind_rawusb(h, r"\\?\usb#vid_0000&pid_0000#nonexistent") < 0
+        assert Qjs.has_device(h) == 0i32
+        qjs_unbind(h)
+        assert Qjs.has_device(h) == 0i32
+
+        // Normal simulated HID bind works again after all failures and unbind.
+        assert qjs_bind(h, "", 0x1234, 0x5678) == 0
+        let out3 = qjs_call_json(h, "Probe")
+        let r3 = std.json.decode<HybridProbe>(out3)?
+        assert r3.c1_arr
+        assert r3.b1_arr
+        assert r3.c1_len == 0
+        assert r3.b1_len == 0
+        assert r3.threw.is_empty()
+        assert Qjs.write_count(h) == 3u64
+    }
+}

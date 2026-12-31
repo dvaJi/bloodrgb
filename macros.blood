@@ -1,0 +1,404 @@
+/// SignalRGB Macroscripts (Actions/Inputs): QuickJS evaluation through `vendor/macro_win.c`
+/// plus the pure Blood action-URL interpreter the host routes with.
+///
+/// A macro script is an ES module exporting `Action()` (an action that emits
+/// `system.action(url)` calls) or `Input()` (a trigger whose `on<Event>` handlers call
+/// `block.trigger()`). The C host binds a fresh object as `this`, calls the constructor,
+/// applies the `Options` defaults to the instance, then runs `onExecute` for actions.
+namespace bloodrgb
+
+extern service Macro {
+    fn list_json(dir: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_list_json"
+    fn execute_json(file: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_execute_json"
+    fn foreground_name(mut out: [u8]) -> i32 = "macro_foreground_name"
+    fn idle_ms() -> u64 = "macro_idle_ms"
+    fn key_down(vk: i32) -> i32 = "macro_key_down"
+    fn mouse_down(button: i32) -> i32 = "macro_mouse_down"
+    fn is_locked() -> i32 = "macro_is_locked"
+    fn last_error(mut out: [u8]) -> i32 = "macro_last_error"
+    fn input_event_json(file: std.ffi.CStr, event: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_input_event_json"
+    fn input_event_json_opts(file: std.ffi.CStr, opts: std.ffi.CStr, event: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_input_event_json_opts"
+    fn input_key_json(file: std.ffi.CStr, key_event: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_input_key_json"
+    fn input_key_json_opts(file: std.ffi.CStr, opts: std.ffi.CStr, key_event: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_input_key_json_opts"
+    fn input_mouse_json(file: std.ffi.CStr, event: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_input_mouse_json"
+    fn input_mouse_json_opts(file: std.ffi.CStr, opts: std.ffi.CStr, event: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_input_mouse_json_opts"
+    fn input_lcd_json(file: std.ffi.CStr, event: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_input_lcd_json"
+    fn input_lcd_json_opts(file: std.ffi.CStr, opts: std.ffi.CStr, event: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_input_lcd_json_opts"
+    fn input_reset_sessions() -> i32 = "macro_input_reset_sessions"
+    fn pressed_keys_json(mut out: [u8]) -> i32 = "macro_pressed_keys_json"
+    fn vk_name(vk: i32, shift: i32, mut out: [u8]) -> i32 = "macro_vk_name"
+    fn window_title(mut out: [u8]) -> i32 = "macro_window_title"
+    fn send_key(name: std.ffi.CStr) -> i32 = "macro_send_key"
+}
+
+/// One Macroscripts module found on disk.
+/// `file` is the full path (`<dir>\<basename>.js`), `kind` is "action" or "input",
+/// `options` is the raw JSON array from the script's `this.Options`.
+@derive(std.Json, std.Eq)
+pub struct MacroInfo {
+    file: str = "",
+    kind: str = "action",
+    name: str = "",
+    description: str = "",
+    options: std.json.Value = .Null,
+}
+
+/// Text of the last error raised by a `Macro` host call ("" when none).
+pub fn macro_error_text() -> str needs { Macro } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = Macro.last_error(mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+fn macro_list_dir(dir: str, want_kind: str) -> Vec<MacroInfo> needs { Macro } {
+    provide { std.mem.Arena } {
+        let cdir = std.ffi.CStr.from_str(dir) ?? c""
+        let buf = Vec.filled<u8>(1048576, 0)
+        let n = Macro.list_json(cdir, mut buf)
+        if n <= 0 { return [] }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        if s.is_empty() { return [] }
+        let all: Vec<MacroInfo> = std.json.decode<Vec<MacroInfo>>(s) ?? []
+        let out: Vec<MacroInfo> = []
+        for info in move all {
+            if info.kind == want_kind { out.push(info) }
+        }
+        out
+    }
+}
+
+/// Lists the Action scripts (`*.js` exporting `Action()`) in `dir`.
+pub fn list_actions(dir: str) -> Vec<MacroInfo> needs { Macro } {
+    macro_list_dir(dir, "action")
+}
+
+/// Lists the Input scripts (`*.js` exporting `Input()`) in `dir`.
+pub fn list_inputs(dir: str) -> Vec<MacroInfo> needs { Macro } {
+    macro_list_dir(dir, "input")
+}
+
+/// Runs an Action script and returns the action URLs it emitted, in call order:
+/// every `system.action(url)` argument plus the URL each `signalrgb.*` call maps to.
+/// Returns an empty list when the script fails (see `macro_error_text`) or has no onExecute.
+pub fn execute_action(file: str) -> Vec<str> needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.execute_json(cfile, mut buf)
+        if n <= 0 { return [] }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        if s.is_empty() { return [] }
+        std.json.decode<Vec<str>>(s) ?? []
+    }
+}
+
+/// Basename of the executable owning the foreground window (e.g. "explorer.exe").
+pub fn foreground_process() -> str needs { Macro } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = Macro.foreground_name(mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Milliseconds since the last keyboard/mouse input on this desktop.
+pub fn idle_ms() -> u64 needs { Macro } {
+    Macro.idle_ms()
+}
+
+/// A routed Macroscripts action URL.
+///
+/// The shipped Action scripts emit:
+///   effect/apply/<name>, layout/apply/<name>, layout/applyprevious,
+///   lcdprofile/apply/<name>[?device=<d>], lcdprofile/applyprevious,
+///   lcdprofile/next, lcdprofile/previous, view/<page>, app/raiseWindow
+/// The host's `signalrgb.*` shim additionally emits:
+///   effect/next, effect/previous, effect/preset/<effect>/<preset>,
+///   effect/shuffle/<true|false>, brightness/set/<n>, brightness/increment/<n>,
+///   canvas/pause/<true|false>, playlist/play/<name>, playlist/stop,
+///   device/enabled/<name>/<true|false>
+/// Anything else becomes `Other` with the original URL.
+@derive(std.Eq, Show)
+pub enum ActionRoute {
+    ApplyEffect { name: str },
+    NextEffect,
+    PreviousEffect,
+    ApplyEffectPreset { effect: str, preset: str },
+    SetEffectShuffle { on: bool },
+    SetBrightness { value: i64 },
+    AdjustBrightness { delta: i64 },
+    ApplyLayout { name: str },
+    PreviousLayout,
+    ApplyLcdProfile { name: str },
+    PreviousLcdProfile,
+    NextLcdProfile,
+    View { page: str },
+    RaiseWindow,
+    PauseCanvas { paused: bool },
+    PlayPlaylist { name: str },
+    StopPlaylist,
+    SetDeviceEnabled { name: str, on: bool },
+    Other { url: str },
+}
+
+fn macro_after(s: str, prefix: str) -> str {
+    s[prefix.len()..].clone()
+}
+
+fn macro_tail_bool(s: str) -> bool {
+    s == "true" || s == "1"
+}
+
+fn macro_tail_i64(s: str) -> i64 {
+    std.num.parse_i64(s) ?? 0
+}
+
+/// Interprets an action URL emitted by a Macroscripts Action (or by the `signalrgb.*`
+/// shim) into a routable `ActionRoute`. Unknown URLs become `Other`.
+pub fn parse_action_url(url: str) -> ActionRoute {
+    // Drop a query string ("?device=...") before matching the path.
+    let q: u64 = url.find("?") ?? url.len()
+    let path: str = if q < url.len() { url[0..q].clone() } else { url.clone() }
+
+    if path == "effect/next" { return .NextEffect }
+    if path == "effect/previous" { return .PreviousEffect }
+    if path.starts_with("effect/apply/") { return .ApplyEffect { name: macro_after(path, "effect/apply/") } }
+    if path.starts_with("effect/preset/") {
+        let rest = macro_after(path, "effect/preset/")
+        let slash: u64 = rest.find("/") ?? rest.len()
+        let effect: str = if slash < rest.len() { rest[0..slash].clone() } else { rest.clone() }
+        let preset: str = if slash < rest.len() { rest[slash + 1..].clone() } else { "" }
+        return .ApplyEffectPreset { effect, preset }
+    }
+    if path.starts_with("effect/shuffle/") {
+        return .SetEffectShuffle { on: macro_tail_bool(macro_after(path, "effect/shuffle/")) }
+    }
+    if path.starts_with("brightness/set/") {
+        return .SetBrightness { value: macro_tail_i64(macro_after(path, "brightness/set/")) }
+    }
+    if path.starts_with("brightness/increment/") {
+        return .AdjustBrightness { delta: macro_tail_i64(macro_after(path, "brightness/increment/")) }
+    }
+    if path == "layout/applyprevious" { return .PreviousLayout }
+    if path.starts_with("layout/apply/") { return .ApplyLayout { name: macro_after(path, "layout/apply/") } }
+    if path == "lcdprofile/applyprevious" { return .PreviousLcdProfile }
+    if path == "lcdprofile/previous" { return .PreviousLcdProfile }
+    if path == "lcdprofile/next" { return .NextLcdProfile }
+    if path.starts_with("lcdprofile/apply/") { return .ApplyLcdProfile { name: macro_after(path, "lcdprofile/apply/") } }
+    if path.starts_with("view/") { return .View { page: macro_after(path, "view/") } }
+    if path == "app/raiseWindow" { return .RaiseWindow }
+    if path.starts_with("canvas/pause/") {
+        return .PauseCanvas { paused: macro_tail_bool(macro_after(path, "canvas/pause/")) }
+    }
+    if path.starts_with("playlist/play/") { return .PlayPlaylist { name: macro_after(path, "playlist/play/") } }
+    if path == "playlist/stop" { return .StopPlaylist }
+    if path.starts_with("device/enabled/") {
+        let rest = macro_after(path, "device/enabled/")
+        let slash: u64 = rest.find("/") ?? rest.len()
+        let name: str = if slash < rest.len() { rest[0..slash].clone() } else { rest.clone() }
+        let on: bool = if slash < rest.len() { macro_tail_bool(rest[slash + 1..]) } else { true }
+        return .SetDeviceEnabled { name, on }
+    }
+    .Other { url: url.clone() }
+}
+
+// ------------------------------------------------------------------ event-driven Input API
+
+/// Result of `input_application_event`: `fired` is true when the script called
+/// `block.trigger()`; `error` is non-empty on a load failure or JS exception.
+@derive(std.Json, std.Eq)
+pub struct InputEventOut {
+    fired: bool = false,
+    error: str = "",
+}
+
+/// Result of `input_key_event`: `fired` from `block.trigger()`, `consumed` from the
+/// onKey return value (truthy = consume the key), `sent` are the key names the
+/// script passed to `keys.press(name)`, `error` a load/JS exception message.
+@derive(std.Json, std.Eq)
+pub struct InputKeyOut {
+    fired: bool = false,
+    consumed: bool = false,
+    sent: Vec<str> = [],
+    error: str = "",
+}
+
+fn macro_decode_event_out(s: str) -> InputEventOut {
+    if s.is_empty() { return InputEventOut {} }
+    std.json.decode<InputEventOut>(s) ?? InputEventOut {}
+}
+
+fn macro_decode_key_out(s: str) -> InputKeyOut {
+    if s.is_empty() { return InputKeyOut {} }
+    std.json.decode<InputKeyOut>(s) ?? InputKeyOut {}
+}
+
+/// Calls `this.onApplication(event)` on the Input script at `file` with `event_json`.
+/// The instance persists across calls keyed by (file, options) like SignalRGB's
+/// binding instance, so handlers with closure state (System Idle, Foreground
+/// TriggerOnLeave) keep it. Missing onApplication yields fired=false, error="".
+pub fn input_application_event(file: str, event_json: str) -> InputEventOut needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let cevent = std.ffi.CStr.from_str(event_json) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.input_event_json(cfile, cevent, mut buf)
+        if n <= 0 { return InputEventOut { error: macro_error_text() } }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        macro_decode_event_out(s)
+    }
+}
+
+/// `input_application_event` with option overrides supplied as a flat JSON object,
+/// e.g. `{"TargetEffect":"Wave","TriggerOnAny":true}`.
+pub fn input_application_event_opts(file: str, opts_json: str, event_json: str) -> InputEventOut needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let copts = std.ffi.CStr.from_str(opts_json) ?? c""
+        let cevent = std.ffi.CStr.from_str(event_json) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.input_event_json_opts(cfile, copts, cevent, mut buf)
+        if n <= 0 { return InputEventOut { error: macro_error_text() } }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        macro_decode_event_out(s)
+    }
+}
+
+/// Calls `this.onKey(event)` on the Input script at `file` with `key_event_json`.
+/// Same persistent per-(file, options) instance as `input_application_event`.
+pub fn input_key_event(file: str, key_event_json: str) -> InputKeyOut needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let ckey = std.ffi.CStr.from_str(key_event_json) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.input_key_json(cfile, ckey, mut buf)
+        if n <= 0 { return InputKeyOut { error: macro_error_text() } }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        macro_decode_key_out(s)
+    }
+}
+
+/// `input_key_event` with option overrides as a flat JSON object, e.g.
+/// `{"TargetWord":"RGB","DeleteWord":true}`.
+pub fn input_key_event_opts(file: str, opts_json: str, key_event_json: str) -> InputKeyOut needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let copts = std.ffi.CStr.from_str(opts_json) ?? c""
+        let ckey = std.ffi.CStr.from_str(key_event_json) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.input_key_json_opts(cfile, copts, ckey, mut buf)
+        if n <= 0 { return InputKeyOut { error: macro_error_text() } }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        macro_decode_key_out(s)
+    }
+}
+
+/// Calls `this.onMouse(event)` on the Input script at `file` with `event_json`.
+/// Same persistent per-(file, options) instance as `input_application_event` and
+/// the same `InputEventOut` shape (`fired` from `block.trigger()`, `error` non-empty
+/// on load failure or JS exception). Missing onMouse yields fired=false, error="".
+pub fn input_mouse_event(file: str, event_json: str) -> InputEventOut needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let cevent = std.ffi.CStr.from_str(event_json) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.input_mouse_json(cfile, cevent, mut buf)
+        if n <= 0 { return InputEventOut { error: macro_error_text() } }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        macro_decode_event_out(s)
+    }
+}
+
+/// `input_mouse_event` with option overrides as a flat JSON object, e.g.
+/// `{"TargetButton":513,"TargetState":true}` (the shipped Mouse Clicked option
+/// values: 513 left down, 514 left up, 516 right down, 517 right up, 519 middle
+/// down, 520 middle up; a numeric override matches `event.data.button`).
+pub fn input_mouse_event_opts(file: str, opts_json: str, event_json: str) -> InputEventOut needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let copts = std.ffi.CStr.from_str(opts_json) ?? c""
+        let cevent = std.ffi.CStr.from_str(event_json) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.input_mouse_json_opts(cfile, copts, cevent, mut buf)
+        if n <= 0 { return InputEventOut { error: macro_error_text() } }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        macro_decode_event_out(s)
+    }
+}
+
+/// Calls `this.onLcdInput(event)` on the Input script at `file` with `event_json`.
+/// Same persistent per-(file, options) instance and `InputEventOut` shape; missing
+/// onLcdInput yields fired=false, error="".
+pub fn input_lcd_event(file: str, event_json: str) -> InputEventOut needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let cevent = std.ffi.CStr.from_str(event_json) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.input_lcd_json(cfile, cevent, mut buf)
+        if n <= 0 { return InputEventOut { error: macro_error_text() } }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        macro_decode_event_out(s)
+    }
+}
+
+/// `input_lcd_event` with option overrides as a flat JSON object, e.g.
+/// `{"TargetDevice":"Stream Deck","ScreenIndex":2}` or
+/// `{"TargetDevice":"Stream Deck +","DialIndex":1,"Direction":"Clockwise"}`.
+pub fn input_lcd_event_opts(file: str, opts_json: str, event_json: str) -> InputEventOut needs { Macro } {
+    provide { std.mem.Arena } {
+        let cfile = std.ffi.CStr.from_str(file) ?? c""
+        let copts = std.ffi.CStr.from_str(opts_json) ?? c""
+        let cevent = std.ffi.CStr.from_str(event_json) ?? c""
+        let buf = Vec.filled<u8>(262144, 0)
+        let n = Macro.input_lcd_json_opts(cfile, copts, cevent, mut buf)
+        if n <= 0 { return InputEventOut { error: macro_error_text() } }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        macro_decode_event_out(s)
+    }
+}
+
+/// Drops every cached Input() instance (persistent handler state). Returns how
+/// many were open. Tests and binding edits call this to start clean.
+pub fn reset_input_sessions() -> i32 needs { Macro } {
+    Macro.input_reset_sessions()
+}
+
+/// Virtual-key codes currently held down (VK 0x08..0xFE via GetAsyncKeyState;
+/// generic VK_SHIFT/VK_CONTROL/VK_MENU skipped, left/right VKs kept raw).
+pub fn pressed_keys() -> Vec<i32> needs { Macro } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = Macro.pressed_keys_json(mut buf)
+    if n <= 0 { return [] }
+    let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+    if s.is_empty() { return [] }
+    std.json.decode<Vec<i32>>(s) ?? []
+}
+
+/// SignalRGB key name for a virtual-key code and shift state: "A".."Z", "0".."9"
+/// (shifted symbols "!@#$%^&*()" and ShiftModifiedKeys punctuation), "Space",
+/// "Back Space", "Left Shift"/"Right Shift"/..., "Enter", "Tab", "Escape", ...
+/// Unknown VKs yield "".
+pub fn vk_key_name(vk: i32, shift: bool) -> str needs { Macro } {
+    let buf = Vec.filled<u8>(512, 0)
+    let sflag: i32 = if shift { 1i32 } else { 0i32 }
+    let n = Macro.vk_name(vk, sflag, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Caption text of the foreground window as UTF-8 ("" when there is none).
+pub fn window_title() -> str needs { Macro } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = Macro.window_title(mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Best-effort key injection through SendInput using a SignalRGB key name
+/// (e.g. "Back Space", "A", "!"); true when SendInput accepted every event.
+pub fn send_key(name: str) -> bool needs { Macro } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c""
+        Macro.send_key(cname) == 1
+    }
+}

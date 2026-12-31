@@ -1,0 +1,169 @@
+/// Tests for playlist playback (shuffle + timed advance) and presets/history.
+namespace bloodrgb
+
+test "shuffle_order is a deterministic permutation of 0..n" {
+    let a = shuffle_order(8u64, 42u64)
+    let b = shuffle_order(8u64, 42u64)
+    assert a.len() == 8u64
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        assert a[i] == b[i]
+        sum += a[i]
+        let j: u64 = i + 1u64
+        while j < a.len() {
+            assert a[i] != a[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert sum == 28u64
+    assert shuffle_order(0u64, 1u64).len() == 0u64
+    let one = shuffle_order(1u64, 99u64)
+    assert one.len() == 1u64 && one[0] == 0u64
+}
+
+test "playback advances, wraps and carries the remainder" {
+    let p = Playlist {
+        name: "mix",
+        items: [
+            PlayItem { effect: "wave", seconds: 5u32 },
+            PlayItem { effect: "rainbow", seconds: 3u32 },
+        ],
+    }
+    let st = start_playback(p, false, 0u64)
+    match current_playback(p, st) {
+        .Some(it) => assert it.effect == "wave",
+        .None => assert false
+    }
+    let c1 = advance_playback(p, mut st, 2u64)
+    assert !c1 && st.elapsed == 2u64 && active_index(st, 2u64) == 0u64
+    let c2 = advance_playback(p, mut st, 4u64)
+    assert c2 && st.elapsed == 1u64 && active_index(st, 2u64) == 1u64
+    match current_playback(p, st) {
+        .Some(it) => assert it.effect == "rainbow",
+        .None => assert false
+    }
+    let c3 = advance_playback(p, mut st, 2u64)
+    assert c3 && st.elapsed == 0u64 && active_index(st, 2u64) == 0u64
+    let empty = Playlist { name: "", items: [] }
+    let est = start_playback(empty, false, 0u64)
+    assert advance_playback(empty, mut est, 10u64) == false
+    assert current_playback(empty, est) is .None
+}
+
+test "next and prev playback wrap around and reset elapsed" {
+    let p = Playlist {
+        name: "two",
+        items: [
+            PlayItem { effect: "wave", seconds: 5u32 },
+            PlayItem { effect: "solid:#112233", seconds: 4u32 },
+        ],
+    }
+    let st = start_playback(p, false, 0u64)
+    let _ = advance_playback(p, mut st, 3u64)
+    next_playback(p, mut st)
+    assert active_index(st, 2u64) == 1u64 && st.elapsed == 0u64
+    next_playback(p, mut st)
+    assert active_index(st, 2u64) == 0u64 && st.elapsed == 0u64
+    prev_playback(p, mut st)
+    assert active_index(st, 2u64) == 1u64 && st.elapsed == 0u64
+}
+
+test "shuffled playback follows the shuffled order" {
+    let p = Playlist {
+        name: "three",
+        items: [
+            PlayItem { effect: "a", seconds: 2u32 },
+            PlayItem { effect: "b", seconds: 2u32 },
+            PlayItem { effect: "c", seconds: 2u32 },
+        ],
+    }
+    let st = start_playback(p, true, 1234u64)
+    assert st.order.len() == 3u64
+    let first = active_index(st, 3u64)
+    assert first < 3u64
+    let changed = advance_playback(p, mut st, 2u64)
+    assert changed && st.elapsed == 0u64
+    assert active_index(st, 3u64) == (st.order.get_cloned(1u64) ?? 0u64)
+    assert active_index(st, 3u64) != first || (st.order.get_cloned(0u64) ?? 0u64) == (st.order.get_cloned(1u64) ?? 0u64)
+}
+
+test "presets upsert, find, remove and JSON round-trip" {
+    provide { std.sys.MemFs } {
+        let store = empty_preset_store()
+        upsert_preset(mut store, "night", "solid:#001122")
+        upsert_preset(mut store, "day", "rainbow")
+        upsert_preset(mut store, "night", "wave")
+        assert preset_count(store) == 2u64
+        match find_preset(store, "night") {
+            .Some(e) => assert e == "wave",
+            .None => assert false
+        }
+        assert find_preset(store, "missing") is .None
+        save_presets_at("/p/presets.json", store)
+        let back = load_presets_at("/p/presets.json")
+        assert preset_count(back) == 2u64
+        match find_preset(back, "day") {
+            .Some(e) => assert e == "rainbow",
+            .None => assert false
+        }
+        assert remove_preset(mut store, "day")
+        assert !remove_preset(mut store, "day")
+        assert preset_count(store) == 1u64
+        std.sys.write_text("/p/bad.json", "{oops") ?? ()
+        assert preset_count(load_presets_at("/p/bad.json")) == 0u64
+        assert preset_count(load_presets_at("/p/none.json")) == 0u64
+    }
+}
+
+test "history ring prev next, redo drop, dedupe and cap" {
+    let s = empty_preset_store()
+    assert history_current(s) is .None && history_prev(mut s) is .None && history_next(mut s) is .None
+    history_push(mut s, "rainbow")
+    assert history_len(s) == 1u64
+    history_push(mut s, "wave")
+    history_push(mut s, "wave")
+    assert history_len(s) == 2u64
+    match history_current(s) {
+        .Some(e) => assert e == "wave",
+        .None => assert false
+    }
+    match history_prev(mut s) {
+        .Some(e) => assert e == "rainbow",
+        .None => assert false
+    }
+    assert history_prev(mut s) is .None
+    match history_next(mut s) {
+        .Some(e) => assert e == "wave",
+        .None => assert false
+    }
+    assert history_next(mut s) is .None
+    let _ = history_prev(mut s)
+    history_push(mut s, "solid:#ff0000")
+    assert history_len(s) == 2u64
+    match history_current(s) {
+        .Some(e) => assert e == "solid:#ff0000",
+        .None => assert false
+    }
+    let k: u64 = 0
+    while k < 40u64 {
+        history_push(mut s, "g${k}")
+        k += 1u64
+    }
+    assert history_len(s) == HISTORY_MAX
+    match history_current(s) {
+        .Some(e) => assert e == "g39",
+        .None => assert false
+    }
+    let back: u64 = 0
+    while back < 31u64 {
+        let want: u64 = 38u64 - back
+        match history_prev(mut s) {
+            .Some(e) => assert e == "g${want}",
+            .None => assert false
+        }
+        back += 1u64
+    }
+    assert history_prev(mut s) is .None
+}

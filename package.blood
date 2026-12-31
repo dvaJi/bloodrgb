@@ -1,0 +1,47 @@
+Package {
+    name: "bloodrgb"
+    entry: "bloodrgb.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["mcp.http", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["mcp.http", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["mcp.http", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["rjs_*", "hid_*", "nat_*", "serial_*", "sys_*", "bus_*", "macro_*", "capture_*", "prov_*", "osev_*", "rusb_*", "tray_*", "htmlfx_*", "splash_*", "wdl_*", "mdns_*", "nvbus_*"]
+        windows: Link {
+            c_sources: [
+                "vendor/quickjs/quickjs.c",
+                "vendor/quickjs/libregexp.c",
+                "vendor/quickjs/libunicode.c",
+                "vendor/quickjs/dtoa.c",
+                "vendor/hid_win.c",
+                "vendor/rjs_host.c",
+                "vendor/native_host.c",
+                "vendor/serial_win.c",
+                "vendor/sys_win.c",
+                "vendor/bus_win.c",
+                "vendor/macro_win.c",
+                "vendor/capture_win.c",
+                "vendor/providers_win.c",
+                "vendor/os_events_win.c",
+                "vendor/rawusb_win.c",
+                "vendor/tray_win.c",
+                "vendor/html_effect_win.c",
+                "vendor/splash_win.c",
+                "vendor/winrt_lights_win.c",
+                "vendor/mdns_win.c"
+                , "vendor/nvbus_win.c"
+            ]
+            include_dirs: ["vendor", "vendor/quickjs"]
+            c_flags: ["-D_GNU_SOURCE", "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0601", "-DQUICKJS_NG_BUILD"]
+            libs: ["setupapi", "hid", "advapi32", "user32", "gdi32", "winmm", "ole32", "winhttp", "ws2_32", "shell32"]
+        }
+    }
+}

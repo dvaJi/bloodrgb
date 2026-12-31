@@ -1,0 +1,1367 @@
+/// Headless tests for the bloodrgb window (`ui.blood`): `ui_draw` builds frames with
+/// and without devices/plugins, `ui_apply` drives the selection/brightness/Start/Stop
+/// state, and the pure helpers cover brightness scaling, effect specs, preview,
+/// device matching and persistence/refresh predicates. Additional tests cover the
+/// Settings brightness field, brightness persistence, the Settings overview page
+/// and the Layout editor helpers (entry selection/creation, edits and persistence).
+namespace bloodrgb
+
+/// The text of the node `id` in the last committed frame, or "" when the node has
+/// no text (or is absent).
+priv fn ui_node_text(w: ui.Scene<UiMsg>, id: ui.Id) -> str {
+    let d = w.slab.v.decl
+    let i: u64 = 0
+    while i < d.id.len() {
+        if d.id[i] == id {
+            let at = d.text_at[i].to_u64()
+            let len = d.text_len[i].to_u64()
+            return std.text.from_utf8_slice(d.bytes.slice(at, at + len)) ?? ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Every text node of the last committed frame, one per line, for substring checks.
+priv fn ui_all_text(w: ui.Scene<UiMsg>) -> str {
+    let d = w.slab.v.decl
+    let out = ""
+    let i: u64 = 0
+    while i < d.id.len() {
+        let len = d.text_len[i].to_u64()
+        if len > 0u64 {
+            let at = d.text_at[i].to_u64()
+            out.push(std.text.from_utf8_slice(d.bytes.slice(at, at + len)) ?? "")
+            out.push("\n")
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ui_test_state() -> UiState {
+    let devices: Vec<HidDevice> = [
+        HidDevice {
+            path: "\\\\?\\hid#vid_1234&pid_0001",
+            vendor_id: 0x1234u32,
+            product_id: 0x0001u32,
+            usage_page: 0x000cu32,
+            usage: 1u32,
+            interface: 0,
+            product: "Test Keyboard",
+        },
+    ].to_vec()
+    let plugins: Vec<PluginEntry> = [
+        PluginEntry {
+            path: "plugins/test_rainbow.js",
+            info: PluginInfo {
+                name: "Test Rainbow",
+                vendor_ids: [0x1234u32].to_vec(),
+                product_ids: [0x0001u32].to_vec(),
+            },
+            native: false,
+        },
+        PluginEntry {
+            path: "plugins/test_native.dll",
+            info: PluginInfo { name: "Test Native" },
+            native: true,
+        },
+    ].to_vec()
+    UiState { devices, plugins }
+}
+
+priv fn ui_test_on(mut s: UiState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    let _ = ui_apply(mut s, move msg, mut cmds)
+    cmds
+}
+
+test "draw builds a frame from a loaded snapshot" {
+    let w = ui.Scene.open<UiMsg>(64u64, 760.0, 520.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let st = ui_test_state()
+    let k = w.step_with(st, mut sh, text, ui_draw)
+    assert k is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+    assert w.slab.shown.find(ui.key("root")) is .Some(_)
+    assert w.slab.shown.find(ui.key("root").child("plugins").child("plug_list").child("plug1")) is .Some(_)
+    assert sh.presented == 1u64
+    // Warm twice, then invalidate: the same state rebuilds a frame without crashing.
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    assert sh.presented == 2u64
+}
+
+test "draw builds a frame with no devices and no plugins" {
+    let w = ui.Scene.open<UiMsg>(32u64, 760.0, 520.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let st = UiState {}
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    assert w.slab.shown.find(ui.key("root").child("devices").child("dev_none")) is .Some(_)
+    assert w.slab.shown.find(ui.key("root").child("plugins").child("plug_none")) is .Some(_)
+}
+
+test "clicking an effect button selects that effect" {
+    let w = ui.Scene.open<UiMsg>(64u64, 760.0, 520.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let st = ui_test_state()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    let id = ui.key("root").child("effects").child("eff1")
+    w.input_with(mut st, .Activate { id }, ui_draw, ui_test_on)
+    assert st.effect_choice == 1u64
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+}
+
+test "clicking a plugin button selects that plugin" {
+    let w = ui.Scene.open<UiMsg>(64u64, 760.0, 520.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let st = ui_test_state()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    let id = ui.key("root").child("plugins").child("plug_list").child("plug1")
+    w.input_with(mut st, .Activate { id }, ui_draw, ui_test_on)
+    assert st.plugin_choice == 1u64
+}
+
+test "apply toggles running and asks for a frame" {
+    let s = UiState {}
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert ui_apply(mut s, .RenderFrame, mut cmds)
+    assert !ui_apply(mut s, .SelectEffect(2), mut cmds)
+    assert s.effect_choice == 2u64
+    assert !s.running
+    assert ui_apply(mut s, .ToggleRun, mut cmds)
+    assert s.running
+    assert cmds.len() == 1u64
+    assert ui_apply(mut s, .Tick, mut cmds)
+    assert cmds.len() == 2u64
+    assert !ui_apply(mut s, .ToggleRun, mut cmds)
+    assert !s.running
+    assert !ui_apply(mut s, .Tick, mut cmds)
+    assert cmds.len() == 2u64
+}
+
+test "apply_brightness scales canvas bytes at 0, 50 and 100 percent" {
+    let c = Canvas { w: 2, h: 1, rgb: [200u8, 100u8, 50u8, 255u8, 0u8, 10u8].to_vec() }
+    let dark = apply_brightness(c, 0)
+    assert dark.rgb.len() == 6u64
+    assert dark.rgb[0] == 0u8 && dark.rgb[1] == 0u8 && dark.rgb[2] == 0u8
+    assert dark.rgb[3] == 0u8 && dark.rgb[5] == 0u8
+    let half = apply_brightness(c, 50)
+    assert half.rgb[0] == 100u8
+    assert half.rgb[1] == 50u8
+    assert half.rgb[2] == 25u8
+    assert half.rgb[3] == 127u8
+    assert half.rgb[4] == 0u8
+    assert half.rgb[5] == 5u8
+    let full = apply_brightness(c, 100)
+    assert full.rgb[0] == 200u8 && full.rgb[1] == 100u8 && full.rgb[2] == 50u8
+    assert full.rgb[3] == 255u8 && full.rgb[5] == 10u8
+    // Out-of-range brightness clamps: >100 is unchanged, <0 is black.
+    let over = apply_brightness(c, 250)
+    assert over.rgb[0] == 200u8 && over.rgb[3] == 255u8
+    let under = apply_brightness(c, -25)
+    assert under.rgb[0] == 0u8 && under.rgb[3] == 0u8
+}
+
+test "effect choices cover every native effect kind" {
+    assert UI_EFFECT_LABELS.len() == 6u64
+    assert UI_EFFECT_SPECS.len() == UI_EFFECT_LABELS.len()
+    let e0 = parse_effect(UI_EFFECT_SPECS[0])
+    assert e0.kind is .Solid
+    assert e0.r == 255u8 && e0.g == 0u8 && e0.b == 0u8
+    let e1 = parse_effect(UI_EFFECT_SPECS[1])
+    assert e1.kind is .Rainbow
+    let e2 = parse_effect(UI_EFFECT_SPECS[2])
+    assert e2.kind is .Wave
+    let e3 = parse_effect(UI_EFFECT_SPECS[3])
+    assert e3.kind is .Breathing
+    let e4 = parse_effect(UI_EFFECT_SPECS[4])
+    assert e4.kind is .Gradient
+    let e5 = parse_effect(UI_EFFECT_SPECS[5])
+    assert e5.kind is .Ambience
+    // Round-trip: every menu spec maps back to its own choice, and helpers agree.
+    for i in 0..UI_EFFECT_SPECS.len() {
+        assert ui_effect_choice_for_spec(UI_EFFECT_SPECS[i]) == i
+        let st = UiState { effect_choice: i }
+        assert ui_effect_spec(st) == UI_EFFECT_SPECS[i]
+        assert ui_effect_label(st) == UI_EFFECT_LABELS[i]
+    }
+    assert ui_effect_choice_for_spec("unknown-spec") == UI_EFFECT_RAINBOW
+    assert ui_effect_choice_for_spec("#ff0000") == 0u64
+}
+
+test "clicking an effect button selects the last effect choice through Activate" {
+    let w = ui.Scene.open<UiMsg>(96u64, 760.0, 520.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let st = ui_test_state()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    let id = ui.key("root").child("effects").child("eff5")
+    w.input_with(mut st, .Activate { id }, ui_draw, ui_test_on)
+    assert st.effect_choice == 5u64
+    assert ui_effect_spec(st) == "ambience"
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+}
+
+test "brightness buttons adjust the brightness through Activate" {
+    let w = ui.Scene.open<UiMsg>(96u64, 760.0, 520.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let st = ui_test_state()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    w.input_with(mut st, .Activate { id: ui.key("root").child("brightness").child("bdown") }, ui_draw, ui_test_on)
+    assert st.brightness == 90
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    w.input_with(mut st, .Activate { id: ui.key("root").child("brightness").child("b50") }, ui_draw, ui_test_on)
+    assert st.brightness == 50
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    w.input_with(mut st, .Activate { id: ui.key("root").child("brightness").child("bup") }, ui_draw, ui_test_on)
+    assert st.brightness == 60
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    w.input_with(mut st, .Activate { id: ui.key("root").child("brightness").child("b100") }, ui_draw, ui_test_on)
+    assert st.brightness == 100
+    // Pure apply clamps at both ends and steps by UI_BRIGHTNESS_STEP.
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert !ui_apply(mut st, .BrightnessUp, mut cmds)
+    assert st.brightness == 100
+    assert !ui_apply(mut st, .SetBrightness(-5), mut cmds)
+    assert st.brightness == 0
+    assert !ui_apply(mut st, .BrightnessDown, mut cmds)
+    assert st.brightness == 0
+    assert !ui_apply(mut st, .SetBrightness(250), mut cmds)
+    assert st.brightness == 100
+}
+
+test "preview swatch appears and scales with brightness" {
+    let w = ui.Scene.open<UiMsg>(96u64, 760.0, 520.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let st = ui_test_state()
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = ui_apply(mut st, .SelectEffect(0), mut cmds)
+    let _ = ui_apply(mut st, .SetBrightness(50), mut cmds)
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    assert w.slab.shown.find(ui.key("root").child("preview").child("swatch")) is .Some(_)
+    assert w.slab.shown.find(ui.key("root").child("preview").child("preview_head").child("preview_info")) is .Some(_)
+    let (r, g, b) = ui_preview_rgb(st)
+    assert r == 127u8 && g == 0u8 && b == 0u8
+    let _ = ui_apply(mut st, .SetBrightness(100), mut cmds)
+    let (r2, g2, b2) = ui_preview_rgb(st)
+    assert r2 == 255u8 && g2 == 0u8 && b2 == 0u8
+}
+
+test "refresh/start/persist flags and device matching work headless" {
+    let st = ui_test_state()
+    let info0 = st.plugins[0].info.clone()
+    let info1 = st.plugins[1].info.clone()
+    match ui_match_device_index(st.devices, info0) {
+        .Some(i) => assert i == 0u64
+        .None => assert false
+    }
+    match ui_match_device_index(st.devices, info1) {
+        .Some(_) => assert false
+        .None => assert true
+    }
+    assert ui_persist_on(.SelectEffect(1u64))
+    assert ui_persist_on(.ToggleRun)
+    assert !ui_persist_on(.RenderFrame)
+    assert !ui_persist_on(.Refresh)
+    assert ui_refresh_on(.Refresh, false)
+    assert ui_refresh_on(.ToggleRun, true)
+    assert !ui_refresh_on(.ToggleRun, false)
+    assert !ui_refresh_on(.RenderFrame, true)
+    let s = UiState {}
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert !ui_apply(mut s, .Refresh, mut cmds)
+    assert !s.running
+    assert ui_apply(mut s, .ToggleRun, mut cmds)
+    assert s.running
+    assert cmds.len() == 1u64
+}
+
+test "settings brightness round-trips and missing field defaults to 100" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let s = Settings {
+            effect: "wave",
+            brightness: 40,
+            playlist: "mix",
+            layout: Layout {
+                global_w: 32,
+                global_h: 16,
+                entries: [LayoutEntry { device: "kbd", x: 1, y: 2, scale: 1.0 }],
+            },
+        }
+        save_settings_at(path, s)
+        let got = load_settings_at(path)
+        assert got.effect == "wave" && got.brightness == 40 && got.playlist == "mix"
+        assert got.layout.global_w == 32 && got.layout.entries.len() == 1
+        // A settings.json written before brightness existed decodes to 100.
+        std.sys.write_text("/cfg/old.json", "{\"effect\":\"wave\",\"playlist\":\"\",\"layout\":{\"global_w\":64,\"global_h\":32,\"entries\":[]},\"params\":[]}") ?? ()
+        let old = load_settings_at("/cfg/old.json")
+        assert old.brightness == 100 && old.effect == "wave"
+        let d = std.json.decode<Settings>("{\"effect\":\"gradient:#ff0000:#0000ff\"}")?
+        assert d.brightness == 100
+        let empty = std.json.decode<Settings>("{}")?
+        assert empty.brightness == 100
+        assert default_settings().brightness == 100
+    }
+}
+
+test "brightness buttons update UiState and persist to settings.json" {
+    provide { std.sys.SystemFs } {
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "wso_bright")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.test.TempDir.join(t, "settings.json")?
+        let seed = Settings {
+            effect: "wave",
+            brightness: 80,
+            playlist: "mix",
+            layout: Layout {
+                global_w: 32,
+                global_h: 16,
+                entries: [LayoutEntry { device: "kbd", x: 3, y: 4, scale: 1.5 }],
+            },
+        }
+        save_settings_at(path, seed)
+        let w = ui.Scene.open<UiMsg>(96u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let st = ui_test_state()
+        // The window state matches the seeded settings (as ui_main loads them):
+        // settings file fields plus choice 2 ("wave") and brightness 80.
+        st.settings = load_settings_at(path)
+        st.effect_choice = 2u64
+        st.brightness = 80
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: ui.key("root").child("brightness").child("b50") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.brightness == 50
+        let after50 = load_settings_at(path)
+        assert after50.brightness == 50 && after50.effect == "wave" && after50.playlist == "mix"
+        assert after50.layout.entries.len() == 1 && after50.layout.entries[0].device == "kbd"
+        assert after50.layout.entries[0].x == 3 && after50.layout.entries[0].y == 4
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: ui.key("root").child("brightness").child("bdown") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.brightness == 40
+        assert load_settings_at(path).brightness == 40
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: ui.key("root").child("effects").child("eff1") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.effect_choice == 1u64
+        let after_eff = load_settings_at(path)
+        assert after_eff.effect == "rainbow" && after_eff.brightness == 40
+        assert after_eff.playlist == "mix" && after_eff.layout.entries.len() == 1
+    }
+}
+
+test "settings page renders effect, layout and param override text lines" {
+    let entries = [
+        LayoutEntry { device: "kbd", x: 4, y: 5, scale: 1.5, rotation: 90, flip_h: true },
+    ].to_vec()
+    let params = [
+        ParamOverride { plugin: "kbd", property: "gain", value: "7" },
+    ].to_vec()
+    let dirs: Vec<str> = ["plugins"].to_vec()
+    let st = UiState {
+        plugin_dirs: dirs,
+        effect_choice: 2u64,
+        brightness: 60,
+        settings: Settings {
+            effect: "wave",
+            brightness: 60,
+            layout: Layout { global_w: 64, global_h: 32, entries },
+            params,
+        },
+    }
+    let w = ui.Scene.open<UiMsg>(128u64, 760.0, 520.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    // Main -> Settings through the Settings button.
+    w.input_with(mut st, .Activate { id: ui.key("root").child("controls").child("settings") }, ui_draw, ui_test_on)
+    assert st.page is .Settings
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    assert w.slab.shown.find(ui.key("root").child("settings")) is .Some(_)
+    let lines = ui_settings_lines(st)
+    assert lines.len() == 8u64
+    assert lines[0] == "Effect: Wave (wave)"
+    assert lines[1] == "Brightness: 60%"
+    assert lines[2] == "Layout: 64x32 entries=1"
+    assert lines[3] == "Layout entry 0: kbd x=4 y=5 scale=1.5 rot=90 flipH=true flipV=false"
+    assert lines[4] == "Params: 1"
+    assert lines[5] == "Param 0: kbd.gain = 7"
+    assert lines[6] == "Plugin dirs: 1"
+    assert lines[7] == "Plugin dir: plugins"
+    assert ui_node_text(w, ui.key("root").child("settings").child("settings_list").child("sline0")) == lines[0]
+    let all = ui_all_text(w)
+    assert all.contains("Effect: Wave (wave)")
+    assert all.contains("Brightness: 60%")
+    assert all.contains("Layout: 64x32 entries=1")
+    assert all.contains("kbd x=4 y=5 scale=1.5 rot=90 flipH=true flipV=false")
+    assert all.contains("Params: 1")
+    assert all.contains("kbd.gain = 7")
+    assert all.contains("Plugin dir: plugins")
+    // Back returns to the main view; Settings -> Layout editor opens the third view.
+    w.input_with(mut st, .Activate { id: ui.key("root").child("settings").child("settings_head").child("settings_back") }, ui_draw, ui_test_on)
+    assert st.page is .Main
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    assert w.slab.shown.find(ui.key("root").child("controls").child("settings")) is .Some(_)
+    w.input_with(mut st, .Activate { id: ui.key("root").child("controls").child("settings") }, ui_draw, ui_test_on)
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    w.input_with(mut st, .Activate { id: ui.key("root").child("settings").child("settings_head").child("settings_layout") }, ui_draw, ui_test_on)
+    assert st.page is .Layout
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    assert w.slab.shown.find(ui.key("root").child("layout")) is .Some(_)
+    assert ui_node_text(w, ui.key("root").child("layout").child("layout_info")) == "Entry 0: kbd x=4 y=5 scale=1.5 rot=90 flipH=true flipV=false"
+    // Layout Back returns to Settings.
+    w.input_with(mut st, .Activate { id: ui.key("root").child("layout").child("layout_head").child("layout_back") }, ui_draw, ui_test_on)
+    assert st.page is .Settings
+}
+
+test "layout editor edits x, y, scale, rotation and flips and persists them" {
+    provide { std.sys.SystemFs } {
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "wso_layout")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.test.TempDir.join(t, "settings.json")?
+        let st = UiState {
+            brightness: 70,
+            effect_choice: 2u64,
+            settings: Settings {
+                effect: "wave",
+                brightness: 70,
+                layout: Layout {
+                    global_w: 64,
+                    global_h: 32,
+                    entries: [LayoutEntry { device: "kbd", x: 10, y: 8, scale: 1.0, rotation: 0, flip_h: false, flip_v: false }],
+                },
+            },
+        }
+        assert ui_apply_layout_msg(mut st, .LayoutXPlus, path)
+        assert st.settings.layout.entries[0].x == 15
+        assert ui_apply_layout_msg(mut st, .LayoutXMinus, path)
+        assert st.settings.layout.entries[0].x == 10
+        assert ui_apply_layout_msg(mut st, .LayoutYPlus, path)
+        assert st.settings.layout.entries[0].y == 13
+        assert ui_apply_layout_msg(mut st, .LayoutYMinus, path)
+        assert st.settings.layout.entries[0].y == 8
+        assert ui_apply_layout_msg(mut st, .LayoutScaleUp, path)
+        assert std.f64.abs(st.settings.layout.entries[0].scale - 1.1) < 1e-9
+        assert ui_apply_layout_msg(mut st, .LayoutScaleDown, path)
+        assert std.f64.abs(st.settings.layout.entries[0].scale - 1.0) < 1e-9
+        assert ui_apply_layout_msg(mut st, .LayoutRotate, path)
+        assert st.settings.layout.entries[0].rotation == 90
+        assert ui_apply_layout_msg(mut st, .LayoutRotate, path)
+        assert st.settings.layout.entries[0].rotation == 180
+        assert ui_apply_layout_msg(mut st, .LayoutRotate, path)
+        assert st.settings.layout.entries[0].rotation == 270
+        assert ui_apply_layout_msg(mut st, .LayoutRotate, path)
+        assert st.settings.layout.entries[0].rotation == 0
+        assert next_rotation(270) == 0 && next_rotation(0) == 90
+        assert next_rotation(180) == 270 && next_rotation(-90) == 0
+        assert ui_apply_layout_msg(mut st, .LayoutFlipH, path)
+        assert st.settings.layout.entries[0].flip_h && !st.settings.layout.entries[0].flip_v
+        assert ui_apply_layout_msg(mut st, .LayoutFlipV, path)
+        assert st.settings.layout.entries[0].flip_h && st.settings.layout.entries[0].flip_v
+        assert ui_apply_layout_msg(mut st, .LayoutFlipH, path)
+        assert !st.settings.layout.entries[0].flip_h && st.settings.layout.entries[0].flip_v
+        // Scale clamps to 0.25..=4.0.
+        for _i in 0..60u64 { let _ = ui_apply_layout_msg(mut st, .LayoutScaleUp, path) }
+        assert std.f64.abs(st.settings.layout.entries[0].scale - 4.0) < 1e-9
+        for _i in 0..80u64 { let _ = ui_apply_layout_msg(mut st, .LayoutScaleDown, path) }
+        assert std.f64.abs(st.settings.layout.entries[0].scale - 0.25) < 1e-9
+        assert clamp_layout_scale(-5.0) == 0.25 && clamp_layout_scale(99.0) == 4.0
+        // The persisted file reflects the last edit and preserves the other Settings fields.
+        let got = load_settings_at(path)
+        assert got.effect == "wave" && got.brightness == 70
+        assert got.layout.entries.len() == 1
+        assert got.layout.entries[0].device == "kbd"
+        assert got.layout.entries[0].x == 10 && got.layout.entries[0].y == 8
+        assert got.layout.entries[0].rotation == 0
+        assert !got.layout.entries[0].flip_h && got.layout.entries[0].flip_v
+        assert std.f64.abs(got.layout.entries[0].scale - 0.25) < 1e-9
+        // Non-edit messages are ignored and do not persist.
+        assert !ui_apply_layout_msg(mut st, .RenderFrame, path)
+        assert !ui_layout_edit_on(.RenderFrame)
+        assert ui_layout_edit_on(.LayoutXPlus) && ui_layout_edit_on(.LayoutSave)
+        // An empty layout has nothing to edit.
+        let empty = UiState {}
+        assert !ui_apply_layout_msg(mut empty, .LayoutXPlus, path)
+        assert ui_layout_selected_entry(empty) is .None
+        assert ui_layout_selected_entry(st) is .Some(_)
+    }
+}
+
+test "layout editor creates the selected plugin's entry from its descriptor defaults" {
+    let plugins: Vec<PluginEntry> = [
+        PluginEntry {
+            path: "plugins/kbd.js",
+            info: PluginInfo { name: "kbd", default_position: [240, 120], default_scale: 1.5 },
+            native: false,
+        },
+    ].to_vec()
+    let st = UiState {
+        plugins,
+        settings: Settings { layout: Layout { global_w: 64, global_h: 32, entries: [] } },
+    }
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert !ui_apply(mut st, .LayoutSelectPlugin, mut cmds)
+    assert st.settings.layout.entries.len() == 1
+    let e = st.settings.layout.entries[0]
+    assert e.device == "kbd"
+    assert e.x == 24 && e.y == 10
+    assert std.f64.abs(e.scale - 0.15) < 1e-9
+    assert e.rotation == 0 && !e.flip_h && !e.flip_v
+    assert st.layout_sel == 0u64
+    // A second request selects the existing entry instead of appending another.
+    assert !ui_apply(mut st, .LayoutSelectPlugin, mut cmds)
+    assert st.settings.layout.entries.len() == 1
+    // No DefaultPosition/DefaultScale: zeroed position and the canvas-scaled 1.0 scale.
+    let bare_plugins: Vec<PluginEntry> = [
+        PluginEntry { path: "plugins/bare.js", info: PluginInfo { name: "bare" }, native: false },
+    ].to_vec()
+    let st2 = UiState {
+        plugins: bare_plugins,
+        settings: Settings { layout: Layout { global_w: 64, global_h: 32, entries: [] } },
+    }
+    let _ = ui_apply(mut st2, .LayoutSelectPlugin, mut cmds)
+    assert st2.settings.layout.entries.len() == 1
+    assert st2.settings.layout.entries[0].device == "bare"
+    assert st2.settings.layout.entries[0].x == 0 && st2.settings.layout.entries[0].y == 0
+    assert std.f64.abs(st2.settings.layout.entries[0].scale - 0.1) < 1e-9
+    // Without a loaded plugin nothing is created.
+    let st3 = UiState {}
+    let _ = ui_apply(mut st3, .LayoutSelectPlugin, mut cmds)
+    assert st3.settings.layout.entries.len() == 0
+}
+
+test "layout editor buttons edit the selected entry through Activate and persist" {
+    provide { std.sys.SystemFs } {
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "wso_layout_ui")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.test.TempDir.join(t, "settings.json")?
+        let st = UiState {
+            page: .Layout,
+            settings: Settings {
+                layout: Layout {
+                    global_w: 64,
+                    global_h: 32,
+                    entries: [LayoutEntry { device: "kbd", x: 10, y: 8, scale: 1.0, rotation: 0, flip_h: false, flip_v: false }],
+                },
+            },
+        }
+        let w = ui.Scene.open<UiMsg>(160u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        assert ui_node_text(w, ui.key("root").child("layout").child("layout_info")) == "Entry 0: kbd x=10 y=8 scale=1.0 rot=0 flipH=false flipV=false"
+        w.input_with(mut st, .Activate { id: ui.key("root").child("layout").child("layout_xy").child("lx_plus") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.layout.entries[0].x == 15
+        assert load_settings_at(path).layout.entries[0].x == 15
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: ui.key("root").child("layout").child("layout_xy").child("ly_minus") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.layout.entries[0].y == 3
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: ui.key("root").child("layout").child("layout_scale").child("ls_plus") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert std.f64.abs(st.settings.layout.entries[0].scale - 1.1) < 1e-9
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: ui.key("root").child("layout").child("layout_scale").child("lrot") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.layout.entries[0].rotation == 90
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: ui.key("root").child("layout").child("layout_scale").child("lfliph") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.layout.entries[0].flip_h
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: ui.key("root").child("layout").child("layout_scale").child("lflipv") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.layout.entries[0].flip_v
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        assert ui_node_text(w, ui.key("root").child("layout").child("layout_info")) == "Entry 0: kbd x=15 y=3 scale=1.1 rot=90 flipH=true flipV=true"
+        let got = load_settings_at(path)
+        assert got.layout.entries.len() == 1
+        assert got.layout.entries[0].x == 15 && got.layout.entries[0].y == 3
+        assert std.f64.abs(got.layout.entries[0].scale - 1.1) < 1e-9
+        assert got.layout.entries[0].rotation == 90
+        assert got.layout.entries[0].flip_h && got.layout.entries[0].flip_v
+    }
+}
+
+test "page and layout selection messages switch views and clamp the selection" {
+    let st = UiState {
+        settings: Settings {
+            layout: Layout {
+                global_w: 64,
+                global_h: 32,
+                entries: [
+                    LayoutEntry { device: "a", x: 1, y: 1, scale: 1.0 },
+                    LayoutEntry { device: "b", x: 2, y: 2, scale: 1.0 },
+                ],
+            },
+        },
+    }
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert !ui_apply(mut st, .ShowPage(.Settings), mut cmds)
+    assert st.page is .Settings
+    assert !ui_apply(mut st, .ShowPage(.Layout), mut cmds)
+    assert st.page is .Layout
+    assert !ui_apply(mut st, .ShowPage(.Main), mut cmds)
+    assert st.page is .Main
+    assert !ui_apply(mut st, .LayoutSelect(1u64), mut cmds)
+    assert st.layout_sel == 1u64 && ui_layout_selected_index(st) == 1u64
+    if ui_layout_selected_entry(st) is .Some(e) {
+        assert e.device == "b"
+    } else {
+        assert false
+    }
+    assert !ui_apply(mut st, .LayoutSelect(99u64), mut cmds)
+    assert st.layout_sel == 1u64 && ui_layout_selected_index(st) == 1u64
+    st.layout_sel = 99u64
+    assert ui_layout_selected_index(st) == 1u64
+    assert !ui_apply(mut st, .LayoutRotate, mut cmds)
+    assert st.settings.layout.entries[1].rotation == 90
+    assert st.settings.layout.entries[0].rotation == 0
+    assert ui_layout_edit_on(.LayoutRotate) && !ui_layout_edit_on(.ShowPage(.Main))
+}
+
+/// A `.Type` field change inserting `text` at the field's current selection
+/// (borrowing the selection value from a `ui.TextField`, since `ui.doc` is not a
+/// direct dependency of this package).
+priv fn ui_type_change(f: ui.TextField, text: str) -> ui.FieldChange {
+    ui.FieldChange {
+        operation: .Type,
+        selection: f.selection,
+        text: text.clone(),
+    }
+}
+
+test "param overrides upsert, remove at index and persist alongside effect/brightness" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let st = UiState {
+            effect_choice: 2u64,
+            brightness: 45,
+            settings: Settings {
+                effect: "wave",
+                brightness: 45,
+                playlist: "mix",
+                layout: Layout { global_w: 64, global_h: 32, entries: [] },
+                params: [],
+            },
+        }
+        ui_upsert_param(mut st, "kbd", "gain", "7")
+        assert st.settings.params.len() == 1u64
+        assert st.settings.params[0].plugin == "kbd" && st.settings.params[0].property == "gain"
+        assert st.settings.params[0].value == "7"
+        // Same plugin+property replaces the value in place.
+        ui_upsert_param(mut st, "kbd", "gain", "9")
+        assert st.settings.params.len() == 1u64 && st.settings.params[0].value == "9"
+        // A different plugin or property appends a new override.
+        ui_upsert_param(mut st, "kbd", "mode", "true")
+        ui_upsert_param(mut st, "mouse", "gain", "3")
+        assert st.settings.params.len() == 3u64
+        assert st.settings.params[1].property == "mode" && st.settings.params[1].value == "true"
+        assert st.settings.params[2].plugin == "mouse" && st.settings.params[2].value == "3"
+        // Remove at index; out-of-range is false and leaves the list unchanged.
+        assert ui_remove_param_at(mut st, 0u64)
+        assert st.settings.params.len() == 2u64
+        assert st.settings.params[0].plugin == "kbd" && st.settings.params[0].property == "mode"
+        assert !ui_remove_param_at(mut st, 99u64)
+        assert st.settings.params.len() == 2u64
+        // Persist writes effect, brightness, playlist and the remaining params.
+        ui_persist_settings_at(mut st, path)
+        let got = load_settings_at(path)
+        assert got.effect == "wave" && got.brightness == 45 && got.playlist == "mix"
+        assert got.params.len() == 2u64
+        assert got.params[0].plugin == "kbd" && got.params[0].property == "mode" && got.params[0].value == "true"
+        assert got.params[1].plugin == "mouse" && got.params[1].property == "gain" && got.params[1].value == "3"
+        // Removing the rest persists an empty params list.
+        assert ui_remove_param_at(mut st, 0u64) && ui_remove_param_at(mut st, 0u64)
+        assert st.settings.params.len() == 0u64
+        ui_persist_settings_at(mut st, path)
+        let empty = load_settings_at(path)
+        assert empty.params.len() == 0u64 && empty.effect == "wave" && empty.brightness == 45
+        // ui_persist_on flags the param messages.
+        assert ui_persist_on(.RemoveParam(0u64)) && ui_persist_on(.AddParamFromFields)
+        let empty_field = ui.TextField {}
+        assert !ui_persist_on(.ParamField { which: 0u64, change: ui_type_change(empty_field, "x") })
+    }
+}
+
+test "settings page shows param rows and Remove buttons and removes via dispatch" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let st = UiState {
+            page: .Settings,
+            effect_choice: 2u64,
+            brightness: 60,
+            settings: Settings {
+                effect: "wave",
+                brightness: 60,
+                playlist: "mix",
+                layout: Layout { global_w: 64, global_h: 32, entries: [] },
+                params: [
+                    ParamOverride { plugin: "kbd", property: "gain", value: "7" },
+                    ParamOverride { plugin: "mouse", property: "dpi", value: "1600" },
+                ].to_vec(),
+            },
+        }
+        let w = ui.Scene.open<UiMsg>(160u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let all = ui_all_text(w)
+        assert all.contains("kbd.gain = 7")
+        assert all.contains("mouse.dpi = 1600")
+        assert all.contains("Remove")
+        let row0 = ui.key("root").child("settings").child("params").child("prow0")
+        let row1 = ui.key("root").child("settings").child("params").child("prow1")
+        let rm0 = row0.child("prem0")
+        let rm1 = row1.child("prem1")
+        assert w.slab.shown.find(row0) is .Some(_)
+        assert w.slab.shown.find(row1) is .Some(_)
+        assert w.slab.shown.find(rm0) is .Some(_)
+        assert w.slab.shown.find(rm1) is .Some(_)
+        assert ui_node_text(w, row0.child("ptext0")) == "kbd.gain = 7"
+        assert ui_node_text(w, row1.child("ptext1")) == "mouse.dpi = 1600"
+        assert ui_node_text(w, rm0) == "Remove"
+        w.input_with(mut st, .Activate { id: rm0 }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.params.len() == 1u64
+        assert st.settings.params[0].plugin == "mouse" && st.settings.params[0].property == "dpi"
+        let got = load_settings_at(path)
+        assert got.params.len() == 1u64
+        assert got.params[0].plugin == "mouse" && got.params[0].property == "dpi" && got.params[0].value == "1600"
+        assert got.effect == "wave" && got.brightness == 60 && got.playlist == "mix"
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        assert w.slab.shown.find(rm0) is .Some(_)
+        assert w.slab.shown.find(row1) is .None
+        assert ui_node_text(w, row0.child("ptext0")) == "mouse.dpi = 1600"
+        assert !ui_all_text(w).contains("kbd.gain = 7")
+    }
+}
+
+test "add param text fields add a param override through dispatch and persist" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let st = UiState {
+            page: .Settings,
+            effect_choice: 2u64,
+            brightness: 70,
+            settings: Settings {
+                effect: "wave",
+                brightness: 70,
+                playlist: "mix",
+                layout: Layout { global_w: 64, global_h: 32, entries: [] },
+                params: [],
+            },
+        }
+        let w = ui.Scene.open<UiMsg>(192u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let padd = ui.key("root").child("settings").child("params").child("padd_row")
+        let plugin_id = padd.child("padd_plugin")
+        let prop_id = padd.child("padd_property")
+        let val_id = padd.child("padd_value")
+        let add_id = padd.child("padd")
+        assert w.slab.shown.find(plugin_id) is .Some(_)
+        assert w.slab.shown.find(prop_id) is .Some(_)
+        assert w.slab.shown.find(val_id) is .Some(_)
+        assert w.slab.shown.find(add_id) is .Some(_)
+        let all = ui_all_text(w)
+        assert all.contains("Add param")
+        assert all.contains("no parameter overrides")
+        // Type into each View.text_field; the ParamField messages apply the change
+        // to the caller-owned ui.TextField in UiState.
+        w.input_with(mut st, .Focus { id: plugin_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert w.edit_field_with(mut st, plugin_id, ui_type_change(st.param_plugin_f, "kbd"), ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.param_plugin_f.value == "kbd"
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Focus { id: prop_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert w.edit_field_with(mut st, prop_id, ui_type_change(st.param_property_f, "gain"), ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.param_property_f.value == "gain"
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Focus { id: val_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert w.edit_field_with(mut st, val_id, ui_type_change(st.param_value_f, "7"), ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.param_value_f.value == "7"
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        // Clicking Add param upserts the override, clears the fields and persists.
+        w.input_with(mut st, .Activate { id: add_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.params.len() == 1u64
+        assert st.settings.params[0].plugin == "kbd" && st.settings.params[0].property == "gain"
+        assert st.settings.params[0].value == "7"
+        assert st.param_plugin_f.value == "" && st.param_property_f.value == "" && st.param_value_f.value == ""
+        let got = load_settings_at(path)
+        assert got.params.len() == 1u64
+        assert got.params[0].plugin == "kbd" && got.params[0].property == "gain" && got.params[0].value == "7"
+        assert got.effect == "wave" && got.brightness == 70 && got.playlist == "mix"
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        assert w.slab.shown.find(ui.key("root").child("settings").child("params").child("prow0").child("prem0")) is .Some(_)
+        // The Add button with empty plugin/property does not add an override.
+        w.input_with(mut st, .Activate { id: add_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.params.len() == 1u64
+    }
+}
+
+test "presets load and apply by name with persistence and unchanged miss" {
+    provide { std.sys.MemFs } {
+        let settings_path = "/cfg/settings.json"
+        let presets_path = "/cfg/presets.json"
+        let store = empty_preset_store()
+        upsert_preset(mut store, "night", "wave")
+        upsert_preset(mut store, "neon", "gradient:#00ff00:#0000ff")
+        save_presets_at(presets_path, store)
+        let loaded = ui_load_presets_from(presets_path)
+        assert loaded.len() == 2u64 && loaded[0].name == "night" && loaded[0].effect == "wave"
+        assert ui_load_presets_from("/cfg/missing.json").len() == 0u64
+        assert ui_presets_path_for("/cfg/settings.json") == "/cfg/presets.json"
+        let st = UiState {
+            effect_choice: 0u64,
+            brightness: 55,
+            settings: Settings { effect: "solid:#ff0000", brightness: 55, playlist: "mix" },
+        }
+        assert ui_apply_preset_at(mut st, "night", settings_path)
+        assert st.settings.effect == "wave"
+        assert st.effect_choice == 2u64
+        assert st.custom_effect == ""
+        assert ui_effect_spec(st) == "wave" && ui_effect_label(st) == "Wave"
+        let after = load_settings_at(settings_path)
+        assert after.effect == "wave" && after.brightness == 55 && after.playlist == "mix"
+        assert st.presets.len() == 2u64
+        // Unknown preset: false and state + settings unchanged.
+        assert !ui_apply_preset_at(mut st, "missing", settings_path)
+        assert st.settings.effect == "wave" && st.effect_choice == 2u64 && st.custom_effect == ""
+        assert load_settings_at(settings_path).effect == "wave"
+        // A non-menu spec keeps its exact string through custom_effect.
+        assert ui_apply_preset_at(mut st, "neon", settings_path)
+        assert st.settings.effect == "gradient:#00ff00:#0000ff"
+        assert st.custom_effect == "gradient:#00ff00:#0000ff"
+        assert st.effect_choice == UI_EFFECT_RAINBOW
+        assert ui_effect_spec(st) == "gradient:#00ff00:#0000ff"
+        assert ui_effect_label(st) == "Gradient"
+        assert load_settings_at(settings_path).effect == "gradient:#00ff00:#0000ff"
+        // Menu choice clears the custom override and persists the menu spec.
+        assert ui_apply_preset_at(mut st, "night", settings_path)
+        assert st.custom_effect == "" && st.settings.effect == "wave"
+        // Labels cap at UI_PRESET_MAX in file order.
+        let many_store = empty_preset_store()
+        for i in 0..10u64 {
+            let nm = "p${i}"
+            upsert_preset(mut many_store, nm, "wave")
+        }
+        save_presets_at("/cfg/many.json", many_store)
+        let many = UiState { presets: ui_load_presets_from("/cfg/many.json") }
+        let labels = ui_preset_labels(many)
+        assert labels.len() == UI_PRESET_MAX
+        assert labels[0] == "p0" && labels[7] == "p7"
+    }
+}
+
+test "main page shows preset buttons and clicking applies the preset" {
+    provide { std.sys.MemFs } {
+        let settings_path = "/cfg/settings.json"
+        let store = empty_preset_store()
+        upsert_preset(mut store, "night", "wave")
+        upsert_preset(mut store, "day", "rainbow")
+        save_presets_at("/cfg/presets.json", store)
+        let presets = [
+            EffectPreset { name: "night", effect: "wave" },
+            EffectPreset { name: "day", effect: "rainbow" },
+        ].to_vec()
+        let st = UiState {
+            effect_choice: 0u64,
+            brightness: 55,
+            settings: Settings { effect: "solid:#ff0000", brightness: 55, playlist: "mix" },
+            presets,
+        }
+        let w = ui.Scene.open<UiMsg>(128u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let all = ui_all_text(w)
+        assert all.contains("Presets")
+        assert all.contains("night")
+        assert all.contains("day")
+        let p0 = ui.key("root").child("presets").child("preset0")
+        let p1 = ui.key("root").child("presets").child("preset1")
+        assert w.slab.shown.find(p0) is .Some(_)
+        assert w.slab.shown.find(p1) is .Some(_)
+        assert ui_node_text(w, p0) == "night"
+        assert ui_node_text(w, p1) == "day"
+        w.input_with(mut st, .Activate { id: p0 }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, settings_path)
+                cmds
+            } })
+        assert st.settings.effect == "wave" && st.effect_choice == 2u64 && st.custom_effect == ""
+        let got = load_settings_at(settings_path)
+        assert got.effect == "wave" && got.brightness == 55 && got.playlist == "mix"
+        // A UiState with no presets draws no preset row.
+        let bare = UiState {}
+        let w0 = ui.Scene.open<UiMsg>(64u64, 760.0, 520.0)
+        let _ = w0.step_with(bare, mut sh, text, ui_draw)
+        assert w0.slab.shown.find(ui.key("root").child("presets")) is .None
+    }
+}
+
+test "playlist next applies wave then rainbow, persists, and wraps with prev/restart" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let pl = Playlist {
+            name: "mix",
+            items: [
+                PlayItem { effect: "wave", seconds: 5u32 },
+                PlayItem { effect: "rainbow", seconds: 3u32 },
+            ],
+        }
+        let st = UiState {
+            brightness: 65,
+            settings: Settings {
+                effect: "solid:#ff0000",
+                brightness: 65,
+                playlist: "mix",
+                layout: Layout { global_w: 64, global_h: 32, entries: [] },
+            },
+        }
+        match ui_playlist_next(mut st, pl, path) {
+            .Some(item) => assert item.effect == "wave" && item.seconds == 5u32,
+            .None => assert false,
+        }
+        assert st.settings.effect == "wave" && st.effect_choice == 2u64
+        assert ui_effect_spec(st) == "wave" && st.custom_effect == ""
+        let after1 = load_settings_at(path)
+        assert after1.effect == "wave" && after1.brightness == 65 && after1.playlist == "mix"
+        match current_playback(pl, st.play_st) {
+            .Some(cur) => assert cur.effect == "wave",
+            .None => assert false,
+        }
+        match ui_playlist_next(mut st, pl, path) {
+            .Some(item) => assert item.effect == "rainbow" && item.seconds == 3u32,
+            .None => assert false,
+        }
+        assert st.settings.effect == "rainbow" && st.effect_choice == 1u64
+        let after2 = load_settings_at(path)
+        assert after2.effect == "rainbow" && after2.brightness == 65 && after2.playlist == "mix"
+        match current_playback(pl, st.play_st) {
+            .Some(cur) => assert cur.effect == "rainbow",
+            .None => assert false,
+        }
+        // Next wraps back to item 0; Prev steps back to item 1; Restart returns to 0.
+        match ui_playlist_next(mut st, pl, path) {
+            .Some(item) => assert item.effect == "wave",
+            .None => assert false,
+        }
+        match ui_playlist_prev(mut st, pl, path) {
+            .Some(item) => assert item.effect == "rainbow",
+            .None => assert false,
+        }
+        match ui_playlist_restart(mut st, pl, path) {
+            .Some(item) => assert item.effect == "wave",
+            .None => assert false,
+        }
+        assert load_settings_at(path).effect == "wave"
+        // An empty playlist applies nothing and leaves state unchanged.
+        let empty = Playlist { name: "empty", items: [] }
+        assert ui_playlist_next(mut st, empty, path) is .None
+        assert ui_playlist_prev(mut st, empty, path) is .None
+        assert ui_playlist_restart(mut st, empty, path) is .None
+        assert st.settings.effect == "wave"
+        // Decode/load helpers: JSON file, ".json" suffix fallback, malformed text.
+        let json = std.json.encode<Playlist>(pl)
+        std.sys.write_text("/cfg/mix.json", json) ?? ()
+        let from_file = ui_playlist_load("/cfg/mix.json")
+        assert from_file.name == "mix" && from_file.items.len() == 2u64
+        let from_stem = ui_playlist_load("/cfg/mix")
+        assert from_stem.items.len() == 2u64 && from_stem.items[0].effect == "wave"
+        std.sys.write_text("/cfg/bad.json", "{oops") ?? ()
+        assert ui_playlist_load("/cfg/bad.json").items.len() == 0u64
+        assert ui_playlist_load("").items.len() == 0u64
+        assert ui_playlist_decode("").items.len() == 0u64
+    }
+}
+
+test "main page shows playlist controls and Next/Prev persist via dispatch" {
+    provide { std.sys.MemFs } {
+        let settings_path = "/cfg/settings.json"
+        let pl = Playlist {
+            name: "mix",
+            items: [
+                PlayItem { effect: "wave", seconds: 5u32 },
+                PlayItem { effect: "rainbow", seconds: 3u32 },
+            ],
+        }
+        let st = UiState {
+            effect_choice: 0u64,
+            brightness: 80,
+            settings: Settings { effect: "solid:#ff0000", brightness: 80, playlist: "mix" },
+            playlist: pl,
+        }
+        let w = ui.Scene.open<UiMsg>(160u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let all = ui_all_text(w)
+        assert all.contains("Playlist")
+        assert all.contains("mix 1/2")
+        let plrow = ui.key("root").child("playlist")
+        let prev_id = plrow.child("pl_prev")
+        let next_id = plrow.child("pl_next")
+        let restart_id = plrow.child("pl_restart")
+        assert w.slab.shown.find(prev_id) is .Some(_)
+        assert w.slab.shown.find(next_id) is .Some(_)
+        assert w.slab.shown.find(restart_id) is .Some(_)
+        w.input_with(mut st, .Activate { id: next_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, settings_path)
+                cmds
+            } })
+        assert st.settings.effect == "wave" && st.effect_choice == 2u64
+        assert load_settings_at(settings_path).effect == "wave"
+        assert load_settings_at(settings_path).playlist == "mix"
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Activate { id: next_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, settings_path)
+                cmds
+            } })
+        assert st.settings.effect == "rainbow" && st.effect_choice == 1u64
+        assert load_settings_at(settings_path).effect == "rainbow"
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        assert ui_all_text(w).contains("mix 2/2")
+        w.input_with(mut st, .Activate { id: restart_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, settings_path)
+                cmds
+            } })
+        assert st.settings.effect == "wave" && load_settings_at(settings_path).effect == "wave"
+        // Playlist message predicates.
+        assert ui_playlist_on(.PlaylistNext) && ui_playlist_on(.PlaylistPrev) && ui_playlist_on(.PlaylistRestart)
+        assert !ui_playlist_on(.RenderFrame)
+        // A non-empty settings.playlist that cannot be loaded shows "none" and no controls.
+        let bad = UiState { settings: Settings { playlist: "missing-mix" } }
+        let wb = ui.Scene.open<UiMsg>(96u64, 760.0, 520.0)
+        let _ = wb.step_with(bad, mut sh, text, ui_draw)
+        let bad_text = ui_all_text(wb)
+        assert bad_text.contains("Playlist")
+        assert bad_text.contains("none")
+        assert wb.slab.shown.find(ui.key("root").child("playlist").child("pl_next")) is .None
+        assert wb.slab.shown.find(ui.key("root").child("playlist").child("pl_none")) is .Some(_)
+    }
+}
+
+test "layout global size buttons and helpers clamp and persist" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let st = UiState {
+            page: .Layout,
+            effect_choice: 2u64,
+            brightness: 50,
+            settings: Settings {
+                effect: "wave",
+                brightness: 50,
+                playlist: "mix",
+                layout: Layout { global_w: 64, global_h: 32, entries: [] },
+            },
+        }
+        assert clamp_global_w(1) == UI_GLOBAL_W_MIN && clamp_global_w(5000) == UI_GLOBAL_MAX
+        assert clamp_global_h(1) == UI_GLOBAL_H_MIN && clamp_global_h(5000) == UI_GLOBAL_MAX
+        assert clamp_global_w(64) == 64 && clamp_global_h(32) == 32
+        // Pure edits work even when the layout has no entries.
+        assert ui_apply_layout_edit(mut st, .GlobalWPlus)
+        assert st.settings.layout.global_w == 72
+        assert ui_apply_layout_edit(mut st, .GlobalWMinus)
+        assert st.settings.layout.global_w == 64
+        assert ui_apply_layout_edit(mut st, .GlobalHPlus)
+        assert st.settings.layout.global_h == 36
+        assert ui_apply_layout_edit(mut st, .GlobalHMinus)
+        assert st.settings.layout.global_h == 32
+        assert !ui_apply_layout_edit(mut st, .RenderFrame)
+        assert ui_layout_edit_on(.GlobalWPlus) && ui_layout_edit_on(.GlobalHMinus)
+        assert !ui_layout_edit_on(.RenderFrame)
+        let cmds = ui.Cmds.new<UiMsg>()
+        assert !ui_apply(mut st, .GlobalHPlus, mut cmds)
+        assert st.settings.layout.global_h == 36
+        // Persists through ui_apply_layout_msg (and keeps effect/brightness/playlist).
+        assert ui_apply_layout_msg(mut st, .GlobalWPlus, path)
+        let got = load_settings_at(path)
+        assert got.layout.global_w == 72 && got.layout.global_h == 36
+        assert got.effect == "wave" && got.brightness == 50 && got.playlist == "mix"
+        // Button clicks through Activate dispatch edit and persist.
+        let w = ui.Scene.open<UiMsg>(192u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let grow = ui.key("root").child("layout").child("layout_global")
+        assert ui_node_text(w, grow.child("gw_val")) == "72"
+        assert ui_node_text(w, grow.child("gh_val")) == "36"
+        assert w.slab.shown.find(grow.child("gw_plus")) is .Some(_)
+        assert w.slab.shown.find(grow.child("gh_plus")) is .Some(_)
+        w.input_with(mut st, .Activate { id: grow.child("gh_plus") }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.layout.global_h == 40
+        assert load_settings_at(path).layout.global_h == 40
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        assert ui_node_text(w, grow.child("gh_val")) == "40"
+        // Clamp at both ends.
+        for _i in 0..300u64 { let _ = ui_apply_layout_edit(mut st, .GlobalHMinus) }
+        assert st.settings.layout.global_h == UI_GLOBAL_H_MIN
+        for _i in 0..300u64 { let _ = ui_apply_layout_edit(mut st, .GlobalWPlus) }
+        assert st.settings.layout.global_w == UI_GLOBAL_MAX
+        for _i in 0..300u64 { let _ = ui_apply_layout_edit(mut st, .GlobalWMinus) }
+        assert st.settings.layout.global_w == UI_GLOBAL_W_MIN
+    }
+}
+
+test "playlist auto-advances on Tick while running" {
+    provide { std.sys.SystemFs } {
+        let base = std.path.resolve("testdata")?
+        let t = std.test.TempDir.new_in(base, "wsu_pl_tick")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.test.TempDir.join(t, "settings.json")?
+        let pl = Playlist { name: "mix", items: [PlayItem { effect: "wave", seconds: 5u32 }, PlayItem { effect: "rainbow", seconds: 3u32 }] }
+        let s = UiState { running: true, playlist: pl.clone() }
+        s.play_st = start_playback(pl, false, 0u64)
+        s.play_started = true
+        assert !ui_playlist_tick(mut s, pl.clone(), path, 999u64)
+        assert !ui_playlist_tick(mut s, pl.clone(), path, 1u64)
+        assert ui_playlist_tick(mut s, pl.clone(), path, 4000u64)
+        assert s.settings.effect == "rainbow"
+        let back = load_settings_at(path)
+        assert back.effect == "rainbow"
+        assert ui_playlist_tick(mut s, pl.clone(), path, 3000u64)
+        assert s.settings.effect == "wave"
+        let stopped = UiState { running: false, playlist: pl.clone() }
+        assert !ui_playlist_tick(mut stopped, pl.clone(), path, 9000u64)
+        let empty = Playlist { name: "", items: [] }
+        let running_empty = UiState { running: true }
+        assert !ui_playlist_tick(mut running_empty, empty, path, 9000u64)
+    }
+}
+
+test "settings page Edit loads a param row into the fields and Add replaces its value" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let st = UiState {
+            page: .Settings,
+            effect_choice: 2u64,
+            brightness: 70,
+            settings: Settings {
+                effect: "wave",
+                brightness: 70,
+                playlist: "mix",
+                layout: Layout { global_w: 64, global_h: 32, entries: [] },
+                params: [ParamOverride { plugin: "kbd", property: "gain", value: "7" }],
+            },
+        }
+        let w = ui.Scene.open<UiMsg>(192u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let edit_id = ui.key("root").child("settings").child("params").child("prow0").child("pedit0")
+        assert w.slab.shown.find(edit_id) is .Some(_)
+        w.input_with(mut st, .Activate { id: edit_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.param_plugin_f.value == "kbd"
+        assert st.param_property_f.value == "gain"
+        assert st.param_value_f.value == "7"
+        let val_id = ui.key("root").child("settings").child("params").child("padd_row").child("padd_value")
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        w.input_with(mut st, .Focus { id: val_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert w.edit_field_with(mut st, val_id, ui_type_change(st.param_value_f, "9"), ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.param_value_f.value == "79"
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let add_id = ui.key("root").child("settings").child("params").child("padd_row").child("padd")
+        w.input_with(mut st, .Activate { id: add_id }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.settings.params.len() == 1u64
+        assert st.settings.params[0].plugin == "kbd" && st.settings.params[0].property == "gain"
+        assert st.settings.params[0].value == "79"
+        let got = load_settings_at(path)
+        assert got.params.len() == 1u64 && got.params[0].value == "79"
+    }
+}
+
+test "lcd page lists profiles, applies and removes them via dispatch" {
+    provide { std.sys.MemFs } {
+        let settings_path = "/cfg/settings.json"
+        let lcd_path = "/cfg/lcd_profiles.json"
+        assert ui_lcd_path_for(settings_path) == lcd_path
+        let store = empty_lcd_store()
+        upsert_lcd_profile(mut store, LcdProfile { name: "desk", face: "clock", device: "lcd-1" })
+        upsert_lcd_profile(mut store, LcdProfile { name: "tv", face: "wave" })
+        save_lcd_profiles_at(lcd_path, store)
+        let st = UiState { page: .Lcd, lcd_store: ui_load_lcd_from(lcd_path) }
+        assert st.lcd_store.profiles.len() == 2u64
+        let w = ui.Scene.open<UiMsg>(192u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        assert ui_all_text(w).contains("active: none")
+        assert ui_all_text(w).contains("desk")
+        let apply0 = ui.key("root").child("lcd").child("lcdrow0").child("lcd_apply0")
+        assert w.slab.shown.find(apply0) is .Some(_)
+        w.input_with(mut st, .Activate { id: apply0 }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, settings_path)
+                cmds
+            } })
+        assert st.lcd_store.active == "desk"
+        assert load_lcd_profiles_at(lcd_path).active == "desk"
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        assert ui_all_text(w).contains("active: desk")
+        let rm1 = ui.key("root").child("lcd").child("lcdrow1").child("lcd_rm1")
+        assert w.slab.shown.find(rm1) is .Some(_)
+        w.input_with(mut st, .Activate { id: rm1 }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, settings_path)
+                cmds
+            } })
+        assert st.lcd_store.profiles.len() == 1u64
+        let back = load_lcd_profiles_at(lcd_path)
+        assert back.profiles.len() == 1u64 && back.profiles[0].name == "desk"
+        let empty = UiState { page: .Settings }
+        w.invalidate()
+        let _ = w.step_with(empty, mut sh, text, ui_draw)
+        let lcd_btn = ui.key("root").child("settings").child("settings_head").child("settings_lcd")
+        assert w.slab.shown.find(lcd_btn) is .Some(_)
+        w.input_with(mut empty, .Activate { id: lcd_btn }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, settings_path)
+                cmds
+            } })
+        assert empty.page is .Lcd
+        w.invalidate()
+        let _ = w.step_with(empty, mut sh, text, ui_draw)
+        assert ui_all_text(w).contains("no LCD profiles")
+        assert ui_all_text(w).contains("active: none")
+    }
+}
+
+test "welcome onboarding page shows and Get started persists onboarding_done" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let st = UiState { page: .Welcome }
+        let w = ui.Scene.open<UiMsg>(192u64, 760.0, 520.0)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, ui_draw)
+        let all = ui_all_text(w)
+        assert all.contains("Welcome to bloodrgb")
+        assert all.contains("No accounts, no cloud")
+        let start = ui.key("root").child("welcome").child("welcome_start")
+        assert w.slab.shown.find(start) is .Some(_)
+        w.input_with(mut st, .Activate { id: start }, ui_draw,
+            { mut s, move msg, move cmds => {
+                let _ = ui_dispatch(mut s, move msg, mut cmds, path)
+                cmds
+            } })
+        assert st.page is .Main
+        assert st.settings.onboarding_done
+        let got = load_settings_at(path)
+        assert got.onboarding_done
+        let fresh = Settings {}
+        assert !fresh.onboarding_done
+        assert !default_settings().onboarding_done
+    }
+}

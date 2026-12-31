@@ -1,0 +1,32 @@
+/// Screen ambience capture: GDI monitor sampling plus the default recording
+/// device's RMS level (see `vendor/capture_win.c`).
+namespace bloodrgb
+
+extern service Capture {
+    fn screen_count() -> i32 = "capture_screen_count"
+    fn sample(index: i32, mut out: [u8], w: i32, h: i32) -> i32 = "capture_screen_sample"
+    fn audio_level() -> i32 = "capture_audio_level"
+}
+
+/// Number of attached display monitors (0 when no desktop is available).
+pub fn screen_count() -> i32 needs { Capture } {
+    Capture.screen_count()
+}
+
+/// Samples monitor `index` down to a `w` x `h` RGB canvas. Returns `.None` when
+/// the monitor index is out of range, the size is not positive, or the capture
+/// itself fails (no interactive desktop, GDI error).
+pub fn sample_screen(index: i32, w: i32, h: i32) -> Option<Canvas> needs { Capture } {
+    if w <= 0 || h <= 0 { return .None }
+    let n: u64 = (w.to_i64() * h.to_i64() * 3i64).to_u64()
+    let buf = Vec.filled<u8>(n, 0)
+    let rc = Capture.sample(index, mut buf, w, h)
+    if rc != 0 { return .None }
+    .Some(Canvas { w, h, rgb: buf })
+}
+
+/// RMS level (0..255) of the default recording device, or -1 when no recording
+/// device is available.
+pub fn audio_level() -> i32 needs { Capture } {
+    Capture.audio_level()
+}

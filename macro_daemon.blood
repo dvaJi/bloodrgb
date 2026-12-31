@@ -1,0 +1,385 @@
+/// Persistent macro binding store + bounded macro daemon loop (WS-N).
+///
+/// A `MacroBinding` connects one Inputs script (the pollable triggers from
+/// `macro_runtime.blood`: "System Idle", "Foreground App Match", "Key Pressed", ...)
+/// to one Actions script (e.g. "Activate Next Effect.js" or "Activate Effect.js").
+/// The binding list is stored as JSON at `%LOCALAPPDATA%/bloodrgb/macros.json`
+/// (`bindings_path()`), so the Input -> Action mappings survive restarts.
+///
+/// The daemon side turns the on-demand `macro-apply` / `input-poll` pair into a
+/// testable loop: each tick samples the input snapshot (`input_step`), applies every
+/// enabled binding whose Input matches an emitted event (`match_input_info` with its
+/// option gating, falling back to `match_input_event` when no Input metadata is
+/// available), runs the bound Action through `run_macro_action` against a shared
+/// `ActionState`, and persists the resulting effect to `settings.json` when it
+/// changed. `run_daemon` is bounded by `ticks` (no infinite loop), so tests can drive
+/// 1..3 ticks safely.
+namespace bloodrgb
+
+/// One Input -> Action binding. `input` is an Inputs script name ("System Idle")
+/// or path ("...\Inputs\System Idle.js"); `action` is the Actions script path.
+/// `enabled = false` keeps the binding on disk but skips it at match time.
+@derive(std.Json)
+pub struct MacroBinding {
+    input: str = "",
+    action: str = "",
+    enabled: bool = true,
+    options: str = "",
+}
+
+/// The persisted binding list (`macros.json`).
+@derive(std.Json)
+pub struct MacroBindings {
+    bindings: Vec<MacroBinding> = [],
+}
+
+/// Default binding file: `%LOCALAPPDATA%/bloodrgb/macros.json` (via `config_dir()`).
+pub fn bindings_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "macros.json")
+}
+
+// ------------------------------------------------------------------ persistence
+
+/// Loads bindings from `path`; a missing, empty or malformed file yields an empty store.
+pub fn load_bindings_at(path: str) -> MacroBindings needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) ?? ""
+    if txt.is_empty() { return MacroBindings {} }
+    try { std.json.decode<MacroBindings>(txt)? } catch { e => MacroBindings {} }
+}
+
+/// Saves bindings to `path`, creating parent directories and writing atomically
+/// (the same `std.sys.write_text` path `save_settings_at` uses).
+pub fn save_bindings_at(path: str, b: MacroBindings) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) ?? () }
+    let json = std.json.encode<MacroBindings>(b)
+    std.sys.write_text(path, json) ?? ()
+}
+
+/// Last path segment of `path` with a trailing ".js" removed.
+priv fn daemon_script_basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = path.byte(i)
+        if c == 92u8 || c == 47u8 { start = i + 1u64 }
+        i += 1u64
+    }
+    let base: str = path[start..].clone()
+    let lower = std.text.ascii_lower_str(base)
+    if lower.ends_with(".js") && base.len() > 3u64 {
+        let end: u64 = base.len() - 3u64
+        return base[0..end].clone()
+    }
+    base
+}
+
+/// Normalized key of an Input reference: trimmed, last path segment without ".js",
+/// ASCII-lowercased. "System Idle", "System Idle.js" and
+/// "C:\SignalRGB\Macroscripts\Inputs\System Idle.js" all share the key "system idle".
+priv fn daemon_input_key(s: str) -> str {
+    std.text.ascii_lower_str(daemon_script_basename(s.trim()))
+}
+
+/// Adds a binding for `input` + `action`, or replaces the matching one in place
+/// (match is by normalized input key and exact action path). An upserted binding is
+/// enabled. Two bindings for the same input with different actions coexist.
+pub fn upsert_binding(mut b: MacroBindings, input: str, action: str) {
+    let key = daemon_input_key(input)
+    let i: u64 = 0
+    while i < b.bindings.len() {
+        if daemon_input_key(b.bindings[i].input) == key && b.bindings[i].action == action {
+            b.bindings[i] = MacroBinding { input: input.clone(), action: action.clone(), enabled: true }
+            return
+        }
+        i += 1u64
+    }
+    b.bindings.push(MacroBinding { input: input.clone(), action: action.clone(), enabled: true })
+}
+
+/// Like `upsert_binding`, additionally storing the Input script option overrides
+/// as a flat JSON object (`options`, e.g. "{\"TargetButton\":513}"). Empty
+/// options mean "use the script defaults".
+pub fn upsert_binding_opts(mut b: MacroBindings, input: str, action: str, options: str) {
+    let key = daemon_input_key(input)
+    let i: u64 = 0
+    while i < b.bindings.len() {
+        if daemon_input_key(b.bindings[i].input) == key && b.bindings[i].action == action {
+            b.bindings[i] = MacroBinding { input: input.clone(), action: action.clone(), enabled: true, options: options.clone() }
+            return
+        }
+        i += 1u64
+    }
+    b.bindings.push(MacroBinding { input: input.clone(), action: action.clone(), enabled: true, options: options.clone() })
+}
+
+/// Removes every binding whose input matches `input` (by normalized input key:
+/// name, basename or path suffix all match). Returns true when at least one was removed.
+pub fn remove_binding(mut b: MacroBindings, input: str) -> bool {
+    let key = daemon_input_key(input)
+    if key.is_empty() { return false }
+    let removed = false
+    let i: u64 = 0
+    while i < b.bindings.len() {
+        if daemon_input_key(b.bindings[i].input) == key {
+            let gone = b.bindings.try_remove(i)
+            if gone.is_some() { removed = true }
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Number of bindings in the store.
+pub fn binding_count(b: MacroBindings) -> u64 {
+    b.bindings.len()
+}
+
+// ------------------------------------------------------------------ matching + application
+
+/// Lists the Input script metadata (`MacroInfo`) in `dir` via `list_inputs`.
+pub fn load_input_infos(dir: str) -> Vec<MacroInfo> needs { Macro } {
+    list_inputs(dir)
+}
+
+/// Resolves the Input metadata for a binding's `input` reference by script display
+/// name (`MacroInfo.name`) or by path suffix (file basename without ".js"), ASCII
+/// case-insensitive. `.None` for an empty reference or an unknown script.
+pub fn find_input_info(input: str, infos: Vec<MacroInfo>) -> Option<MacroInfo> {
+    let key = daemon_input_key(input)
+    if key.is_empty() { return .None }
+    for info in infos {
+        let name_key = std.text.ascii_lower_str(info.name.trim())
+        if !name_key.is_empty() && name_key == key {
+            return .Some(info.clone())
+        }
+        let file_key = daemon_input_key(info.file)
+        if !file_key.is_empty() && file_key == key {
+            return .Some(info.clone())
+        }
+    }
+    .None
+}
+
+/// Option-aware match for a binding against a resolved Input metadata:
+/// enabled && `match_input_info(info, ev)`.
+pub fn binding_matches(binding: MacroBinding, info: MacroInfo, ev: InputEvent) -> bool {
+    if !binding.enabled { return false }
+    match_input_info(info, ev)
+}
+
+/// Metadata-free fallback match: enabled && `match_input_event(binding.input, ev)`
+/// (matches on the Input script name's event kind, ignoring Options).
+pub fn binding_matches_event(binding: MacroBinding, ev: InputEvent) -> bool {
+    if !binding.enabled { return false }
+    if binding.input.is_empty() { return false }
+    match_input_event(binding.input, ev)
+}
+
+priv fn daemon_same_event(a: InputEvent, b: InputEvent) -> bool {
+    a.kind == b.kind && a.name == b.name && a.key == b.key && a.button == b.button && a.idle_ms == b.idle_ms && a.active == b.active
+}
+
+/// Ordered Action script paths to run for `events`: duplicate identical events are
+/// collapsed (so two equal events never run the same action twice), and for one
+/// event the same action path runs at most once even if two bindings share it.
+/// Each binding matches through its resolved Input metadata (`match_input_info`)
+/// or, when no metadata exists for it, through `binding_matches_event`.
+priv fn daemon_action_runs(bindings: MacroBindings, infos: Vec<MacroInfo>, events: Vec<InputEvent>) -> Vec<str> {
+    let runs: Vec<str> = []
+    let seen: Vec<InputEvent> = []
+    for ev in events {
+        let dup = false
+        for prior in seen {
+            if daemon_same_event(prior, ev) { dup = true }
+        }
+        if !dup {
+            seen.push(ev.clone())
+            let ran_here: Vec<str> = []
+            for b in bindings.bindings {
+                if b.enabled && !b.action.is_empty() {
+                    let matched = match find_input_info(b.input, infos) {
+                        .Some(info) => binding_matches(b, info, ev),
+                        .None => binding_matches_event(b, ev),
+                    }
+                    if matched && !ran_here.contains(b.action.clone()) {
+                        ran_here.push(b.action.clone())
+                        runs.push(b.action.clone())
+                    }
+                }
+            }
+        }
+    }
+    runs
+}
+
+/// Applies events and also reports how many Action scripts ran.
+priv fn apply_events_counted(bindings: MacroBindings, infos: Vec<MacroInfo>, events: Vec<InputEvent>, mut action_state: ActionState) -> (Vec<ActionRoute>, u64) needs { Macro } {
+    let runs = daemon_action_runs(bindings, infos, events)
+    let routes: Vec<ActionRoute> = []
+    let ran: u64 = 0
+    for file in runs {
+        let produced = run_macro_action(file, mut action_state)
+        ran += 1u64
+        for r in move produced {
+            routes.push(r)
+        }
+    }
+    (routes, ran)
+}
+
+/// For each distinct event, for each enabled binding that matches it, runs
+/// `run_macro_action(binding.action, mut action_state)` and appends the emitted
+/// routes in event/binding order. Duplicate events and duplicate (binding, event)
+/// pairs run each action once. Returns all emitted routes (empty when nothing matched).
+pub fn apply_events(bindings: MacroBindings, infos: Vec<MacroInfo>, events: Vec<InputEvent>, mut action_state: ActionState) -> Vec<ActionRoute> needs { Macro } {
+    let (routes, _ran): (Vec<ActionRoute>, u64) = apply_events_counted(bindings, infos, events, mut action_state)
+    routes
+}
+
+// ------------------------------------------------------------------ daemon tick / loop
+
+/// State carried across daemon ticks: the input snapshot/diff state, the in-memory
+/// lighting `ActionState` the bound Actions mutate, and loop counters.
+pub struct DaemonState {
+    input: InputState = InputState {},
+    action: ActionState = ActionState {},
+    ticks: u64 = 0,
+    events_seen: u64 = 0,
+    actions_run: u64 = 0,
+}
+
+/// One daemon tick: polls the input state with `input_step`, applies the emitted
+/// events through the bindings into `d.action`, bumps `ticks`, `events_seen` and
+/// `actions_run`, and returns the routes emitted this tick.
+pub fn daemon_tick(mut d: DaemonState, bindings: MacroBindings, infos: Vec<MacroInfo>, idle_threshold_ms: u64) -> Vec<ActionRoute> needs { Macro, Sys } {
+    let events = input_step(mut d.input, idle_threshold_ms)
+    d.ticks += 1u64
+    d.events_seen += events.len()
+    let (routes, ran): (Vec<ActionRoute>, u64) = apply_events_counted(bindings, infos, events, mut d.action)
+    d.actions_run += ran
+    routes
+}
+
+/// Bounded macro daemon loop: loads bindings from `bindings_path` and Input metadata
+/// from `inputs_dir`, primes the input state, then runs `ticks` ticks of
+/// `daemon_tick`. After each tick, when `action.effect` differs from the last
+/// persisted value, the effect is saved to `settings_path`. When `interval_ms > 0`
+/// the loop sleeps `interval_ms` milliseconds between ticks (never after the last).
+/// Returns the final `DaemonState`; `ticks == 0` performs no tick (and no sleep).
+/// Splits bindings into event-driven inputs (onApplication/onKey scripts, fired with
+/// their real event JSON) and the remaining polling inputs (matched statelessly).
+pub fn partition_bindings(bindings: MacroBindings, inputs_dir: str) -> (MacroBindings, MacroBindings) needs { std.sys.Fs } {
+    let evs = MacroBindings {}
+    let polls = MacroBindings {}
+    for b in bindings.bindings {
+        let path = resolve_input_path(b.input, inputs_dir)
+        let event_driven = !path.is_empty() && is_event_driven_input(path)
+        if event_driven {
+            evs.bindings.push(b.clone())
+        } else {
+            polls.bindings.push(b.clone())
+        }
+    }
+    (evs, polls)
+}
+
+/// Runs the macro daemon for `ticks` iterations (`ticks == 0` runs until the process is terminated).
+/// Starts OS notification hooks, polls inputs, fires event-driven bindings, drains hooks, and persists effect changes.
+pub fn run_daemon(ticks: u64, interval_ms: i32, bindings_path: str, inputs_dir: str, settings_path: str) -> DaemonState needs { Macro, Sys, OsEvents, std.sys.Fs, std.sys.Clock } {
+    let bindings = load_bindings_at(bindings_path)
+    let infos = load_input_infos(inputs_dir)
+    let (event_bindings, poll_bindings) = partition_bindings(bindings, inputs_dir)
+    let d = DaemonState { input: prime_input_state() }
+    let keys = KeyStream {}
+    let audio_deb = AudioDebounce {}
+    let power_pt = PowerTracker {}
+    let _ = hooks_start()
+    let hooks_on = hooks_running()
+    let prev_effect = d.action.effect.clone()
+    let i: u64 = 0
+    while ticks == 0u64 || i < ticks {
+        let events = input_step(mut d.input, DEFAULT_IDLE_THRESHOLD_MS)
+        d.ticks += 1u64
+        d.events_seen += events.len()
+        let jsons: Vec<str> = []
+        let mouse_jsons: Vec<str> = []
+        for ev in events {
+            let is_lock_ev = ev.kind is .SessionLock || ev.kind is .SessionUnlock
+            if !(hooks_on && is_lock_ev) {
+                jsons.push(input_event_to_application_json(ev.clone()))
+            }
+            let mj = input_event_to_mouse_json(ev.clone())
+            if !mj.is_empty() {
+                mouse_jsons.push(mj)
+            }
+        }
+        let (routes, ran): (Vec<ActionRoute>, u64) = apply_events_counted(poll_bindings.clone(), infos.clone(), events, mut d.action)
+        let _ = routes
+        d.actions_run += ran
+        for j in jsons {
+            if !j.is_empty() {
+                let r2 = fire_application_event(event_bindings.clone(), inputs_dir.clone(), j, mut d.action)
+                if r2.len() > 0u64 { d.actions_run += 1u64 }
+            }
+        }
+        for mj in mouse_jsons {
+            let mevs: Vec<str> = []
+            mevs.push(mj.clone())
+            let r2m = fire_mouse_events(event_bindings.clone(), inputs_dir.clone(), mevs, mut d.action)
+            if r2m.len() > 0u64 { d.actions_run += 1u64 }
+        }
+        let kevs = key_stream_step(mut keys)
+        if kevs.len() > 0u64 {
+            let r3 = fire_key_events(event_bindings.clone(), inputs_dir.clone(), kevs, mut d.action)
+            if r3.len() > 0u64 { d.actions_run += 1u64 }
+        }
+        let tr = audio_step(mut audio_deb, wall_ms())
+        if tr == 1i32 || tr == 0i32 {
+            let r4 = fire_audio_event(event_bindings.clone(), inputs_dir.clone(), tr == 1i32, mut d.action)
+            if r4.len() > 0u64 { d.actions_run += 1u64 }
+        }
+        if hooks_on {
+            let hi: u64 = 0
+            let hdone = false
+            while hi < 8u64 && !hdone {
+                let hev = os_hook_event()
+                if hev is .None {
+                    hdone = true
+                } else {
+                    let hr = fire_os_hook_event(event_bindings.clone(), inputs_dir.clone(), hev, mut d.action)
+                    if hr.len() > 0u64 { d.actions_run += 1u64 }
+                    hi += 1u64
+                }
+            }
+        } else {
+            if power_step(mut power_pt) == 1i32 {
+                let r5 = fire_resume_event(event_bindings.clone(), inputs_dir.clone(), mut d.action)
+                if r5.len() > 0u64 { d.actions_run += 1u64 }
+            }
+        }
+        if persist_effect_if_changed(settings_path, d.action, prev_effect) {
+            prev_effect = d.action.effect.clone()
+        }
+        if interval_ms > 0i32 && (ticks == 0u64 || i + 1u64 < ticks) {
+            std.time.sleep(std.time.millis(interval_ms.to_i64()))
+        }
+        i += 1u64
+    }
+    d
+}
+
+// ------------------------------------------------------------------ effect persistence
+
+/// Saves `action_state.effect` into the settings file at `settings_path` when it
+/// differs from `prev_effect`: loads the settings, replaces only the effect, writes
+/// them back, and returns true. Returns false (and touches nothing) when unchanged.
+pub fn persist_effect_if_changed(settings_path: str, action_state: ActionState, prev_effect: str) -> bool needs { std.sys.Fs } {
+    if action_state.effect == prev_effect { return false }
+    let settings = load_settings_at(settings_path)
+    settings.effect = action_state.effect.clone()
+    save_settings_at(settings_path, settings)
+    true
+}

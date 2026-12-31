@@ -1,0 +1,125 @@
+/// mDNS (DNS-SD) discovery bindings backed by `vendor/mdns_win.c` (`mdns_*`).
+/// SignalRGB network service plugins advertise `DiscoveryService().MDns`
+/// (WLED: `_wled._tcp.local.`); `mdns_discover_wled` browses that service on
+/// the LAN and joins PTR → SRV → A/TXT records into one `MdnsService` per
+/// instance. Parsing is pure and deterministic; browsing degrades to an empty
+/// result when no device answers or Winsock fails.
+namespace bloodrgb
+
+extern service Mdns {
+    fn parse_response(buf: [u8], mut out: [u8]) -> i32 = "mdns_parse_response"
+    fn browse(service: std.ffi.CStr, timeout_ms: i32, mut out: [u8]) -> i32 = "mdns_browse"
+    fn resolve(host: std.ffi.CStr, timeout_ms: i32, mut out: [u8]) -> i32 = "mdns_resolve"
+}
+
+/// One parsed mDNS resource record. `kind` mirrors the DNS type as JSON
+/// `"type"`: `"PTR"`, `"SRV"`, `"TXT"` or `"A"` (unsupported types are
+/// skipped). Fields not relevant to a type keep their defaults.
+@derive(std.Json)
+pub struct MdnsRecord {
+    name: str = "",
+    @std.Json(rename: "type") kind: str = "",
+    ttl: i32 = 0,
+    target: str = "",
+    port: i32 = 0,
+    priority: i32 = 0,
+    weight: i32 = 0,
+    ip: str = "",
+    txt: Vec<str> = [],
+}
+
+/// One DNS-SD service instance joined from PTR → SRV → TXT/A records.
+/// `instance` is the first label of the PTR target (`wled-abc`), `service`
+/// the PTR owner (`_wled._tcp.local`), `host` the SRV target and `ip` the
+/// first matching A record (empty when missing).
+@derive(std.Json)
+pub struct MdnsService {
+    instance: str = "",
+    service: str = "",
+    host: str = "",
+    port: i32 = 0,
+    ip: str = "",
+    txt: Vec<str> = [],
+}
+
+/// Result of parsing or browsing: raw records in packet order plus joined
+/// services (browse dedupes repeated records across replies).
+@derive(std.Json)
+pub struct MdnsResult {
+    records: Vec<MdnsRecord> = [],
+    services: Vec<MdnsService> = [],
+}
+
+@derive(std.Json)
+priv struct MdnsIp {
+    ip: str = "",
+}
+
+fn parse_mdns_out(n: i32, out: Vec<u8>) -> MdnsResult {
+    if n <= 0 { return MdnsResult {} }
+    let len = n.to_u64()
+    if len > out.len() { return MdnsResult {} }
+    let s = std.text.from_utf8_slice(out.slice(0, len)) ?? ""
+    if s.is_empty() { return MdnsResult {} }
+    std.json.decode<MdnsResult>(s) ?? MdnsResult {}
+}
+
+/// Parses one mDNS DNS message (e.g. a response packet) into records and
+/// services. Follows 0xC0 label-compression pointers; malformed or truncated
+/// input yields the empty result (never traps). Uses a 64 KiB output buffer.
+pub fn mdns_parse(bytes: [u8]) -> MdnsResult needs { Mdns } {
+    let out = Vec.zeroed_u8(65536)
+    let n = Mdns.parse_response(bytes, mut out)
+    parse_mdns_out(n, out)
+}
+
+/// Live mDNS browse for one service name (e.g. `_wled._tcp.local`), sending a
+/// single PTR query to 224.0.0.251:5353 and collecting replies until
+/// `timeout_ms` (clamped to 100..=10000 ms) or 32 packets. Returns an empty
+/// result when no device answers. Uses a 64 KiB output buffer.
+pub fn mdns_browse(service: str, timeout_ms: i32) -> MdnsResult needs { Mdns } {
+    let ms: i32 = if timeout_ms < 100 {
+        100
+    } else if timeout_ms > 10000 {
+        10000
+    } else {
+        timeout_ms
+    }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(service) ?? c""
+        let out = Vec.zeroed_u8(65536)
+        let n = Mdns.browse(c, ms, mut out)
+        parse_mdns_out(n, out)
+    }
+}
+
+/// Browses `_wled._tcp.local` for WLED-style devices (SignalRGB WLED
+/// `DiscoveryService().MDns = ["_wled._tcp.local."]`).
+pub fn mdns_discover_wled(timeout_ms: i32) -> MdnsResult needs { Mdns } {
+    mdns_browse("_wled._tcp.local", timeout_ms)
+}
+
+/// Live A-record resolve of one hostname (e.g. `wled-abc.local`), clamped like
+/// `mdns_browse`. Returns the dotted IPv4 address or `""` when none arrives.
+pub fn mdns_resolve_ip(hostname: str, timeout_ms: i32) -> str needs { Mdns } {
+    let ms: i32 = if timeout_ms < 100 {
+        100
+    } else if timeout_ms > 10000 {
+        10000
+    } else {
+        timeout_ms
+    }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(hostname) ?? c""
+        let out = Vec.zeroed_u8(4096)
+        let n = Mdns.resolve(c, ms, mut out)
+        if n <= 0 { "" } else {
+            let len = n.to_u64()
+            if len > out.len() { "" } else {
+                let s = std.text.from_utf8_slice(out.slice(0, len)) ?? ""
+                let r = std.json.decode<MdnsIp>(s) ?? MdnsIp {}
+                r.ip.clone()
+            }
+        }
+    }
+}

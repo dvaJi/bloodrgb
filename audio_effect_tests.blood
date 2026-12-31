@@ -1,0 +1,76 @@
+/// Tests for the audio-reactive native effect and its canvas scaling.
+namespace bloodrgb
+
+test "audio effect specs parse solid and rainbow modes" {
+    let a = parse_effect("audio")
+    assert a.kind is .Audio
+    assert !a.audio_solid
+    assert effect_color(a, 0u32, 0u32, 0u32) == (0u8, 0u8, 0u8)
+    let b = parse_effect("audio:#112233")
+    assert b.kind is .Audio
+    assert b.audio_solid
+    assert b.r == 0x11u8 && b.g == 0x22u8 && b.b == 0x33u8
+    let c = make_canvas(b, 4, 2, 0u32)
+    assert c.rgb.len() == 24u64
+    let i: u64 = 0
+    while i < 24u64 {
+        assert c.rgb[i] == 0u8
+        i += 1u64
+    }
+    let bad = parse_effect("audio:zzzzzz")
+    assert bad.kind is .Rainbow
+}
+
+test "audio_scale_canvas scales bytes by level with clamping" {
+    let base = make_canvas(parse_effect("solid:#c86432"), 2, 2, 0u32)
+    let off = audio_scale_canvas(base, 0)
+    let k: u64 = 0
+    while k < off.rgb.len() {
+        assert off.rgb[k] == 0u8
+        k += 1u64
+    }
+    let full = audio_scale_canvas(base, 255)
+    let j: u64 = 0
+    while j < full.rgb.len() {
+        assert full.rgb[j] == base.rgb[j]
+        j += 1u64
+    }
+    let half = audio_scale_canvas(base, 128)
+    assert half.rgb[0] == 100u8
+    assert audio_scale_canvas(base, -5).rgb[0] == 0u8
+    assert audio_scale_canvas(base, 999).rgb[0] == base.rgb[0]
+}
+
+test "run with an audio effect renders through Capture without crashing" {
+    provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
+        let info = PluginInfo {
+            name: "Audio Rival",
+            size: [8, 1],
+            vendor_ids: [1133u32],
+            product_ids: [49301u32],
+            has_initialize: true,
+            has_render: true,
+            has_shutdown: true,
+        }
+        let entry = LayoutEntry { x: 0, y: 0, scale: 1.0 }
+        let writes = run_js_layout_params(
+            "testdata/Steelseries_Rival_650_Mouse.js",
+            info,
+            "",
+            1133,
+            49301,
+            parse_effect("audio:#ff0000"),
+            1u32,
+            1000u32,
+            true,
+            0,
+            0,
+            0,
+            entry,
+            8,
+            1,
+            [],
+        )
+        assert writes > 0u64
+    }
+}

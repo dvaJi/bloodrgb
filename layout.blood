@@ -1,0 +1,120 @@
+/// SignalRGB-style layout of devices on a global effect canvas.
+namespace bloodrgb
+
+/// Placement of one device on the global canvas. `x`,`y` is the top-left of the
+/// device's footprint on the global canvas (in global pixels); `scale` is global
+/// pixels per local LED pixel; `rotation` is 0/90/180/270 degrees clockwise;
+/// `flip_h`/`flip_v` mirror the device locally before rotation.
+@derive(std.Json)
+pub struct LayoutEntry {
+    device: str = "",
+    x: i32 = 0,
+    y: i32 = 0,
+    scale: f64 = 1.0,
+    rotation: i32 = 0,
+    flip_h: bool = false,
+    flip_v: bool = false,
+}
+
+/// SignalRGB plugin DefaultPosition/DefaultScale are authored against a 640x360
+/// reference canvas; `default_entry` rescales them to the active global canvas.
+const REF_W: i32 = 640
+const REF_H: i32 = 360
+
+/// Builds a LayoutEntry from a plugin's DefaultPosition (pos_x, pos_y) and
+/// DefaultScale on a `canvas_w` x `canvas_h` global canvas. Position is scaled
+/// from the 640x360 reference, clamped inside the canvas; scale is scaled by the
+/// same x factor (non-positive or non-finite scales fall back to 1.0).
+pub fn default_entry(canvas_w: i32, canvas_h: i32, pos_x: i32, pos_y: i32, scale: f64) -> LayoutEntry {
+    let cw: i32 = if canvas_w > 0 { canvas_w } else { 64 }
+    let ch: i32 = if canvas_h > 0 { canvas_h } else { 32 }
+    let fx: f64 = cw.to_f64() / 640.0
+    let fy: f64 = ch.to_f64() / 360.0
+    let raw_x: i32 = std.f64.to_i32_sat(std.f64.floor(pos_x.to_f64() * fx))
+    let raw_y: i32 = std.f64.to_i32_sat(std.f64.floor(pos_y.to_f64() * fy))
+    let x: i32 = if raw_x < 0 { 0 } else if raw_x >= cw { cw - 1 } else { raw_x }
+    let y: i32 = if raw_y < 0 { 0 } else if raw_y >= ch { ch - 1 } else { raw_y }
+    let fs: f64 = scale * fx
+    let out_scale: f64 = if fs > 0.0 && std.f64.is_finite(fs) { fs } else { 1.0 }
+    LayoutEntry {
+        device: "",
+        x,
+        y,
+        scale: out_scale,
+        rotation: 0,
+        flip_h: false,
+        flip_v: false,
+    }
+}
+
+/// Samples `global` into a w x h local canvas for the device described by `entry`.
+/// Local pixel (lx,ly) is centred, optionally flipped, rotated 0/90/180/270 degrees
+/// clockwise, scaled and translated by the entry; global pixels outside the canvas
+/// read as black. Rotation/flip are exact for `scale: 1.0`, and nearest-neighbour
+/// otherwise.
+pub fn transform_canvas(global: Canvas, entry: LayoutEntry, w: i32, h: i32) -> Canvas {
+    let out: Vec<u8> = []
+    if w <= 0 || h <= 0 { return Canvas { w, h, rgb: out } }
+    let raw: i32 = entry.rotation % 360
+    let rot: i32 = if raw < 0 { raw + 360 } else { raw }
+    let swap: bool = rot == 90 || rot == 270
+    let s: f64 = if entry.scale > 0.0 && std.f64.is_finite(entry.scale) { entry.scale } else { 1.0 }
+    let wf: f64 = w.to_f64()
+    let hf: f64 = h.to_f64()
+    let span_x: f64 = if swap { hf - 1.0 } else { wf - 1.0 }
+    let span_y: f64 = if swap { wf - 1.0 } else { hf - 1.0 }
+    let center_x: f64 = entry.x.to_f64() + span_x * s * 0.5
+    let center_y: f64 = entry.y.to_f64() + span_y * s * 0.5
+    let half_lx: f64 = (wf - 1.0) * 0.5
+    let half_ly: f64 = (hf - 1.0) * 0.5
+    let uw: u32 = w.to_u32()
+    let uh: u32 = h.to_u32()
+    let gw: i32 = global.w
+    let gh: i32 = global.h
+    let n_global: u64 = global.rgb.len()
+    for ly in 0u32..uh {
+        for lx in 0u32..uw {
+            let u: f64 = lx.to_f64() - half_lx
+            let v: f64 = ly.to_f64() - half_ly
+            let fu: f64 = if entry.flip_h { -u } else { u }
+            let fv: f64 = if entry.flip_v { -v } else { v }
+            let ru: f64 = if rot == 90 { -fv } else if rot == 180 { -fu } else if rot == 270 { fv } else { fu }
+            let rv: f64 = if rot == 90 { fu } else if rot == 180 { -fv } else if rot == 270 { -fu } else { fv }
+            let gx: f64 = center_x + ru * s
+            let gy: f64 = center_y + rv * s
+            let ix: i32 = std.f64.to_i32_sat(std.f64.round(gx))
+            let iy: i32 = std.f64.to_i32_sat(std.f64.round(gy))
+            let mut_ok = false
+            if gw > 0 && gh > 0 && ix >= 0 && ix < gw && iy >= 0 && iy < gh {
+                let idx: i64 = iy.to_i64() * gw.to_i64() + ix.to_i64()
+                let base: u64 = idx.to_u64() * 3u64
+                if base + 3u64 <= n_global {
+                    out.push(global.rgb[base])
+                    out.push(global.rgb[base + 1u64])
+                    out.push(global.rgb[base + 2u64])
+                    mut_ok = true
+                }
+            }
+            if !mut_ok {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+            }
+        }
+    }
+    Canvas { w, h, rgb: out }
+}
+
+/// A multi-device canvas layout: global canvas size plus one entry per device.
+@derive(std.Json)
+pub struct Layout {
+    global_w: i32 = 64,
+    global_h: i32 = 32,
+    entries: Vec<LayoutEntry> = [],
+}
+
+/// The global effect canvas (`l.global_w` x `l.global_h`) painted with `effect` at
+/// tick `t`. Each device samples it through `transform_canvas` and its entry.
+pub fn global_canvas(effect: Effect, t: u32, l: Layout) -> Canvas {
+    make_canvas(effect, l.global_w, l.global_h, t)
+}

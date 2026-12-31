@@ -1,0 +1,196 @@
+/// Plugin discovery: SignalRGB JS plugins (signalrgb/signal-plugins repo + others)
+/// and native Blood plugin DLLs.
+namespace bloodrgb
+
+/// Recursively collects files under `dir` whose name ends with `suffix`.
+pub fn collect_files(dir: str, suffix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>()
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            collect_files(p, suffix, mut out)
+        } else if e.kind is .File {
+            if e.name.ends_with(suffix) && !e.name.ends_with(".test.js") {
+                out.push(p)
+            }
+        }
+    }
+}
+
+/// Reads the whole file at `path` into a `Vec<u8>` whose capacity equals its
+/// length. `std.sys.Fs.read` may return a buffer with spare capacity, and the
+/// FFI `[u8]` lowering hands foreign C code the capacity-sized range (spare,
+/// uninitialized bytes and all). Copying into a `Vec.zeroed_u8(n)` buffer keeps
+/// capacity == length so QuickJS receives exactly the file's UTF-8 bytes.
+pub fn read_exact_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read(path) ?? []
+    let n = raw.len()
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    let i: u64 = 0
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Loads raw JS source bytes into a QuickJS host. Pass a buffer with capacity
+/// == length (see `read_exact_bytes`) or a literal string's bytes so QuickJS
+/// receives the exact byte length of the source.
+pub fn qjs_load_module_bytes(h: i64, path: str, source: [u8]) -> i32 needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? c""
+        Qjs.load(h, cpath, source)
+    }
+}
+
+/// Loads one SignalRGB JS plugin into a QuickJS host to read its descriptor.
+pub fn add_js_plugin(path: str, mut entries: Vec<PluginEntry>) -> bool needs { std.sys.Fs, Qjs, std.sys.Stdio } {
+    let src = read_exact_bytes(path)
+    if src.len() == 0u64 { return false }
+    let h = Qjs.new_host()
+    if h == 0 { return false }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 {
+        let msg = qjs_error_text(h)
+        std.sys.Stdio.eprintln("bloodrgb: skip ${path}: $msg")
+        return false
+    }
+    let described = qjs_describe_json(h)
+    if described.is_empty() { return false }
+    let info = try { std.json.decode<PluginInfo>(described)? } catch { e => {
+        std.sys.Stdio.eprintln("bloodrgb: bad descriptor in ${path}")
+        return false
+    } }
+    entries.push(PluginEntry { path: path.clone(), info, native: false })
+    true
+}
+
+/// Scans directories for `.js` SignalRGB plugins and `.dll` native Blood plugins.
+pub fn load_plugins_from(dirs: Vec<str>, mut entries: Vec<PluginEntry>) needs { std.sys.Fs, Qjs, Native, std.sys.Stdio } {
+    let files: Vec<str> = []
+    for d in dirs {
+        collect_files(d, ".js", mut files)
+        collect_files(d, ".dll", mut files)
+    }
+    for f in files {
+        if f.ends_with(".dll") {
+            let _ = add_native_plugin(f, mut entries)
+        } else {
+            let _ = add_js_plugin(f, mut entries)
+        }
+    }
+}
+
+/// One plugin descriptor remembered by the scan cache. The cache key is
+/// `path` + file byte `size` + `mtime` (modification time, ns since Unix epoch;
+/// 0 when the filesystem cannot report it). `info.name == ""` marks a useless
+/// descriptor that never replays.
+@derive(std.Json)
+pub struct CachedEntry {
+    path: str,
+    size: u64 = 0,
+    mtime: i64 = 0,
+    native: bool = false,
+    info: PluginInfo = PluginInfo { name: "" },
+}
+
+/// Serialized scan cache file (`plugins.cache.json`): the descriptors found by
+/// the last cached scan. `version` lets a future format change invalidate old
+/// cache files.
+@derive(std.Json)
+pub struct ScanCache {
+    version: u32 = 1,
+    entries: Vec<CachedEntry> = [],
+}
+
+const SCAN_CACHE_VERSION: u32 = 1u32
+
+/// `(byte size, mtime ns)` for `path`; `(0, 0)` when the filesystem cannot stat it.
+fn file_meta(path: str) -> (u64, i64) needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        (st.len, st.modified.ns)
+    } catch { e => (0u64, 0i64) }
+}
+
+/// Reads the scan cache at `path`; a missing, empty, malformed or wrong-version
+/// file yields an empty cache.
+fn load_scan_cache(path: str) -> ScanCache needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) ?? ""
+    if txt.is_empty() { return ScanCache { version: SCAN_CACHE_VERSION, entries: [] } }
+    let c = try {
+        std.json.decode<ScanCache>(txt)?
+    } catch { e => ScanCache { version: SCAN_CACHE_VERSION, entries: [] } }
+    if c.version != SCAN_CACHE_VERSION { return ScanCache { version: SCAN_CACHE_VERSION, entries: [] } }
+    c
+}
+
+/// The cached descriptor matching `path` + `size` + `mtime`, if any (unnamed
+/// entries never match).
+fn cache_hit(cache: ScanCache, path: str, size: u64, mtime: i64) -> Option<CachedEntry> {
+    for c in cache.entries {
+        if c.path == path && c.size == size && c.mtime == mtime && !c.info.name.is_empty() {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Like `load_plugins_from`, but backed by a JSON scan cache at `cache_path`:
+/// files whose path, byte size and mtime match a cached entry replay the cached
+/// descriptor without loading QuickJS or the DLL (SignalRGB-style scan cache);
+/// new, changed or uncached files are scanned normally. The refreshed cache
+/// (current scan results only) is written back after the scan.
+pub fn load_plugins_cached(
+    dirs: Vec<str>,
+    cache_path: str,
+    mut entries: Vec<PluginEntry>,
+) needs { std.sys.Fs, Qjs, Native, std.sys.Stdio } {
+    let files: Vec<str> = []
+    for d in dirs {
+        collect_files(d, ".js", mut files)
+        collect_files(d, ".dll", mut files)
+    }
+    let cache = load_scan_cache(cache_path)
+    let fresh: Vec<CachedEntry> = []
+    for f in files {
+        let (size, mtime) = file_meta(f)
+        let hit = cache_hit(cache, f, size, mtime)
+        if hit is .Some(c) {
+            entries.push(PluginEntry { path: f.clone(), info: c.info.clone(), native: c.native })
+            fresh.push(CachedEntry {
+                path: f.clone(),
+                size,
+                mtime,
+                native: c.native,
+                info: c.info.clone(),
+            })
+        } else {
+            let before = entries.len()
+            let ok = if f.ends_with(".dll") {
+                add_native_plugin(f, mut entries)
+            } else {
+                add_js_plugin(f, mut entries)
+            }
+            if ok && entries.len() > before {
+                let last = entries.len() - 1u64
+                if entries.get_cloned(last) is .Some(e) {
+                    fresh.push(CachedEntry {
+                        path: f.clone(),
+                        size,
+                        mtime,
+                        native: e.native,
+                        info: e.info.clone(),
+                    })
+                }
+            }
+        }
+    }
+    let out = ScanCache { version: SCAN_CACHE_VERSION, entries: fresh }
+    let json = std.json.encode<ScanCache>(out)
+    let dir = std.path.parent(cache_path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) ?? () }
+    std.sys.write_text(cache_path, json) ?? ()
+}

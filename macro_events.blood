@@ -1,0 +1,899 @@
+/// Event-driven half of SignalRGB's Macroscripts Input API.
+///
+/// Every shipped Input script (Macroscripts/Inputs/*.js) is an event handler:
+///   onApplication(event)  - app/OS events (`Effect Changed`, `Layout Changed`,
+///                           `LCD Profile Changed`, `Audio Capture`, `Process
+///                           Started/Ended`, `Foreground App Changed`, `System Idle
+///                           Time`, `Session Lock`, `System Logoff/Resume/Sleep`)
+///   onKey(event)          - key stream `{data:{key, shift, released}}` (Word Typed,
+///                           Key Pressed)
+///   onMouse(event)        - mouse button clicks `{EventType:"Mouse",data:{button,released}}`
+///                           (Mouse Clicked; driven by `fire_mouse_events` / `input_mouse_event`)
+///   onLcdInput(event)     - LCD key/dial reports `{EventType:"LcdInput",data:{control,
+///                           device,pressed,screen|ticks,index}}` (LCD Button Pressed /
+///                           LCD Dial Turned; driven by `fire_lcd_events` / `input_lcd_event`)
+///
+/// This module builds the event JSON with proper escaping, resolves binding input
+/// names/paths, classifies scripts cheaply from source text, and fires bindings
+/// through the persistent per-script Input() instances in vendor/macro_win.c:
+/// `fire_application_event` drives onApplication bindings, `fire_key_events`
+/// drives onKey bindings with a diffed virtual-key stream, and `fire_mouse_events`
+/// / `fire_lcd_events` drive the mouse and LCD device bindings.
+namespace bloodrgb
+
+// ------------------------------------------------------------------ app-event JSON builders
+
+@derive(std.Json)
+priv struct EffectChangedData {
+    @std.Json(rename: "EffectName") effect_name: str = "",
+}
+
+@derive(std.Json)
+priv struct EffectChangedEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "Data") data: EffectChangedData = EffectChangedData {},
+}
+
+@derive(std.Json)
+priv struct LayoutChangedData {
+    @std.Json(rename: "LayoutName") layout_name: str = "",
+}
+
+@derive(std.Json)
+priv struct LayoutChangedEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "Data") data: LayoutChangedData = LayoutChangedData {},
+}
+
+@derive(std.Json)
+priv struct LcdProfileChangedData {
+    @std.Json(rename: "ProfileName") profile_name: str = "",
+}
+
+@derive(std.Json)
+priv struct LcdProfileChangedEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "Data") data: LcdProfileChangedData = LcdProfileChangedData {},
+}
+
+@derive(std.Json)
+priv struct AudioCaptureData {
+    active: bool = false,
+}
+
+@derive(std.Json)
+priv struct AudioCaptureEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "Data") data: AudioCaptureData = AudioCaptureData {},
+}
+
+@derive(std.Json)
+priv struct ProcessEventData {
+    @std.Json(rename: "exeName") exe_name: str = "",
+}
+
+@derive(std.Json)
+priv struct ProcessEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "data") data: ProcessEventData = ProcessEventData {},
+}
+
+@derive(std.Json)
+priv struct ForegroundEventData {
+    exe: str = "",
+    title: str = "",
+}
+
+@derive(std.Json)
+priv struct ForegroundChangedEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "data") data: ForegroundEventData = ForegroundEventData {},
+}
+
+@derive(std.Json)
+priv struct SystemIdleData {
+    @std.Json(rename: "idleTime") idle_time: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct SystemIdleEvent {
+    @std.Json(rename: "Sender") sender: str = "",
+    @std.Json(rename: "SenderType") sender_type: str = "",
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "data") data: SystemIdleData = SystemIdleData {},
+}
+
+@derive(std.Json)
+priv struct SessionLockData {
+    locked: bool = false,
+}
+
+@derive(std.Json)
+priv struct SessionLockEvent {
+    @std.Json(rename: "Sender") sender: str = "",
+    @std.Json(rename: "SenderType") sender_type: str = "",
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "data") data: SessionLockData = SessionLockData {},
+}
+
+@derive(std.Json)
+priv struct SystemEvent {
+    @std.Json(rename: "Sender") sender: str = "",
+    @std.Json(rename: "SenderType") sender_type: str = "",
+    @std.Json(rename: "EventType") event_type: str = "",
+}
+
+/// `{"EventType":"Effect Changed","Data":{"EffectName":"<name>"}}` - Effect Applied.
+pub fn effect_changed_json(name: str) -> str {
+    std.json.encode<EffectChangedEvent>(EffectChangedEvent {
+        event_type: "Effect Changed",
+        data: EffectChangedData { effect_name: name.clone() },
+    })
+}
+
+/// `{"EventType":"Layout Changed","Data":{"LayoutName":"<name>"}}` - Layout Applied.
+pub fn layout_changed_json(name: str) -> str {
+    std.json.encode<LayoutChangedEvent>(LayoutChangedEvent {
+        event_type: "Layout Changed",
+        data: LayoutChangedData { layout_name: name.clone() },
+    })
+}
+
+/// `{"EventType":"LCD Profile Changed","Data":{"ProfileName":"<name>"}}` - LCD Profile Applied.
+pub fn lcd_profile_changed_json(name: str) -> str {
+    std.json.encode<LcdProfileChangedEvent>(LcdProfileChangedEvent {
+        event_type: "LCD Profile Changed",
+        data: LcdProfileChangedData { profile_name: name.clone() },
+    })
+}
+
+/// `{"EventType":"Audio Capture","Data":{"active":true|false}}` - Audio Playing.
+/// The shipped script notes its 1 second debounce period; that debounce is host-side.
+pub fn audio_capture_json(active: bool) -> str {
+    std.json.encode<AudioCaptureEvent>(AudioCaptureEvent {
+        event_type: "Audio Capture",
+        data: AudioCaptureData { active },
+    })
+}
+
+/// `{"EventType":"Process Started","data":{"exeName":"<exe>"}}` - Application Started,
+/// Screen Saver Started. (The shipped process handlers read lowercase `event.data`.)
+pub fn process_started_json(exe: str) -> str {
+    std.json.encode<ProcessEvent>(ProcessEvent {
+        event_type: "Process Started",
+        data: ProcessEventData { exe_name: exe.clone() },
+    })
+}
+
+/// `{"EventType":"Process Ended","data":{"exeName":"<exe>"}}` - Application Ended,
+/// Screen Saver Ended.
+pub fn process_ended_json(exe: str) -> str {
+    std.json.encode<ProcessEvent>(ProcessEvent {
+        event_type: "Process Ended",
+        data: ProcessEventData { exe_name: exe.clone() },
+    })
+}
+
+/// `{"EventType":"Foreground App Changed","data":{"exe":"<exe>","title":"<title>"}}`
+/// - Foreground App Match (`exe` is the exe basename, `title` the window caption).
+pub fn foreground_app_changed_json(exe: str, title: str) -> str {
+    std.json.encode<ForegroundChangedEvent>(ForegroundChangedEvent {
+        event_type: "Foreground App Changed",
+        data: ForegroundEventData { exe: exe.clone(), title: title.clone() },
+    })
+}
+
+/// `{"Sender":"SignalRGB","SenderType":"Input","EventType":"System Idle Time","data":{"idleTime":<seconds>}}`
+/// - System Idle (the script compares idleTime against IdleMinutes * 60, so seconds).
+pub fn system_idle_time_json(idle_seconds: i64) -> str {
+    std.json.encode<SystemIdleEvent>(SystemIdleEvent {
+        sender: "SignalRGB",
+        sender_type: "Input",
+        event_type: "System Idle Time",
+        data: SystemIdleData { idle_time: idle_seconds },
+    })
+}
+
+/// `{"Sender":"SignalRGB","SenderType":"Input","EventType":"Session Lock","data":{"locked":true|false}}`
+/// - System Lock.
+pub fn session_lock_json(locked: bool) -> str {
+    std.json.encode<SessionLockEvent>(SessionLockEvent {
+        sender: "SignalRGB",
+        sender_type: "Input",
+        event_type: "Session Lock",
+        data: SessionLockData { locked },
+    })
+}
+
+/// `{"Sender":"SignalRGB","SenderType":"System","EventType":"<type>"}` - general
+/// system event shape checked by System Logoff / System Resume / System Sleep.
+pub fn system_event_json(event_type: str) -> str {
+    std.json.encode<SystemEvent>(SystemEvent {
+        sender: "SignalRGB",
+        sender_type: "System",
+        event_type: event_type.clone(),
+    })
+}
+
+/// System Logoff event (`EventType:"System Logoff"`).
+pub fn system_logoff_json() -> str {
+    system_event_json("System Logoff")
+}
+
+/// System Resume event (`EventType:"System Resume"`).
+pub fn system_resume_json() -> str {
+    system_event_json("System Resume")
+}
+
+/// System Sleep event. The shipped `System Sleep.js` checks the literal typo
+/// `EventType:"System ReSuspendsume"`, so this builder mirrors it for parity.
+pub fn system_sleep_json() -> str {
+    system_event_json("System ReSuspendsume")
+}
+
+/// Maps a runtime `InputEvent` (poll-derived or coordinator-synthesized) to the
+/// shipped onApplication event JSON, or "" for kinds without one (key, mouse, LCD).
+/// For ForegroundChanged only `ev.name` (exe) is available; the title is "".
+pub fn input_event_to_application_json(ev: InputEvent) -> str {
+    let kind = ev.kind
+    match kind {
+        .EffectChanged => effect_changed_json(ev.name),
+        .LayoutChanged => layout_changed_json(ev.name),
+        .LcdProfileChanged => lcd_profile_changed_json(ev.name),
+        .AudioChanged => audio_capture_json(ev.active),
+        .AppStarted | .ScreensaverStarted => process_started_json(ev.name),
+        .AppEnded | .ScreensaverEnded => process_ended_json(ev.name),
+        .ForegroundChanged => foreground_app_changed_json(ev.name, ""),
+        .IdleThreshold | .IdleReturn => system_idle_time_json((ev.idle_ms / 1000u64).to_i64()),
+        .SessionLock => session_lock_json(true),
+        .SessionUnlock => session_lock_json(false),
+        .SystemSuspend => system_sleep_json(),
+        .SystemResume => system_resume_json(),
+        .SystemLogoff => system_logoff_json(),
+        _ => "",
+    }
+}
+
+// ------------------------------------------------------------------ mouse + LCD event JSON
+
+/// `data` of a Mouse Clicked event in the SignalRGB-compatible shape:
+/// `button` and `name` are the display name string
+/// (`Left Click`, `Right Click`, `Middle Click`, `Mouse Button 4`, `Mouse Button 5`,
+/// `Scroll`, `HScroll`), `buttonCode` is the Windows mouse message code
+/// (513/514 left, 516/517 right, 519/520 middle, 523/524 X buttons), `released`
+/// is the press/release edge, plus wheelDelta and modifier flags.
+@derive(std.Json)
+priv struct MouseClickedData {
+    button: str = "",
+    @std.Json(rename: "buttonCode") button_code: i32 = 0,
+    name: str = "",
+    released: bool = false,
+    @std.Json(rename: "wheelDelta") wheel_delta: i32 = 0,
+    @std.Json(rename: "shif") shift: bool = false,
+    control: bool = false,
+    alt: bool = false,
+    win: bool = false,
+}
+
+@derive(std.Json)
+priv struct MouseClickedEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "Sender") sender: str = "",
+    @std.Json(rename: "SenderType") sender_type: str = "",
+    @std.Json(rename: "data") data: MouseClickedData = MouseClickedData {},
+}
+
+/// Display name for a Windows mouse message `code`: 513/514 `Left Click`,
+/// 516/517 `Right Click`, 519/520 `Middle Click`, 522 `Scroll`, 523/524
+/// `Mouse Button 4` (`x_button` 1) or `Mouse Button 5` (2), 526 `HScroll`,
+/// else `U`.
+pub fn mouse_button_name(code: i32, x_button: i32) -> str {
+    if code == 513i32 || code == 514i32 {
+        "Left Click"
+    } else if code == 516i32 || code == 517i32 {
+        "Right Click"
+    } else if code == 519i32 || code == 520i32 {
+        "Middle Click"
+    } else if code == 522i32 {
+        "Scroll"
+    } else if code == 523i32 || code == 524i32 {
+        if x_button == 1i32 { "Mouse Button 4" } else { "Mouse Button 5" }
+    } else if code == 526i32 {
+        "HScroll"
+    } else {
+        "U"
+    }
+}
+
+/// `{"EventType":"Mouse","Sender":"System","SenderType":"System","data":{...}}`
+/// Mouse Clicked (`onMouse`) payload. `button`/`name` are the display name the
+/// shipped `Mouse Clicked.js` loose-compares to `TargetButton`; `buttonCode` is
+/// the numeric mouse code.
+pub fn mouse_clicked_json(button: str, button_code: i32, released: bool) -> str {
+    std.json.encode<MouseClickedEvent>(MouseClickedEvent {
+        event_type: "Mouse",
+        sender: "System",
+        sender_type: "System",
+        data: MouseClickedData {
+            button: button.clone(),
+            button_code,
+            name: button.clone(),
+            released,
+            wheel_delta: 0i32,
+            shift: false,
+            control: false,
+            alt: false,
+            win: false,
+        },
+    })
+}
+
+/// Mouse message code for a polled mouse button index and edge: 0 left
+/// (513/514), 1 right (516/517), 2 middle (519/520), 3 X1 / 4 X2 (523/524).
+/// 0 for other indices.
+pub fn mouse_code_for_poll(button: i32, released: bool) -> i32 {
+    if button == 3i32 || button == 4i32 {
+        if released { 524i32 } else { 523i32 }
+    } else if button == 0i32 {
+        if released { 514i32 } else { 513i32 }
+    } else if button == 1i32 {
+        if released { 517i32 } else { 516i32 }
+    } else if button == 2i32 {
+        if released { 520i32 } else { 519i32 }
+    } else {
+        0i32
+    }
+}
+
+/// Mouse Clicked event JSON for a polled MouseDown/MouseUp InputEvent
+/// (button index 0 left, 1 right, 2 middle, 3 X1, 4 X2); "" for other event
+/// kinds or out-of-range button indices.
+pub fn input_event_to_mouse_json(ev: InputEvent) -> str {
+    let released: bool = false
+    if ev.kind is .MouseDown {
+        released = false
+    } else if ev.kind is .MouseUp {
+        released = true
+    } else {
+        return ""
+    }
+    if ev.button < 0i32 || ev.button > 4i32 { return "" }
+    let code = mouse_code_for_poll(ev.button, released)
+    let xb: i32 = if ev.button == 3i32 { 1i32 } else if ev.button == 4i32 { 2i32 } else { 0i32 }
+    let nm = mouse_button_name(code, xb)
+    mouse_clicked_json(nm, code, released)
+}
+
+/// Mouse Clicked JSON from a CLI/spec token: button index 0..4 (left, right,
+/// middle, X1, X2), mouse code 513..524 (523/524 default to Mouse Button 4),
+/// or a display name resolvable by `mouse_button_code`. "" when unknown.
+pub fn mouse_json_from_spec(spec: str, released: bool) -> str {
+    let trimmed = spec.trim()
+    let numeric = std.num.parse_i64(trimmed.clone()) ?? -1i64
+    if numeric >= 0i64 && numeric <= 4i64 {
+        let bi = numeric.to_i32()
+        let code = mouse_code_for_poll(bi, released)
+        let xb: i32 = if bi == 3i32 { 1i32 } else if bi == 4i32 { 2i32 } else { 0i32 }
+        return mouse_clicked_json(mouse_button_name(code, xb), code, released)
+    }
+    if numeric == 513i64 || numeric == 514i64 || numeric == 516i64 || numeric == 517i64
+        || numeric == 519i64 || numeric == 520i64 || numeric == 522i64
+    {
+        let code = numeric.to_i32()
+        return mouse_clicked_json(mouse_button_name(code, 0i32), code, released)
+    }
+    if numeric == 523i64 || numeric == 524i64 {
+        let code = numeric.to_i32()
+        return mouse_clicked_json(mouse_button_name(code, 1i32), code, released)
+    }
+    match mouse_button_code(trimmed.clone()) {
+        .Some(bi) => {
+            let code = mouse_code_for_poll(bi, released)
+            let xb: i32 = if bi == 3i32 { 1i32 } else if bi == 4i32 { 2i32 } else { 0i32 }
+            mouse_clicked_json(mouse_button_name(code, xb), code, released)
+        },
+        .None => "",
+    }
+}
+
+/// `data` of an LCD key press/release (LCD Button Pressed). The shipped
+/// `LCD Button Pressed.js` reads `data.control` (must be "key"), `data.device`
+/// (compared to `TargetDevice` when non-empty), `data.pressed` (strict-compared
+/// to `TriggerOnRelease`), and `data.screen` (strict-compared to
+/// `Number(ScreenIndex)` - the canvas cell, not the hardware `index`).
+@derive(std.Json)
+priv struct LcdButtonData {
+    control: str = "",
+    device: str = "",
+    pressed: bool = false,
+    screen: i32 = 0,
+}
+
+@derive(std.Json)
+priv struct LcdButtonEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "data") data: LcdButtonData = LcdButtonData {},
+}
+
+/// `{"EventType":"LcdInput","data":{"control":<control>,"device":<device>,
+/// "pressed":<pressed>,"screen":<screen>}}` - LCD Button Pressed (`onLcdInput`).
+/// `screen` arrives as text (CLI argument shape) and is emitted as a JSON number
+/// because the script uses strict `===` against `Number(this.ScreenIndex)`.
+pub fn lcd_button_json(control: str, device: str, pressed: bool, screen: str) -> str {
+    let parsed = std.num.parse_i64(screen.trim()) ?? 0i64
+    let idx: i32 = if parsed >= -2147483647i64 && parsed <= 2147483647i64 { parsed.to_i32() } else { 0i32 }
+    std.json.encode<LcdButtonEvent>(LcdButtonEvent {
+        event_type: "LcdInput",
+        data: LcdButtonData {
+            control: control.clone(),
+            device: device.clone(),
+            pressed,
+            screen: idx,
+        },
+    })
+}
+
+/// `data` of an LCD dial turn (LCD Dial Turned). The shipped `LCD Dial Turned.js`
+/// reads `data.control` (must be "dial"), `data.ticks` (non-zero; positive is
+/// clockwise), `data.device` (compared to `TargetDevice` when non-empty), and
+/// `data.index` (strict-compared to `Number(DialIndex)`).
+@derive(std.Json)
+priv struct LcdDialData {
+    control: str = "",
+    device: str = "",
+    ticks: i32 = 0,
+    index: i32 = 0,
+}
+
+@derive(std.Json)
+priv struct LcdDialEvent {
+    @std.Json(rename: "EventType") event_type: str = "",
+    @std.Json(rename: "data") data: LcdDialData = LcdDialData {},
+}
+
+/// `{"EventType":"LcdInput","data":{"control":<control>,"device":<device>,
+/// "ticks":<ticks>,"index":<index>}}` - LCD Dial Turned (`onLcdInput`).
+pub fn lcd_dial_json(control: str, device: str, ticks: i32, index: i32) -> str {
+    std.json.encode<LcdDialEvent>(LcdDialEvent {
+        event_type: "LcdInput",
+        data: LcdDialData {
+            control: control.clone(),
+            device: device.clone(),
+            ticks,
+            index,
+        },
+    })
+}
+
+// ------------------------------------------------------------------ key stream
+
+@derive(std.Json)
+pub struct KeyEvent {
+    key: str = "",
+    vk: i32 = 0,
+    shift: bool = false,
+    released: bool = false,
+}
+
+@derive(std.Json)
+priv struct KeyEventData {
+    key: str = "",
+    @std.Json(rename: "keyString") key_string: str = "",
+    vk: i32 = 0,
+    shift: bool = false,
+    released: bool = false,
+}
+
+@derive(std.Json)
+priv struct KeyEventEnvelope {
+    data: KeyEventData = KeyEventData {},
+}
+
+/// JSON for one onKey event: `{"data":{"key":"A","keyString":"A","vk":65,"shift":false,"released":false}}`.
+/// `key` is what Word Typed reads; `keyString` is what Key Pressed compares.
+pub fn key_event_json(event: KeyEvent) -> str {
+    std.json.encode<KeyEventEnvelope>(KeyEventEnvelope {
+        data: KeyEventData {
+            key: event.key.clone(),
+            key_string: event.key.clone(),
+            vk: event.vk,
+            shift: event.shift,
+            released: event.released,
+        },
+    })
+}
+
+/// Pending virtual-key snapshot carried across key polls (`key_stream_step`).
+pub struct KeyStream {
+    prev: Vec<i32> = [],
+    down: Vec<i32> = [],
+}
+
+fn key_ints_has(xs: Vec<i32>, v: i32) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+fn key_shift_in(keys: Vec<i32>) -> bool {
+    if key_ints_has(keys, 16i32) { return true }
+    if key_ints_has(keys, 160i32) { return true }
+    if key_ints_has(keys, 161i32) { return true }
+    false
+}
+
+/// Pure SignalRGB key-name table matching `macro_vk_name` in vendor/macro_win.c:
+/// uppercase letters, unshifted digits / shifted symbols, ShiftModifiedKeys
+/// punctuation, and named keys. Unknown VKs yield "".
+pub fn vk_name_pure(vk: i32, shift: bool) -> str {
+    if vk >= 65i32 && vk <= 90i32 {
+        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let idx = (vk - 65i32).to_u64()
+        return letters[idx..idx + 1u64].clone()
+    }
+    if vk >= 48i32 && vk <= 57i32 {
+        let idx = (vk - 48i32).to_u64()
+        if shift {
+            let shifted_digits = ")!@#$%^&*("
+            return shifted_digits[idx..idx + 1u64].clone()
+        }
+        let digits = "0123456789"
+        return digits[idx..idx + 1u64].clone()
+    }
+    if vk >= 112i32 && vk <= 135i32 {
+        let n: i64 = (vk - 112i32 + 1i32).to_i64()
+        let s: str = "F"
+        std.text.push_i64(mut s, n)
+        return s
+    }
+    if vk == 186i32 { if shift { return ":" } else { return ";" } }
+    if vk == 187i32 { if shift { return "+" } else { return "=" } }
+    if vk == 188i32 { if shift { return "<" } else { return "," } }
+    if vk == 189i32 { if shift { return "_" } else { return "-" } }
+    if vk == 190i32 { if shift { return ">" } else { return "." } }
+    if vk == 191i32 { if shift { return "?" } else { return "/" } }
+    if vk == 192i32 { if shift { return "~" } else { return "`" } }
+    if vk == 219i32 { if shift { return "{" } else { return "[" } }
+    if vk == 220i32 { if shift { return "|" } else { return "\\" } }
+    if vk == 221i32 { if shift { return "}" } else { return "]" } }
+    if vk == 222i32 { if shift { return "\"" } else { return "'" } }
+    if vk == 8i32 { return "Back Space" }
+    if vk == 9i32 { return "Tab" }
+    if vk == 13i32 { return "Enter" }
+    if vk == 27i32 { return "Escape" }
+    if vk == 16i32 { return "Shift" }
+    if vk == 17i32 { return "Ctrl" }
+    if vk == 18i32 { return "Alt" }
+    if vk == 19i32 { return "Pause" }
+    if vk == 20i32 { return "Caps Lock" }
+    if vk == 32i32 { return "Space" }
+    if vk == 33i32 { return "Page Up" }
+    if vk == 34i32 { return "Page Down" }
+    if vk == 35i32 { return "End" }
+    if vk == 36i32 { return "Home" }
+    if vk == 37i32 { return "Left" }
+    if vk == 38i32 { return "Up" }
+    if vk == 39i32 { return "Right" }
+    if vk == 40i32 { return "Down" }
+    if vk == 44i32 { return "Print Screen" }
+    if vk == 45i32 { return "Insert" }
+    if vk == 46i32 { return "Delete" }
+    if vk == 91i32 { return "Left Win" }
+    if vk == 92i32 { return "Right Win" }
+    if vk == 93i32 { return "Menu" }
+    if vk == 144i32 { return "Num Lock" }
+    if vk == 145i32 { return "Scroll Lock" }
+    if vk == 160i32 { return "Left Shift" }
+    if vk == 161i32 { return "Right Shift" }
+    if vk == 162i32 { return "Left Ctrl" }
+    if vk == 163i32 { return "Right Ctrl" }
+    if vk == 164i32 { return "Left Alt" }
+    if vk == 165i32 { return "Right Alt" }
+    ""
+}
+
+/// Pure virtual-key edge diff: keys in `now` but not `prev` become pressed events
+/// (`released:false`), keys in `prev` but not `now` become released events
+/// (`released:true`), in that deterministic order. Names come from the pure table
+/// (`vk_name_pure`, mirroring C `macro_vk_name`); unnamed VKs are skipped.
+/// `shift` forces the shift flag; it is also true when a Shift VK is down in `now`.
+pub fn key_events_diff(prev: Vec<i32>, now: Vec<i32>, shift: bool) -> Vec<KeyEvent> {
+    let eff_shift = shift || key_shift_in(now)
+    let events: Vec<KeyEvent> = []
+    for k in now {
+        if !key_ints_has(prev, k) {
+            let name = vk_name_pure(k, eff_shift)
+            if !name.is_empty() {
+                events.push(KeyEvent { key: name, vk: k, shift: eff_shift, released: false })
+            }
+        }
+    }
+    for k in prev {
+        if !key_ints_has(now, k) {
+            let name = vk_name_pure(k, eff_shift)
+            if !name.is_empty() {
+                events.push(KeyEvent { key: name, vk: k, shift: eff_shift, released: true })
+            }
+        }
+    }
+    events
+}
+
+/// One OS key poll: samples `pressed_keys()`, diffs against `ks.prev`, stores the
+/// new snapshot in `ks.prev` and `ks.down`. Does not touch the OS beyond the probe.
+pub fn key_stream_step(mut ks: KeyStream) -> Vec<KeyEvent> needs { Macro } {
+    let now = pressed_keys()
+    let shift_now = key_shift_in(now.clone())
+    let events = key_events_diff(ks.prev.clone(), now.clone(), shift_now)
+    ks.prev = now.clone()
+    ks.down = now
+    events
+}
+
+// ------------------------------------------------------------------ input resolution + classification
+
+/// Last path segment of `path` with a trailing ".js" removed.
+priv fn events_script_basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = path.byte(i)
+        if c == 92u8 || c == 47u8 { start = i + 1u64 }
+        i += 1u64
+    }
+    let base: str = path[start..].clone()
+    let lower = std.text.ascii_lower_str(base)
+    if lower.ends_with(".js") && base.len() > 3u64 {
+        let end: u64 = base.len() - 3u64
+        return base[0..end].clone()
+    }
+    base
+}
+
+/// Resolves a binding `input` reference to a readable Input script file:
+///   1. `input` itself when it names an existing file (direct path);
+///   2. `<inputs_dir>/<basename>.js` when that exists;
+///   3. `<inputs_dir>/<entry>.js` matched ASCII-case-insensitively against the
+///      directory's files (so "effect applied" finds "Effect Applied.js").
+/// Returns "" when nothing matches. A bare name ("Effect Applied"), a filename
+/// ("Effect Applied.js") and a full path all resolve through the same basename.
+pub fn resolve_input_path(input: str, inputs_dir: str) -> str needs { std.sys.Fs } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() { return "" }
+    if std.sys.Fs.exists(trimmed) ?? false { return trimmed.clone() }
+    let base = events_script_basename(trimmed)
+    if base.is_empty() { return "" }
+    if inputs_dir.is_empty() { return "" }
+    let fname: str = base.clone()
+    fname.push(".js")
+    let want = std.text.ascii_lower_str(fname)
+    let entries = std.sys.Fs.list(inputs_dir) ?? Vec.new<std.sys.DirEntry>()
+    for e in entries {
+        if e.kind is .File {
+            if std.text.ascii_lower_str(e.name) == want {
+                return std.path.join(inputs_dir, e.name.clone())
+            }
+        }
+    }
+    let direct = std.path.join(inputs_dir, fname.clone())
+    if std.sys.Fs.exists(direct) ?? false { return direct }
+    ""
+}
+
+/// Cheap source-text check for a handler name (e.g. "onApplication", "onKey",
+/// "onMouse", "onLcdInput"). False for a missing/unreadable file.
+pub fn input_has_handler(file: str, handler: str) -> bool needs { std.sys.Fs } {
+    if handler.is_empty() { return false }
+    let txt = std.sys.Fs.read_text(file) ?? ""
+    if txt.is_empty() { return false }
+    txt.contains(handler)
+}
+
+/// True when the Input script at `file` defines `onApplication` or `onKey` - the
+/// original event-driven pair classified by this helper. Mouse (`onMouse`) and
+/// LCD (`onLcdInput`) scripts are dispatched separately through
+/// `fire_mouse_events` / `fire_lcd_events` and classified with `input_has_handler`.
+pub fn is_event_driven_input(file: str) -> bool needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(file) ?? ""
+    if txt.is_empty() { return false }
+    txt.contains("onApplication") || txt.contains("onKey") || txt.contains("onMouse") || txt.contains("onLcdInput")
+}
+
+// ------------------------------------------------------------------ binding fire helpers
+
+/// Fires every enabled binding whose Input script handles `onApplication` (and has a
+/// non-empty action) with `event_json`:
+///   - resolve `binding.input` via `resolve_input_path`;
+///   - call `input_application_event(path, event_json)`;
+///   - when `fired && error == ""`, run the bound Action through
+///     `run_macro_action(binding.action, mut action_state)` and collect its routes.
+/// The same action firing twice for one event (two bindings sharing it) runs once.
+/// Unreadable/unresolvable inputs and scripts without onApplication are skipped.
+pub fn fire_application_event(
+    bindings: MacroBindings,
+    inputs_dir: str,
+    event_json: str,
+    mut action_state: ActionState,
+) -> Vec<ActionRoute> needs { Macro, std.sys.Fs } {
+    let routes: Vec<ActionRoute> = []
+    let ran: Vec<str> = []
+    for b in bindings.bindings {
+        if b.enabled && !b.action.is_empty() && !b.input.is_empty() {
+            let path = resolve_input_path(b.input.clone(), inputs_dir)
+            if !path.is_empty() && input_has_handler(path.clone(), "onApplication") {
+                let out = if b.options.is_empty() { input_application_event(path, event_json.clone()) } else { input_application_event_opts(path, b.options.clone(), event_json.clone()) }
+                if out.fired && out.error.is_empty() {
+                    if !ran.contains(b.action.clone()) {
+                        ran.push(b.action.clone())
+                        let produced = run_macro_action(b.action.clone(), mut action_state)
+                        for r in move produced {
+                            routes.push(r)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    routes
+}
+
+priv fn events_fire_mark(event_index: u64, action: str) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, event_index)
+    s.push("|")
+    s.push(action)
+    s
+}
+
+/// Fires every enabled onKey binding (Word Typed, Key Pressed) against `events`,
+/// in binding-major order so each script's persistent instance sees its own event
+/// stream in sequence (Word Typed's `presses` history). For each binding/event:
+///   - call `input_key_event(path, key_event_json(event))`;
+///   - on `fired && error == ""`, run its Action once per (event index, action);
+///   - forward every `keys.press(name)` the script requested through `send_key`.
+/// Only Word Typed's DeleteWord path emits `sent` names; forwarding is unconditional
+/// so any onKey script using `keys.press` behaves like SignalRGB.
+pub fn fire_key_events(
+    bindings: MacroBindings,
+    inputs_dir: str,
+    events: Vec<KeyEvent>,
+    mut action_state: ActionState,
+) -> Vec<ActionRoute> needs { Macro, std.sys.Fs } {
+    let routes: Vec<ActionRoute> = []
+    let ran: Vec<str> = []
+    let bi: u64 = 0
+    while bi < bindings.bindings.len() {
+        let b = bindings.bindings.get_cloned(bi) ?? MacroBinding {}
+        if b.enabled && !b.action.is_empty() && !b.input.is_empty() {
+            let path = resolve_input_path(b.input.clone(), inputs_dir)
+            if !path.is_empty() && input_has_handler(path.clone(), "onKey") {
+                let ei: u64 = 0
+                while ei < events.len() {
+                    let ev = events.get_cloned(ei) ?? KeyEvent {}
+                    let json = key_event_json(ev)
+                    let out = if b.options.is_empty() { input_key_event(path.clone(), json) } else { input_key_event_opts(path.clone(), b.options.clone(), json) }
+                    if out.fired && out.error.is_empty() {
+                        let mark = events_fire_mark(ei, b.action.clone())
+                        if !ran.contains(mark.clone()) {
+                            ran.push(mark)
+                            let produced = run_macro_action(b.action.clone(), mut action_state)
+                            for r in move produced {
+                                routes.push(r)
+                            }
+                        }
+                    }
+                    for name in out.sent {
+                        let _ = send_key(name)
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+        bi += 1u64
+    }
+    routes
+}
+
+/// Fires every enabled onMouse binding (Mouse Clicked) against `events_json`,
+/// in binding-major order so each script's persistent instance sees its own event
+/// stream in sequence. For each binding/event:
+///   - resolve `binding.input` via `resolve_input_path` and require `onMouse`;
+///   - call `input_mouse_event(path, event_json)`;
+///   - on `fired && error == ""`, run its Action once per (event index, action).
+/// Unreadable/unresolvable inputs, scripts without onMouse, disabled bindings,
+/// empty actions and non-firing events are skipped. Note: the shipped
+/// `Mouse Clicked.js` defaults `TargetButton` to "None", which no numeric mouse
+/// event matches; a binding only fires once its instance is configured with an
+/// option override (`input_mouse_event_opts`, or a binding store that carries
+/// options).
+pub fn fire_mouse_events(
+    bindings: MacroBindings,
+    inputs_dir: str,
+    events_json: Vec<str>,
+    mut action_state: ActionState,
+) -> Vec<ActionRoute> needs { Macro, std.sys.Fs } {
+    let routes: Vec<ActionRoute> = []
+    let ran: Vec<str> = []
+    let bi: u64 = 0
+    while bi < bindings.bindings.len() {
+        let b = bindings.bindings.get_cloned(bi) ?? MacroBinding {}
+        if b.enabled && !b.action.is_empty() && !b.input.is_empty() {
+            let path = resolve_input_path(b.input.clone(), inputs_dir)
+            if !path.is_empty() && input_has_handler(path.clone(), "onMouse") {
+                let ei: u64 = 0
+                while ei < events_json.len() {
+                    let json = events_json.get_cloned(ei) ?? ""
+                    let out = if b.options.is_empty() { input_mouse_event(path.clone(), json) } else { input_mouse_event_opts(path.clone(), b.options.clone(), json) }
+                    if out.fired && out.error.is_empty() {
+                        let mark = events_fire_mark(ei, b.action.clone())
+                        if !ran.contains(mark.clone()) {
+                            ran.push(mark)
+                            let produced = run_macro_action(b.action.clone(), mut action_state)
+                            for r in move produced {
+                                routes.push(r)
+                            }
+                        }
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+        bi += 1u64
+    }
+    routes
+}
+
+/// Fires every enabled onLcdInput binding (LCD Button Pressed, LCD Dial Turned)
+/// against `events_json`, in binding-major order; same per-(event index, action)
+/// dedupe and `run_macro_action` dispatch as `fire_mouse_events`. The shipped LCD
+/// scripts have usable defaults (`TargetDevice` "" matches any device,
+/// `ScreenIndex`/`DialIndex` 0, `TriggerOnRelease` false, `Direction` "Any"), so
+/// optionless bindings fire on matching `control`/`screen`/`index` events.
+pub fn fire_lcd_events(
+    bindings: MacroBindings,
+    inputs_dir: str,
+    events_json: Vec<str>,
+    mut action_state: ActionState,
+) -> Vec<ActionRoute> needs { Macro, std.sys.Fs } {
+    let routes: Vec<ActionRoute> = []
+    let ran: Vec<str> = []
+    let bi: u64 = 0
+    while bi < bindings.bindings.len() {
+        let b = bindings.bindings.get_cloned(bi) ?? MacroBinding {}
+        if b.enabled && !b.action.is_empty() && !b.input.is_empty() {
+            let path = resolve_input_path(b.input.clone(), inputs_dir)
+            if !path.is_empty() && input_has_handler(path.clone(), "onLcdInput") {
+                let ei: u64 = 0
+                while ei < events_json.len() {
+                    let json = events_json.get_cloned(ei) ?? ""
+                    let out = if b.options.is_empty() { input_lcd_event(path.clone(), json) } else { input_lcd_event_opts(path.clone(), b.options.clone(), json) }
+                    if out.fired && out.error.is_empty() {
+                        let mark = events_fire_mark(ei, b.action.clone())
+                        if !ran.contains(mark.clone()) {
+                            ran.push(mark)
+                            let produced = run_macro_action(b.action.clone(), mut action_state)
+                            for r in move produced {
+                                routes.push(r)
+                            }
+                        }
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+        bi += 1u64
+    }
+    routes
+}
+
+/// True when `fire_key_events` would run at least one bound Action for `events`.
+pub fn word_typed_binding_fires(
+    bindings: MacroBindings,
+    inputs_dir: str,
+    events: Vec<KeyEvent>,
+    mut action_state: ActionState,
+) -> bool needs { Macro, std.sys.Fs } {
+    fire_key_events(bindings, inputs_dir, events, mut action_state).len() > 0u64
+}

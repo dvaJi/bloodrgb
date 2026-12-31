@@ -1,0 +1,25 @@
+/// Windows HID enumeration and I/O bindings.
+namespace bloodrgb
+
+extern service Hid {
+    fn list_json(mut out: [u8]) -> i32 = "hid_list_json"
+    fn open(path: std.ffi.CStr) -> i64 = "hid_open"
+    fn close(h: i64) = "hid_close"
+    fn write_report(h: i64, data: [u8]) -> i32 = "hid_write_report"
+    fn send_output(h: i64, data: [u8]) -> i32 = "hid_send_output"
+    fn read_timeout(h: i64, mut buf: [u8], timeout_ms: i32) -> i32 = "hid_read_timeout"
+    fn get_feature(h: i64, mut buf: [u8]) -> i32 = "hid_get_feature"
+    fn set_feature(h: i64, data: [u8]) -> i32 = "hid_set_feature"
+}
+
+/// Enumerates every present HID device interface with its usage/usage page,
+/// interface number, vendor/product ids and path.
+pub fn list_devices() -> Vec<HidDevice> needs { Hid } {
+    let buf = Vec.filled<u8>(262144, 0)
+    let n = Hid.list_json(mut buf)
+    if n <= 0 { return [] }
+    let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+    if s.is_empty() { return [] }
+    let devs: Vec<HidDevice> = std.json.decode<Vec<HidDevice>>(s) ?? []
+    devs
+}

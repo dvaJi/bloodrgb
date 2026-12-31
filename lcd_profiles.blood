@@ -1,0 +1,84 @@
+/// LCD profile configuration store (lcd_profiles.json): named profiles binding an
+/// LCD face to a device/effect, and the currently active profile.
+namespace bloodrgb
+
+@derive(std.Json)
+pub struct LcdProfile {
+    name: str = "",
+    face: str = "",
+    device: str = "",
+    effect: str = "",
+    orientation: str = "landscape",
+    brightness: i32 = 100,
+}
+
+@derive(std.Json)
+pub struct LcdProfileStore {
+    profiles: Vec<LcdProfile> = [],
+    active: str = "",
+}
+
+pub fn empty_lcd_store() -> LcdProfileStore {
+    LcdProfileStore { profiles: [], active: "" }
+}
+
+pub fn load_lcd_profiles_at(path: str) -> LcdProfileStore needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) ?? ""
+    if txt.is_empty() { return empty_lcd_store() }
+    try { std.json.decode<LcdProfileStore>(txt)? } catch { e => empty_lcd_store() }
+}
+
+pub fn save_lcd_profiles_at(path: str, s: LcdProfileStore) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) ?? () }
+    let json = std.json.encode<LcdProfileStore>(s)
+    std.sys.write_text(path, json) ?? ()
+}
+
+/// Saves `profile` under its name, replacing an existing profile with that name.
+pub fn upsert_lcd_profile(mut s: LcdProfileStore, profile: LcdProfile) {
+    let replaced = false
+    let i: u64 = 0
+    while i < s.profiles.len() {
+        if s.profiles[i].name == profile.name {
+            s.profiles.set(i, profile.clone()) ?? ()
+            replaced = true
+        }
+        i += 1u64
+    }
+    if !replaced {
+        s.profiles.push(profile.clone())
+    }
+}
+
+pub fn find_lcd_profile(s: LcdProfileStore, name: str) -> Option<LcdProfile> {
+    for p in s.profiles {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Removes the profile `name`; clears `active` when it pointed at that profile.
+pub fn remove_lcd_profile(mut s: LcdProfileStore, name: str) -> bool {
+    let before = s.profiles.len()
+    let kept: Vec<LcdProfile> = []
+    for p in s.profiles {
+        if p.name != name { kept.push(p.clone()) }
+    }
+    s.profiles = kept
+    if s.active == name {
+        s.active = ""
+    }
+    s.profiles.len() < before
+}
+
+/// Marks `name` as the active LCD profile; false when no such profile exists.
+pub fn set_active_lcd_profile(mut s: LcdProfileStore, name: str) -> bool {
+    if find_lcd_profile(s, name.clone()) is .None { return false }
+    s.active = name.clone()
+    true
+}
+
+pub fn lcd_profile_count(s: LcdProfileStore) -> u64 {
+    s.profiles.len()
+}

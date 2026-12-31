@@ -1,0 +1,84 @@
+/// Best-effort hardware providers (GPU adapters, GPU temperatures, fan RPMs,
+/// motherboard identity). Backed by `vendor/providers_win.c` (`prov_*`).
+/// Every function degrades to an empty list / `.None` when the backend or the
+/// JSON decode fails; nothing here panics or throws.
+namespace bloodrgb
+
+extern service Providers {
+    fn gpu_names_json(mut out: [u8]) -> i32 = "prov_gpu_names_json"
+    fn temps_json(mut out: [u8]) -> i32 = "prov_temps_json"
+    fn fans_json(mut out: [u8]) -> i32 = "prov_fans_json"
+    fn motherboard_json(mut out: [u8]) -> i32 = "prov_motherboard_json"
+}
+
+/// One GPU thermal reading (degrees Celsius).
+@derive(std.Json)
+pub struct Temperature {
+    name: str = "",
+    celsius: i32 = 0,
+}
+
+/// One fan tachometer reading (revolutions per minute).
+@derive(std.Json)
+pub struct FanRpm {
+    name: str = "",
+    rpm: u32 = 0,
+}
+
+/// Motherboard identity as reported by SMBIOS (Baseboard, falling back to System).
+@derive(std.Json)
+pub struct Motherboard {
+    manufacturer: str = "",
+    product: str = "",
+}
+
+/// Copies the returned JSON text out of the provider buffer, "" when the C call
+/// failed or wrote nothing. Never panics on non-UTF-8 bytes.
+fn provider_text(rc: i32, buf: Vec<u8>) -> str {
+    if rc <= 0 { return "" }
+    let n = rc.to_u64()
+    if n > buf.len() { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n)) ?? ""
+}
+
+/// GPU adapter names (DXGI first, display-class registry as fallback).
+/// Empty when no GPU could be enumerated.
+pub fn gpu_names() -> Vec<str> needs { Providers } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = Providers.gpu_names_json(mut buf)
+    let text = provider_text(n, buf)
+    if text.is_empty() { return [] }
+    std.json.decode<Vec<str>>(text) ?? []
+}
+
+/// GPU temperatures reported by NVAPI, e.g. [{name: "GPU 0", celsius: 55}].
+/// Empty when NVAPI is absent (non-NVIDIA machines) or every query fails.
+pub fn temperatures() -> Vec<Temperature> needs { Providers } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = Providers.temps_json(mut buf)
+    let text = provider_text(n, buf)
+    if text.is_empty() { return [] }
+    std.json.decode<Vec<Temperature>>(text) ?? []
+}
+
+/// Fan tachometer readings. Currently always empty: NVAPI has no generic
+/// fan-RPM API and Windows exposes no generic RPM interface.
+pub fn fan_rpms() -> Vec<FanRpm> needs { Providers } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = Providers.fans_json(mut buf)
+    let text = provider_text(n, buf)
+    if text.is_empty() { return [] }
+    std.json.decode<Vec<FanRpm>>(text) ?? []
+}
+
+/// Motherboard manufacturer/product from SMBIOS. `.None` when the firmware
+/// table is unavailable or both fields are empty.
+pub fn motherboard() -> Option<Motherboard> needs { Providers } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = Providers.motherboard_json(mut buf)
+    let text = provider_text(n, buf)
+    if text.is_empty() { return .None }
+    let m = std.json.decode<Motherboard>(text) ?? Motherboard { manufacturer: "", product: "" }
+    if m.manufacturer.is_empty() && m.product.is_empty() { return .None }
+    .Some(m)
+}

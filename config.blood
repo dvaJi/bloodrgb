@@ -1,0 +1,70 @@
+/// Persistent settings for bloodrgb: selected effect, brightness, playlist,
+/// layout and per-plugin controllable parameter overrides.
+namespace bloodrgb
+
+/// One plugin ControllableParameter override. `value` is a JSON literal as the JS
+/// host consumes it, e.g. "\"Canvas\"", "60" or "true".
+@derive(std.Json)
+pub struct ParamOverride {
+    plugin: str,
+    property: str,
+    value: str,
+}
+
+/// Persisted user settings (settings.json).
+@derive(std.Json)
+pub struct Settings {
+    effect: str = "rainbow",
+    brightness: i32 = 100,
+    playlist: str = "",
+    layout: Layout = Layout { global_w: 64, global_h: 32, entries: [] },
+    params: Vec<ParamOverride> = [],
+    onboarding_done: bool = false,
+}
+
+/// The per-user config directory: %LOCALAPPDATA%/bloodrgb, or ./bloodrgb when
+/// LOCALAPPDATA is unset.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
+    std.path.join(base, "bloodrgb")
+}
+
+/// The built-in default settings (effect "rainbow", brightness 100, empty
+/// playlist, default layout).
+pub fn default_settings() -> Settings {
+    Settings {
+        effect: "rainbow",
+        brightness: 100,
+        playlist: "",
+        layout: Layout { global_w: 64, global_h: 32, entries: [] },
+        params: [],
+        onboarding_done: false,
+    }
+}
+
+/// Loads settings at `path`; a missing, empty or malformed file yields defaults.
+pub fn load_settings_at(path: str) -> Settings needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) ?? ""
+    if txt.is_empty() { return default_settings() }
+    try { std.json.decode<Settings>(txt)? } catch { e => default_settings() }
+}
+
+/// Saves settings to `path`, creating parent directories and writing atomically.
+pub fn save_settings_at(path: str, s: Settings) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) ?? () }
+    let json = std.json.encode<Settings>(s)
+    std.sys.write_text(path, json) ?? ()
+}
+
+/// The stored parameter overrides that belong to `plugin_name`, in settings
+/// order. Other plugins' overrides are not included.
+pub fn params_for(settings: Settings, plugin_name: str) -> Vec<ParamOverride> {
+    let out: Vec<ParamOverride> = []
+    for p in settings.params {
+        if p.plugin == plugin_name {
+            out.push(p.clone())
+        }
+    }
+    out
+}

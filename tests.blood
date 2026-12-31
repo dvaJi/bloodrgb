@@ -1,0 +1,80 @@
+/// Tests for the bloodrgb core: effects, matching, and the QuickJS SignalRGB host.
+namespace bloodrgb
+
+test "parses hex colors" {
+    match parse_hex_color("#ff8800") {
+        .Some((r, g, b)) => {
+            assert r == 255u8
+            assert g == 136u8
+            assert b == 0u8
+        }
+        .None => assert false
+    }
+    match parse_hex_color("nope") {
+        .Some(_) => assert false
+        .None => assert true
+    }
+}
+
+test "solid effect parses spec and renders constant color" {
+    let e = parse_effect("solid:#ff8800")
+    assert e.kind is .Solid
+    let (r, g, b) = effect_color(e, 3u32, 4u32, 9u32)
+    assert r == 255u8 && g == 136u8 && b == 0u8
+}
+
+test "bare hex and rainbow specs" {
+    let e2 = parse_effect("#00ff00")
+    let (r, g, b) = effect_color(e2, 0u32, 0u32, 0u32)
+    assert g == 255u8 && r == 0u8 && b == 0u8
+    let e3 = parse_effect("rainbow")
+    assert e3.kind is .Rainbow
+    let (rr, rg, rb) = effect_color(e3, 0u32, 0u32, 0u32)
+    assert rr == 255u8 && rg == 0u8 && rb == 0u8
+}
+
+test "canvas is row-major RGB bytes" {
+    let e = parse_effect("solid:#102030")
+    let c = make_canvas(e, 3, 2, 0u32)
+    assert c.w == 3 && c.h == 2
+    assert c.rgb.len() == 18u64
+    assert c.rgb[0] == 16u8 && c.rgb[1] == 32u8 && c.rgb[2] == 48u8
+    assert c.rgb[15] == 16u8
+}
+
+test "matches by vendor and product id" {
+    let info = PluginInfo { name: "d", vendor_ids: [1133u32], product_ids: [49301u32] }
+    let dev = HidDevice { path: "p", vendor_id: 1133u32, product_id: 49301u32, usage_page: 12u32, usage: 1u32, interface: 1 }
+    assert info_matches_device(info, dev)
+    let dev2 = HidDevice { path: "p", vendor_id: 1133u32, product_id: 1234u32, usage_page: 12u32, usage: 1u32, interface: 1 }
+    assert !info_matches_device(info, dev2)
+}
+
+test "quickjs loads a signal-plugins plugin and renders into a canvas" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+        assert src.len() > 0u64
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "testdata/Steelseries_Rival_650_Mouse.js", src)
+        assert rc == 0
+        let d = qjs_describe_json(h)
+        let info = std.json.decode<PluginInfo>(d)?
+        assert info.name == "SteelSeries Rival 650"
+        assert info.vendor_ids.len() == 1 && info.vendor_ids[0] == 4152u32
+        assert info.product_ids.len() == 2
+        assert info.led_names.len() == 8
+        assert info.led_positions.len() == 8
+        assert info.param_count == 6u32
+        assert info.has_validate && info.has_render && info.has_shutdown
+        assert qjs_validate(h, 0, 0, 0) == 1
+        assert qjs_validate(h, 1, 0, 0) == 0
+        let _ = qjs_defaults(h)
+        let effect = parse_effect("solid:#ff0000")
+        let canvas = make_canvas(effect, 7, 7, 0u32)
+        qjs_set_canvas(h, canvas.rgb, 7, 7)
+        let _ = qjs_call_json(h, "Render")
+        assert Qjs.write_count(h) > 0u64
+    }
+}

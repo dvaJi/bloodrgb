@@ -1,0 +1,109 @@
+/// Windows Dynamic Lighting (WinRT `Windows.Devices.Lights.LampArray`) bindings
+/// backed by `vendor/winrt_lights_win.c` (`wdl_*`). SignalRGB's
+/// DynamicLightingDevice / Subdevice actors enumerate LampArray devices and
+/// drive their lamps through this API. Every call degrades to an empty list or
+/// a negative result when WinRT activation or the device is unavailable.
+namespace bloodrgb
+
+extern service WinRtLights {
+    fn list_json(mut out: [u8]) -> i32 = "wdl_list_json"
+    fn set_colors(id: std.ffi.CStr, rgb: [u8], count: i32) -> i32 = "wdl_set_colors"
+    fn set_color_all(id: std.ffi.CStr, r: u8, g: u8, b: u8) -> i32 = "wdl_set_color_all"
+    fn is_enabled(id: std.ffi.CStr) -> i32 = "wdl_is_enabled"
+    fn set_enabled(id: std.ffi.CStr, enable: i32) -> i32 = "wdl_set_enabled"
+}
+
+/// One Windows Dynamic Lighting LampArray device.
+///
+/// `led_count` is the number of individually addressable lamps
+/// (`ILampArray::LampCount`; the SDK header has no `LedCount` property) exposed
+/// under SignalRGB's camelCase JSON name `ledCount`. `kind` is the SDK
+/// `LampArrayKind` value: 0 Undefined, 1 Keyboard, 2 Mouse, 3 GameController,
+/// 4 Peripheral, 5 Scene, 6 Notification, 7 Chassis, 8 Wearable, 9 Furniture,
+/// 10 Art, 11 Headset, 12 Microphone, 13 Speaker. `enabled` mirrors
+/// `ILampArray::IsEnabled`.
+@derive(std.Json)
+pub struct LampDevice {
+    id: str = "",
+    name: str = "",
+    @std.Json(rename: "ledCount") led_count: u32 = 0,
+    kind: i32 = 0,
+    enabled: bool = false,
+}
+
+/// Present LampArray devices, decoded from the backend's JSON array (64 KiB
+/// buffer). Returns an empty vector when WinRT activation fails, no LampArray
+/// is present, or the payload is not valid UTF-8 / valid JSON. Never traps.
+pub fn wdl_devices() -> Vec<LampDevice> needs { WinRtLights } {
+    let buf = Vec.zeroed_u8(65536)
+    let n = WinRtLights.list_json(mut buf)
+    if n <= 0 { return [] }
+    let len = n.to_u64()
+    if len > buf.len() { return [] }
+    let s = std.text.from_utf8_slice(buf.slice(0, len)) ?? ""
+    if s.is_empty() { return [] }
+    std.json.decode<Vec<LampDevice>>(s) ?? []
+}
+
+/// Writes per-lamp RGB colors to the LampArray `id`: `rgb` is RGB triplets
+/// (3 bytes per lamp, index order) and the number of triplets is
+/// `rgb.len() / 3`. Returns the number of lamps actually written (clamped to
+/// the device's LampCount and the byte length) or a negative HRESULT error.
+pub fn wdl_set_colors(id: str, rgb: [u8]) -> i32 needs { WinRtLights } {
+    let count = (rgb.len() / 3u64).to_i32()
+    provide { std.mem.Arena } {
+        let cid = std.ffi.CStr.from_str(id) ?? c""
+        WinRtLights.set_colors(cid, rgb, count)
+    }
+}
+
+/// Sets every lamp of the LampArray `id` to a single `(r, g, b)` color (alpha
+/// 255 via `ILampArray::SetColor`). Returns the device's lamp count on success
+/// or a negative HRESULT error.
+pub fn wdl_set_color(id: str, r: u8, g: u8, b: u8) -> i32 needs { WinRtLights } {
+    provide { std.mem.Arena } {
+        let cid = std.ffi.CStr.from_str(id) ?? c""
+        WinRtLights.set_color_all(cid, r, g, b)
+    }
+}
+
+/// Whether the LampArray `id` reports `ILampArray::IsEnabled == true`. False
+/// for an unknown id or any WinRT failure (never traps).
+pub fn wdl_enabled(id: str) -> bool needs { WinRtLights } {
+    if id.is_empty() { return false }
+    provide { std.mem.Arena } {
+        let cid = std.ffi.CStr.from_str(id) ?? c""
+        let rc = WinRtLights.is_enabled(cid)
+        rc == 1i32
+    }
+}
+
+/// Enables (`true`) or disables (`false`) Dynamic Lighting control for the
+/// LampArray `id` via `ILampArray::put_IsEnabled`. False for an empty id or
+/// any WinRT failure (never traps).
+pub fn wdl_set_enabled(id: str, enable: bool) -> bool needs { WinRtLights } {
+    if id.is_empty() { return false }
+    provide { std.mem.Arena } {
+        let cid = std.ffi.CStr.from_str(id) ?? c""
+        let ev: i32 = if enable { 1i32 } else { 0i32 }
+        WinRtLights.set_enabled(cid, ev) == 1i32
+    }
+}
+
+/// Renders a `Canvas` onto the LampArray `id`: the first
+/// `canvas.w * canvas.h` RGB triplets (clamped to the canvas buffer's triplets)
+/// are sent with `wdl_set_colors`, so lamp i receives canvas cell i in
+/// row-major order. Returns the number of lamps written or a negative result
+/// (empty canvas, unknown id, WinRT failure).
+pub fn wdl_set_canvas(id: str, canvas: Canvas) -> i32 needs { WinRtLights } {
+    let cells: u64 = if canvas.w > 0 && canvas.h > 0 {
+        canvas.w.to_u64() * canvas.h.to_u64()
+    } else {
+        0u64
+    }
+    let avail = canvas.rgb.len() / 3u64
+    let n = if cells < avail { cells } else { avail }
+    let take = n * 3u64
+    let rgb = canvas.rgb.slice(0, take)
+    wdl_set_colors(id, rgb)
+}

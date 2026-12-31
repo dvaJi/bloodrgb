@@ -1,0 +1,399 @@
+/// Tests for the macro binding store and bounded daemon loop (WS-N).
+/// Deterministic: MemFs for settings/bindings, synthetic InputEvents for matching,
+/// real Macro probes only for the tick tests with injected previous snapshots.
+namespace bloodrgb
+
+fn md_info(name: str, options_json: str) -> MacroInfo {
+    let opts = std.json.Value.parse(options_json) ?? std.json.Value.Null
+    MacroInfo { kind: "input", name: name.clone(), options: opts }
+}
+
+/// Foreground App Match metadata whose AppName is `app`, matching any foreground
+/// containing it (case-insensitive, default MatchType/MatchTarget).
+fn md_fg_info(app: str) -> MacroInfo {
+    let opts_json: str = r#"[{"property":"AppName","type":"textfield","default":"#
+    opts_json.push(std.json.encode<str>(app))
+    opts_json.push(r#"}]"#)
+    md_info("Foreground App Match", opts_json)
+}
+
+test "macro daemon bindings round-trip through MemFs JSON" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/macros.json"
+        let b = MacroBindings {}
+        assert binding_count(b) == 0u64
+        upsert_binding(mut b, "System Idle", "testdata/macroscripts/actions/Activate Next Effect.js")
+        upsert_binding(mut b, "Application Started.js", "testdata/macroscripts/actions/Activate Effect.js")
+        assert binding_count(b) == 2u64
+        assert b.bindings[0].input == "System Idle"
+        assert b.bindings[0].action == "testdata/macroscripts/actions/Activate Next Effect.js"
+        assert b.bindings[0].enabled
+        assert b.bindings[1].input == "Application Started.js"
+        assert b.bindings[1].action == "testdata/macroscripts/actions/Activate Effect.js"
+
+        // Upserting the same input + action replaces in place, even when the input
+        // is spelled as a full path (same normalized input key).
+        upsert_binding(mut b, r"C:\SignalRGB\Macroscripts\Inputs\System Idle.js", "testdata/macroscripts/actions/Activate Next Effect.js")
+        assert binding_count(b) == 2u64
+        assert b.bindings[0].input == r"C:\SignalRGB\Macroscripts\Inputs\System Idle.js"
+        // Same input with a different action appends a second binding.
+        upsert_binding(mut b, "System Idle", "testdata/macroscripts/actions/Activate Effect.js")
+        assert binding_count(b) == 3u64
+        assert b.bindings[2].input == "System Idle"
+        assert b.bindings[2].action == "testdata/macroscripts/actions/Activate Effect.js"
+
+        save_bindings_at(path, b)
+        let loaded = load_bindings_at(path)
+        assert binding_count(loaded) == 3u64
+        assert loaded.bindings[0].input == r"C:\SignalRGB\Macroscripts\Inputs\System Idle.js"
+        assert loaded.bindings[0].action == "testdata/macroscripts/actions/Activate Next Effect.js"
+        assert loaded.bindings[1].enabled
+        assert loaded.bindings[1].input == "Application Started.js"
+        assert loaded.bindings[2].input == "System Idle"
+        assert loaded.bindings[2].action == "testdata/macroscripts/actions/Activate Effect.js"
+
+        // remove_binding removes every binding for the input (name, basename or path).
+        assert remove_binding(mut loaded, "System Idle.js")
+        assert binding_count(loaded) == 1u64
+        assert loaded.bindings[0].input == "Application Started.js"
+        assert !remove_binding(mut loaded, "System Idle")
+        assert binding_count(loaded) == 1u64
+        // Removing by full path also matches the remaining Application Started entry.
+        assert remove_binding(mut loaded, r"C:\SignalRGB\Macroscripts\Inputs\Application Started.js")
+        assert binding_count(loaded) == 0u64
+        assert !remove_binding(mut loaded, "")
+
+        // Disabled flag survives a round-trip.
+        let off = MacroBindings { bindings: [MacroBinding { input: "Key Pressed", action: "a.js", enabled: false }] }
+        save_bindings_at("/cfg/off.json", off)
+        let off_loaded = load_bindings_at("/cfg/off.json")
+        assert binding_count(off_loaded) == 1u64
+        assert !off_loaded.bindings[0].enabled
+        assert off_loaded.bindings[0].input == "Key Pressed"
+
+        // Missing, empty, malformed and wrong-shape files all yield an empty store.
+        assert binding_count(load_bindings_at("/cfg/missing.json")) == 0u64
+        std.sys.write_text("/cfg/empty.json", "") ?? ()
+        assert binding_count(load_bindings_at("/cfg/empty.json")) == 0u64
+        std.sys.write_text("/cfg/bad.json", "{not json") ?? ()
+        assert binding_count(load_bindings_at("/cfg/bad.json")) == 0u64
+        std.sys.write_text("/cfg/wrong.json", "{\"bindings\":42}") ?? ()
+        assert binding_count(load_bindings_at("/cfg/wrong.json")) == 0u64
+        let empty: MacroBindings = std.json.decode<MacroBindings>("{}") ?? MacroBindings {}
+        assert binding_count(empty) == 0u64
+    }
+}
+
+test "macro daemon binding_matches_event matches names, paths and rejects disabled" {
+    let by_name = MacroBinding { input: "System Idle" }
+    assert binding_matches_event(by_name, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+    assert binding_matches_event(by_name, InputEvent { kind: .IdleReturn, idle_ms: 1200u64 })
+    assert !binding_matches_event(by_name, InputEvent { kind: .KeyDown, key: 65i32 })
+
+    let by_file = MacroBinding { input: "System Idle.js" }
+    assert binding_matches_event(by_file, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+    let by_path = MacroBinding { input: r"C:\SignalRGB\Macroscripts\Inputs\System Idle.js" }
+    assert binding_matches_event(by_path, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+    assert !binding_matches_event(by_path, InputEvent { kind: .MouseDown, button: 0i32 })
+
+    let app = MacroBinding { input: "testdata/macroscripts/inputs/Application Started.js" }
+    assert binding_matches_event(app, InputEvent { kind: .AppStarted, name: "notepad.exe" })
+    assert binding_matches_event(app, InputEvent { kind: .AppStarted, name: "chrome.exe" })
+    assert !binding_matches_event(app, InputEvent { kind: .AppEnded, name: "notepad.exe" })
+
+    let key = MacroBinding { input: "Key Pressed" }
+    assert binding_matches_event(key, InputEvent { kind: .KeyDown, key: 65i32 })
+    assert binding_matches_event(key, InputEvent { kind: .KeyUp, key: 65i32 })
+    assert !binding_matches_event(key, InputEvent { kind: .MouseDown, button: 0i32 })
+
+    let mouse = MacroBinding { input: "Mouse Clicked.js" }
+    assert binding_matches_event(mouse, InputEvent { kind: .MouseDown, button: 1i32 })
+    assert binding_matches_event(mouse, InputEvent { kind: .MouseUp, button: 1i32 })
+    assert !binding_matches_event(mouse, InputEvent { kind: .KeyDown, key: 65i32 })
+
+    let fg = MacroBinding { input: "Foreground App Match" }
+    assert binding_matches_event(fg, InputEvent { kind: .ForegroundChanged, name: "notepad.exe" })
+    assert !binding_matches_event(fg, InputEvent { kind: .AppStarted, name: "notepad.exe" })
+
+    let lock = MacroBinding { input: "System Lock.js" }
+    assert binding_matches_event(lock, InputEvent { kind: .SessionLock })
+    assert binding_matches_event(lock, InputEvent { kind: .SessionUnlock })
+    assert !binding_matches_event(lock, InputEvent { kind: .KeyDown, key: 1i32 })
+
+    // Disabled and empty bindings never match.
+    let disabled = MacroBinding { input: "System Idle", action: "a.js", enabled: false }
+    assert !binding_matches_event(disabled, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+    let empty = MacroBinding {}
+    assert !binding_matches_event(empty, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+    assert !binding_matches_event(empty, InputEvent { kind: .ForegroundChanged, name: "x.exe" })
+}
+
+test "macro daemon find_input_info resolves names and path suffixes and gates options" {
+    provide { Macro } {
+        let infos = load_input_infos("testdata/macroscripts/inputs")
+        assert infos.len() == 2u64
+
+        let app: MacroInfo = match find_input_info("Application Started", infos) {
+            .Some(info) => info.clone(),
+            .None => MacroInfo {},
+        }
+        assert app.name == "Application Started"
+        let by_file: MacroInfo = match find_input_info("Application Started.js", infos) {
+            .Some(info) => info.clone(),
+            .None => MacroInfo {},
+        }
+        assert by_file.name == "Application Started"
+        let by_path: MacroInfo = match find_input_info(r"C:\SignalRGB\Macroscripts\Inputs\Application Started.js", infos) {
+            .Some(info) => info.clone(),
+            .None => MacroInfo {},
+        }
+        assert by_path.name == "Application Started"
+        assert by_path.file.ends_with("Application Started.js")
+        let idle: MacroInfo = match find_input_info("testdata/macroscripts/inputs/System Idle.js", infos) {
+            .Some(info) => info.clone(),
+            .None => MacroInfo {},
+        }
+        assert idle.name == "System Idle"
+        assert find_input_info("No Such Input", infos) is .None
+        assert find_input_info("", infos) is .None
+        assert find_input_info("Application Ended", infos) is .None
+
+        let binding = MacroBinding { input: "Application Started", action: "testdata/macroscripts/actions/Activate Effect.js" }
+        assert binding_matches(binding, app, InputEvent { kind: .AppStarted, name: "notepad.exe" })
+        assert binding_matches(binding, app, InputEvent { kind: .AppStarted, name: "NOTEPAD.EXE" })
+        assert !binding_matches(binding, app, InputEvent { kind: .AppStarted, name: "chrome.exe" })
+        assert !binding_matches(binding, app, InputEvent { kind: .AppEnded, name: "notepad.exe" })
+        let disabled = MacroBinding { input: "Application Started", action: "testdata/macroscripts/actions/Activate Effect.js", enabled: false }
+        assert !binding_matches(disabled, app, InputEvent { kind: .AppStarted, name: "notepad.exe" })
+
+        // System Idle defaults: IdleMinutes = 5, TriggerOnReturn = false.
+        let idle_binding = MacroBinding { input: "System Idle", action: "testdata/macroscripts/actions/Activate Effect.js" }
+        assert binding_matches(idle_binding, idle, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+        assert !binding_matches(idle_binding, idle, InputEvent { kind: .IdleThreshold, idle_ms: 200000u64 })
+        assert !binding_matches(idle_binding, idle, InputEvent { kind: .IdleReturn, idle_ms: 10u64 })
+        assert !binding_matches(idle_binding, idle, InputEvent { kind: .KeyDown, key: 65i32 })
+    }
+}
+
+test "macro daemon apply_events runs bound actions against testdata metadata" {
+    provide { Macro } {
+        let infos = load_input_infos("testdata/macroscripts/inputs")
+
+        // Application Started default TargetEXE=notepad.exe -> Activate Effect -> "rainbow".
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Application Started", action: "testdata/macroscripts/actions/Activate Effect.js" },
+        ] }
+        let st = ActionState { effect: "wave" }
+        let evs: Vec<InputEvent> = [InputEvent { kind: .AppStarted, name: "notepad.exe" }]
+        let routes = apply_events(bindings, infos, evs, mut st)
+        assert routes.len() == 1u64
+        assert st.effect == "rainbow"
+        assert st.last_route.contains("ApplyEffect")
+
+        // Non-matching name (default option targets notepad.exe) runs nothing.
+        let st2 = ActionState { effect: "wave" }
+        let miss: Vec<InputEvent> = [InputEvent { kind: .AppStarted, name: "chrome.exe" }]
+        let none = apply_events(bindings, infos, miss, mut st2)
+        assert none.len() == 0u64
+        assert st2.effect == "wave"
+        assert st2.last_route == ""
+
+        // Two bindings on the same event both run, in binding order.
+        let two = MacroBindings { bindings: [
+            MacroBinding { input: "Application Started", action: "testdata/macroscripts/actions/Activate Next Effect.js" },
+            MacroBinding { input: "Application Started", action: "testdata/macroscripts/actions/Play Pause Canvas.js" },
+        ] }
+        let st3 = ActionState { effect: "rainbow" }
+        let evs3: Vec<InputEvent> = [InputEvent { kind: .AppStarted, name: "notepad.exe" }]
+        let routes3 = apply_events(two, infos, evs3, mut st3)
+        assert routes3.len() == 2u64
+        assert st3.effect == "wave"
+        assert st3.paused
+        assert st3.last_route.contains("PauseCanvas")
+
+        // Disabled binding is ignored even when the event matches its input.
+        let off = MacroBindings { bindings: [
+            MacroBinding { input: "Application Started", action: "testdata/macroscripts/actions/Activate Next Effect.js", enabled: false },
+        ] }
+        let st4 = ActionState { effect: "rainbow" }
+        let evs4: Vec<InputEvent> = [InputEvent { kind: .AppStarted, name: "notepad.exe" }]
+        let routes4 = apply_events(off, infos, evs4, mut st4)
+        assert routes4.len() == 0u64
+        assert st4.effect == "rainbow"
+        assert st4.last_route == ""
+    }
+}
+
+test "macro daemon apply_events dedupes duplicate events and falls back without infos" {
+    provide { Macro } {
+        let infos = load_input_infos("testdata/macroscripts/inputs")
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Application Started", action: "testdata/macroscripts/actions/Activate Next Effect.js" },
+        ] }
+        // Two identical events run the action once: one NextEffect -> "wave", not two.
+        let dup_events: Vec<InputEvent> = [
+            InputEvent { kind: .AppStarted, name: "notepad.exe" },
+            InputEvent { kind: .AppStarted, name: "notepad.exe" },
+        ]
+        let st = ActionState { effect: "rainbow" }
+        let routes = apply_events(bindings, infos, dup_events, mut st)
+        assert routes.len() == 1u64
+        assert st.effect == "wave"
+
+        // Two bindings (same input, different spelling) pointing at the same action
+        // on one event still run that action once.
+        let doubled = MacroBindings { bindings: [
+            MacroBinding { input: "Application Started", action: "testdata/macroscripts/actions/Activate Next Effect.js" },
+            MacroBinding { input: "Application Started.js", action: "testdata/macroscripts/actions/Activate Next Effect.js" },
+        ] }
+        let st_dup = ActionState { effect: "rainbow" }
+        let once: Vec<InputEvent> = [InputEvent { kind: .AppStarted, name: "notepad.exe" }]
+        let routes_dup = apply_events(doubled, infos, once, mut st_dup)
+        assert routes_dup.len() == 1u64
+        assert st_dup.effect == "wave"
+
+        // Without Input metadata, matching falls back to the script name's event kind.
+        let empty_infos: Vec<MacroInfo> = []
+        let key_bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Key Pressed.js", action: "testdata/macroscripts/actions/Activate Next Effect.js" },
+        ] }
+        let st_key = ActionState { effect: "rainbow" }
+        let key_evs: Vec<InputEvent> = [InputEvent { kind: .KeyDown, key: 65i32 }]
+        let key_routes = apply_events(key_bindings, empty_infos, key_evs, mut st_key)
+        assert key_routes.len() == 1u64
+        assert st_key.effect == "wave"
+        let st_key2 = ActionState { effect: "rainbow" }
+        let mouse_evs: Vec<InputEvent> = [InputEvent { kind: .MouseDown, button: 0i32 }]
+        let no_match = apply_events(key_bindings, empty_infos, mouse_evs, mut st_key2)
+        assert no_match.len() == 0u64
+        assert st_key2.effect == "rainbow"
+
+        // Unknown input name never matches, with or without infos.
+        let unknown = MacroBindings { bindings: [
+            MacroBinding { input: "No Such Input", action: "testdata/macroscripts/actions/Activate Next Effect.js" },
+        ] }
+        let st_u = ActionState { effect: "rainbow" }
+        let evs_u: Vec<InputEvent> = [InputEvent { kind: .KeyDown, key: 65i32 }]
+        let u_routes = apply_events(unknown, infos, evs_u, mut st_u)
+        assert u_routes.len() == 0u64
+        assert st_u.effect == "rainbow"
+        let st_u2 = ActionState { effect: "rainbow" }
+        let evs_u2: Vec<InputEvent> = [InputEvent { kind: .KeyDown, key: 65i32 }]
+        let u_routes2 = apply_events(unknown, empty_infos, evs_u2, mut st_u2)
+        assert u_routes2.len() == 0u64
+    }
+}
+
+test "macro daemon daemon_tick fires a ForegroundChanged binding from an injected snapshot" {
+    provide { Macro, Sys } {
+        let fg = foreground_process()
+        assert fg.len() > 0u64
+        // Match any foreground exe rather than the exact current name, so a focus
+        // change between the probe and the tick cannot make the test flaky.
+        let app = if std.text.ascii_lower_str(fg.clone()).ends_with(".exe") { ".exe" } else { fg.clone() }
+        let infos: Vec<MacroInfo> = [md_fg_info(app)]
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Foreground App Match", action: "testdata/macroscripts/actions/Activate Next Effect.js" },
+        ] }
+        let d = DaemonState {
+            input: InputState {
+                prev: InputSnapshot {
+                    foreground: "__ws_n_no_such_window__.exe",
+                    idle_ms: 0u64,
+                    keys_down: [],
+                    buttons_down: [],
+                    process_names: [],
+                },
+                locked: false,
+                idle_threshold_ms: DEFAULT_IDLE_THRESHOLD_MS,
+            },
+            action: ActionState { effect: "rainbow" },
+        }
+        let routes = daemon_tick(mut d, bindings, infos, DEFAULT_IDLE_THRESHOLD_MS)
+        assert d.ticks == 1u64
+        assert d.events_seen >= 1u64
+        assert d.actions_run == 1u64
+        assert routes.len() == 1u64
+        assert d.action.effect == "wave"
+        assert d.action.last_route.contains("NextEffect")
+        assert d.input.prev.foreground.len() > 0u64
+        assert d.input.idle_threshold_ms == DEFAULT_IDLE_THRESHOLD_MS
+
+        // A second tick keeps counting; only the injected foreground change is new
+        // on tick one, so tick two does not re-run the action.
+        let routes2 = daemon_tick(mut d, bindings, infos, 0u64)
+        assert d.ticks == 2u64
+        assert d.actions_run == 1u64
+        assert routes2.len() == 0u64
+
+        // A disabled binding leaves events counted but runs no action.
+        let off_bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Foreground App Match", action: "testdata/macroscripts/actions/Activate Next Effect.js", enabled: false },
+        ] }
+        let d2 = DaemonState {
+            input: InputState { prev: InputSnapshot { foreground: "__ws_n_no_such_window__.exe" } },
+            action: ActionState { effect: "rainbow" },
+        }
+        let off_routes = daemon_tick(mut d2, off_bindings, infos, DEFAULT_IDLE_THRESHOLD_MS)
+        assert d2.ticks == 1u64
+        assert d2.events_seen >= 1u64
+        assert d2.actions_run == 0u64
+        assert off_routes.len() == 0u64
+        assert d2.action.effect == "rainbow"
+    }
+}
+
+test "macro daemon persist_effect_if_changed updates settings only on change" {
+    provide { std.sys.MemFs } {
+        let cfg = "/cfg/settings.json"
+        save_settings_at(cfg, Settings { effect: "rainbow", playlist: "mix" })
+        let same = ActionState { effect: "rainbow" }
+        assert !persist_effect_if_changed(cfg, same, "rainbow")
+        let changed = ActionState { effect: "wave" }
+        assert persist_effect_if_changed(cfg, changed, "rainbow")
+        let got = load_settings_at(cfg)
+        assert got.effect == "wave"
+        assert got.playlist == "mix"
+        assert !persist_effect_if_changed(cfg, changed, "wave")
+        let next = ActionState { effect: "solid:#123456" }
+        assert persist_effect_if_changed(cfg, next, "wave")
+        let got2 = load_settings_at(cfg)
+        assert got2.effect == "solid:#123456"
+        assert got2.playlist == "mix"
+
+        // Missing settings file: a changed effect creates the file with defaults plus the effect.
+        let fresh = ActionState { effect: "breathing:#ff0000" }
+        assert persist_effect_if_changed("/newdir/settings.json", fresh, "rainbow")
+        let got3 = load_settings_at("/newdir/settings.json")
+        assert got3.effect == "breathing:#ff0000"
+        assert got3.playlist == ""
+    }
+}
+
+test "macro daemon run_daemon runs a bounded tick loop with MemFs paths" {
+    provide { Macro, Sys, OsEvents, std.sys.MemFs, std.sys.Clock.Live } {
+        let b = MacroBindings {}
+        upsert_binding(mut b, "No Such Input", "testdata/macroscripts/actions/Activate Next Effect.js")
+        save_bindings_at("/cfg/macros.json", b)
+
+        let d = run_daemon(2u64, 0i32, "/cfg/macros.json", "testdata/macroscripts/inputs", "/cfg/settings.json")
+        assert d.ticks == 2u64
+        assert d.actions_run == 0u64
+        assert d.events_seen >= 0u64
+        assert d.action.effect == "rainbow"
+        assert d.input.idle_threshold_ms == DEFAULT_IDLE_THRESHOLD_MS
+        assert !(std.sys.Fs.exists("/cfg/settings.json") ?? false)
+
+
+        // interval_ms > 0 sleeps between ticks only (2 ticks -> one 1ms sleep).
+        let d2 = run_daemon(2u64, 1i32, "/cfg/macros.json", "testdata/macroscripts/inputs", "/cfg/settings.json")
+        assert d2.ticks == 2u64
+        assert d2.actions_run == 0u64
+
+        // Missing bindings file and empty inputs directory still tick safely.
+        let d3 = run_daemon(1u64, 0i32, "/cfg/missing.json", "testdata/macroscripts/does_not_exist", "/cfg/settings.json")
+        assert d3.ticks == 1u64
+        assert d3.actions_run == 0u64
+        assert binding_count(load_bindings_at("/cfg/missing.json")) == 0u64
+    }
+}

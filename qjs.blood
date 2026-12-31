@@ -1,0 +1,255 @@
+/// QuickJS host shim bindings (SignalRGB JS plugin runtime).
+namespace bloodrgb
+
+extern service Qjs {
+    fn new_host() -> i64 = "rjs_new"
+    fn free_host(h: i64) = "rjs_free"
+    fn load(h: i64, file: std.ffi.CStr, source: [u8]) -> i32 = "rjs_load"
+    fn error(h: i64, mut out: [u8]) -> i32 = "rjs_error"
+    fn describe(h: i64, mut out: [u8]) -> i32 = "rjs_describe"
+    fn call(h: i64, fn_name: std.ffi.CStr, mut out: [u8]) -> i32 = "rjs_call"
+    fn scan_bus(h: i64, mut out: [u8]) -> i32 = "rjs_scan_bus_json"
+    fn bus_bind(h: i64, addr: i32) -> i32 = "rjs_bus_bind"
+    fn bus_set_gpu(h: i64, gpu_index: i32, port_id: i32) -> i32 = "rjs_bus_set_gpu"
+    fn bus_state(h: i64, mut out: [u8]) -> i32 = "rjs_bus_state_json"
+    fn validate(h: i64, iface: i32, usage: i32, usage_page: i32) -> i32 = "rjs_validate"
+    fn set_param(h: i64, name: std.ffi.CStr, json_literal: std.ffi.CStr) = "rjs_set_param"
+    fn set_canvas(h: i64, rgb: [u8], w: i32, hgt: i32) = "rjs_set_canvas"
+    fn bind_device(h: i64, path: std.ffi.CStr, vid: i32, pid: i32) -> i32 = "rjs_bind_device"
+    fn bind_rawusb(h: i64, path: std.ffi.CStr) -> i32 = "rjs_bind_rawusb"
+    fn bind_both(h: i64, hid_path: std.ffi.CStr, raw_path: std.ffi.CStr, vid: i32, pid: i32) -> i32 = "rjs_bind_both"
+    fn unbind_device(h: i64) = "rjs_unbind_device"
+    fn write_count(h: i64) -> u64 = "rjs_write_count"
+    fn read_count(h: i64) -> u64 = "rjs_read_count"
+    fn has_device(h: i64) -> i32 = "rjs_has_device"
+    fn apply_defaults(h: i64) -> i32 = "rjs_apply_defaults"
+    fn battery_level(h: i64) -> i32 = "rjs_battery_level"
+    fn battery_state(h: i64) -> i32 = "rjs_battery_state"
+    fn service_setup(h: i64) -> i32 = "rjs_service_setup"
+    fn service_force_discover(h: i64, ip: std.ffi.CStr) -> i32 = "rjs_service_force_discover"
+    fn service_controllers(h: i64, mut out: [u8]) -> i32 = "rjs_service_controllers_json"
+    fn set_controller(h: i64, json: std.ffi.CStr) -> i32 = "rjs_set_controller_json"
+    fn udp_count(h: i64) -> u64 = "rjs_udp_count"
+    fn serial_choose(h: i64, ports_json: std.ffi.CStr, mut out: [u8]) -> i32 = "rjs_serial_choose"
+    fn serial_set_ports_json(h: i64, json: std.ffi.CStr) -> i32 = "rjs_serial_set_ports_json"
+    fn serial_state(h: i64, mut out: [u8]) -> i32 = "rjs_serial_state_json"
+}
+
+pub fn qjs_load_module(h: i64, path: str, source: str) -> i32 needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? c""
+        Qjs.load(h, cpath, source)
+    }
+}
+
+pub fn qjs_error_text(h: i64) -> str needs { Qjs } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = Qjs.error(h, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+pub fn qjs_describe_json(h: i64) -> str needs { Qjs } {
+    let buf = Vec.filled<u8>(65536, 0)
+    let n = Qjs.describe(h, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+pub fn qjs_call_json(h: i64, name: str) -> str needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c""
+        let buf = Vec.filled<u8>(32768, 0)
+        let n = Qjs.call(h, cname, mut buf)
+        if n <= 0 { return "" }
+        std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+    }
+}
+
+/// Calls the loaded plugin's exported `Scan(bus)` with the JS `bus` global and
+/// returns the JSON text of the returned value (64 KiB buffer); "" when the
+/// export is missing/not a function, the call threw, or serialization failed.
+pub fn qjs_scan_bus_json(h: i64) -> str needs { Qjs } {
+    let buf = Vec.filled<u8>(65536, 0)
+    let n = Qjs.scan_bus(h, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Binds the host's JS `bus` to `addr`: `GetAddress()` returns `addr` and
+/// `Type()` returns "Fixed". `addr <= 0` unbinds (`GetAddress()` 0, `Type()`
+/// "Free"). Returns 0 on success, negative when the host/bridge is missing.
+pub fn qjs_bus_bind(h: i64, addr: i32) -> i32 needs { Qjs } {
+    Qjs.bus_bind(h, addr)
+}
+
+/// Switches the host's JS `bus` global into an NVIDIA GPU FreeAddressBus mode
+/// (`IsGpuBus()`/`IsNvidiaBus()` true, PCI identity from NVAPI, transactions
+/// routed through the GPU communication port). `gpu_index < 0` clears GPU mode
+/// back to the PawnIO system bus. `port_id >= 0` sets an explicit portId
+/// (`bIsPortIdSet = 1`), `-1` uses the default port 1, `-2`
+/// leaves the port unset (0/0). Returns 0 on success or a negative status when
+/// NVAPI/the GPU is unavailable or out of range.
+pub fn qjs_bus_set_gpu(h: i64, gpu_index: i32, port_id: i32) -> i32 needs { Qjs } {
+    Qjs.bus_set_gpu(h, gpu_index, port_id)
+}
+
+/// JSON snapshot of the host's JS bus state:
+/// `{bound,address,kind,available,lockDepth,calls,logs}` ("" on failure).
+pub fn qjs_bus_state_json(h: i64) -> str needs { Qjs } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = Qjs.bus_state(h, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+pub fn qjs_validate(h: i64, iface: i32, usage: i32, usage_page: i32) -> i32 needs { Qjs } {
+    Qjs.validate(h, iface, usage, usage_page)
+}
+
+pub fn qjs_bind(h: i64, path: str, vid: i32, pid: i32) -> i32 needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? c""
+        Qjs.bind_device(h, cpath, vid, pid)
+    }
+}
+
+/// Binds the host to a raw-USB (WinUSB) device interface path; returns 0 on
+/// success, negative when the path is empty or the device cannot be opened.
+/// The HID handle (if any) is kept: the two handles are independent, so a
+/// hybrid HID write + WinUSB control/bulk binding is possible.
+pub fn qjs_bind_rawusb(h: i64, path: str) -> i32 needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? c""
+        Qjs.bind_rawusb(h, cpath)
+    }
+}
+
+/// Binds both independent handles of one host in a single call: `hid_path` for
+/// device.write/send_report/read (empty skips it, failed hid_open returns -2),
+/// `raw_path` for device.control_transfer/bulk_transfer (empty skips it, failed
+/// rusb_open returns -3 and closes any HID just opened). Both empty returns 0
+/// (simulated dual host); 0 also when all requested opens succeed. Earlier
+/// handles are closed first and `vid`/`pid` are stored.
+pub fn qjs_bind_both(h: i64, hid_path: str, raw_path: str, vid: i32, pid: i32) -> i32 needs { Qjs } {
+    provide { std.mem.Arena } {
+        let chid = std.ffi.CStr.from_str(hid_path) ?? c""
+        let craw = std.ffi.CStr.from_str(raw_path) ?? c""
+        Qjs.bind_both(h, chid, craw, vid, pid)
+    }
+}
+
+pub fn qjs_unbind(h: i64) needs { Qjs } {
+    Qjs.unbind_device(h)
+}
+
+pub fn qjs_set_canvas(h: i64, rgb: [u8], w: i32, hgt: i32) needs { Qjs } {
+    Qjs.set_canvas(h, rgb, w, hgt)
+}
+
+pub fn qjs_defaults(h: i64) -> i32 needs { Qjs } {
+    Qjs.apply_defaults(h)
+}
+
+pub fn qjs_set_param_json(h: i64, name: str, literal: str) needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c""
+        let clit = std.ffi.CStr.from_str(literal) ?? c""
+        Qjs.set_param(h, cname, clit)
+    }
+}
+
+/// Evaluates a loaded plugin's `ConflictingProcesses()` export; empty when absent.
+pub fn plugin_conflicts(h: i64) -> Vec<str> needs { Qjs } {
+    let out = qjs_call_json(h, "ConflictingProcesses")
+    if out.is_empty() { return [] }
+    std.json.decode<Vec<str>>(out) ?? []
+}
+
+/// Loads a JS plugin into a fresh host and returns its conflicting process names.
+pub fn js_plugin_conflicts(path: str) -> Vec<str> needs { Qjs, std.sys.Fs } {
+    let src = read_exact_bytes(path)
+    if src.len() == 0u64 { return [] }
+    let h = Qjs.new_host()
+    if h == 0 { return [] }
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    let out: Vec<str> = if rc == 0 { plugin_conflicts(h) } else { [] }
+    Qjs.free_host(h)
+    out
+}
+
+/// Instantiates the loaded plugin's `DiscoveryService` on a fresh object and
+/// installs it as the global `discovery`; 1 when created, 0 when the plugin has
+/// no DiscoveryService export, negative on error (see `qjs_error_text`).
+pub fn qjs_service_setup(h: i64) -> i32 needs { Qjs } {
+    Qjs.service_setup(h)
+}
+
+/// Calls `discovery.forceDiscover(ip)` on the instance from `qjs_service_setup`:
+/// 0 on success, negative on missing discovery / thrown probe (see `qjs_error_text`).
+pub fn qjs_service_force_discover(h: i64, ip: str) -> i32 needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cip = std.ffi.CStr.from_str(ip) ?? c""
+        Qjs.service_force_discover(h, cip)
+    }
+}
+
+/// JSON array of the plugin's registered controllers (`service.controllers`),
+/// empty string when the host cannot serialize it.
+pub fn qjs_service_controllers_json(h: i64) -> str needs { Qjs } {
+    let buf = Vec.filled<u8>(65536, 0)
+    let n = Qjs.service_controllers(h, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Parses `json` and assigns it as the global `controller` used by network
+/// service plugins; 0 on success, negative on invalid JSON.
+pub fn qjs_set_controller_json(h: i64, json: str) -> i32 needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cj = std.ffi.CStr.from_str(json) ?? c""
+        Qjs.set_controller(h, cj)
+    }
+}
+
+/// Successful `udp.send` calls made through this host so far.
+pub fn qjs_udp_count(h: i64) -> u64 needs { Qjs } {
+    Qjs.udp_count(h)
+}
+
+/// Runs the `@SignalRGB/serial` VID/PID port picker against a synthetic JSON
+/// array of port-info objects (`{portName, vendorId, productId}`) using the
+/// loaded plugin's exported `VendorId()`/`ProductId()`. Returns the chosen
+/// `portName` (the matched port, else the first port fallback, `""` when the
+/// array is empty) or `""` on error (see `qjs_error_text`).
+pub fn qjs_serial_choose(h: i64, ports_json: str) -> str needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cj = std.ffi.CStr.from_str(ports_json) ?? c""
+        let buf = Vec.filled<u8>(1024, 0)
+        let n = Qjs.serial_choose(h, cj, mut buf)
+        if n <= 0 { return "" }
+        std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+    }
+}
+
+/// Test hook: installs a synthetic port-info array (JSON) as the serial
+/// module's port list, overriding real COM enumeration for
+/// `availablePorts()`/`connect()`/`getDeviceInfo()`. `""` or `"null"` clears
+/// the override back to real enumeration; `"[]"` means zero ports.
+/// Returns 0 on success, negative on invalid JSON or a non-array.
+pub fn qjs_serial_set_ports_json(h: i64, json: str) -> i32 needs { Qjs } {
+    provide { std.mem.Arena } {
+        let cj = std.ffi.CStr.from_str(json) ?? c""
+        Qjs.serial_set_ports_json(h, cj)
+    }
+}
+
+/// JSON snapshot of the host serial state:
+/// `{connected, port, requested, picked, override}` (`requested` = port the
+/// last `connect()` tried to open, `picked` = last VID/PID auto-pick).
+pub fn qjs_serial_state_json(h: i64) -> str needs { Qjs } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = Qjs.serial_state(h, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}

@@ -1,0 +1,662 @@
+/// Tests for the SignalRGB-compatible MCP server: catalog/schema construction,
+/// pure tool formatting helpers, and an in-memory Streamable HTTP exchange test.
+namespace bloodrgb
+
+/// String field of a JSON object document node, or "" when missing or not a string.
+priv fn doc_obj_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+test "mcp catalog exposes seven tools including sensors and presets" {
+    let cat = build_catalog()?
+    let tools = cat.tools()
+    assert tools.len() == 7u64
+    let seen_devices = false
+    let seen_plugins = false
+    let seen_effect = false
+    let seen_app = false
+    let seen_read = false
+    let seen_sensors = false
+    let seen_presets = false
+    let plugins_schema_has_dir = false
+    let effect_schema_has_spec = false
+    let read_schema_has_path = false
+    for i in 0..tools.len() {
+        let name = tools[i].name.clone()
+        if name == "devices" { seen_devices = true }
+        else if name == "plugins" {
+            seen_plugins = true
+            let schema = tools[i].input_schema.as_str().to_owned()
+            if schema.contains("\"dir\"") { plugins_schema_has_dir = true }
+        } else if name == "effect" {
+            seen_effect = true
+            let schema = tools[i].input_schema.as_str().to_owned()
+            if schema.contains("\"spec\"") { effect_schema_has_spec = true }
+        } else if name == "app" { seen_app = true }
+        else if name == "read" {
+            seen_read = true
+            let schema = tools[i].input_schema.as_str().to_owned()
+            if schema.contains("\"path\"") { read_schema_has_path = true }
+        } else if name == "sensors" { seen_sensors = true }
+        else if name == "presets" { seen_presets = true }
+    }
+    assert seen_devices && seen_plugins && seen_effect && seen_app && seen_read
+    assert seen_sensors && seen_presets
+    assert plugins_schema_has_dir && effect_schema_has_spec && read_schema_has_path
+}
+
+test "mcp json argument helper reads string arguments" {
+    match json_arg_str("{\"dir\":\"plugins\",\"count\":3}", "dir") {
+        .Some(v) => assert v == "plugins",
+        .None => assert false,
+    }
+    assert json_arg_str("{\"dir\":\"plugins\"}", "missing") is .None
+    assert json_arg_str("{\"dir\":42}", "dir") is .None
+    assert json_arg_str("not json", "dir") is .None
+}
+
+test "devices json formats hid devices" {
+    let devs: Vec<HidDevice> = [
+        HidDevice {
+            path: "hid:demo",
+            vendor_id: 1133u32,
+            product_id: 49301u32,
+            usage_page: 12u32,
+            usage: 1u32,
+            interface: 1,
+            product: "Demo Mouse",
+        },
+    ]
+    let json = devices_json(devs)
+    assert json.contains("\"path\":\"hid:demo\"")
+    assert json.contains("\"vendor_id\":1133")
+    assert json.contains("\"product_id\":49301")
+    assert json.contains("\"product\":\"Demo Mouse\"")
+    let .Ok(doc) = try std.json.Doc.parse(json) else { assert false; return }
+    let root = doc.root()
+    assert root.is_array() && root.len() == 1u64
+}
+
+test "plugins json formats plugin summaries" {
+    let info = PluginInfo {
+        name: "Demo Mouse",
+        vendor_ids: [4152u32],
+        product_ids: [1u32, 2u32],
+    }
+    let info2 = PluginInfo { name: "Native Fan" }
+    let entries: Vec<PluginEntry> = [
+        PluginEntry { path: "plugins/Demo.js", info, native: false },
+        PluginEntry { path: "plugins/Native.dll", info: info2, native: true },
+    ]
+    let json = plugins_json(entries)
+    assert json.contains("\"name\":\"Demo Mouse\"")
+    assert json.contains("\"path\":\"plugins/Demo.js\"")
+    assert json.contains("\"native\":false")
+    assert json.contains("\"name\":\"Native Fan\"")
+    assert json.contains("\"path\":\"plugins/Native.dll\"")
+    assert json.contains("\"native\":true")
+    let .Ok(doc) = try std.json.Doc.parse(json) else { assert false; return }
+    let root = doc.root()
+    assert root.is_array() && root.len() == 2u64
+}
+
+test "effect summary parses spec kind and colors" {
+    let j = effect_summary_json("solid:#ff8800")
+    assert j.contains("\"spec\":\"solid:#ff8800\"")
+    assert j.contains("\"kind\":\"solid\"")
+    assert j.contains("\"r\":255")
+    assert j.contains("\"g\":136")
+    assert j.contains("\"b\":0")
+    assert effect_kind_name(parse_effect("wave")) == "wave"
+    assert effect_kind_name(parse_effect("rainbow")) == "rainbow"
+    assert effect_kind_name(parse_effect("gradient:#000000:#ffffff")) == "gradient"
+    let g = effect_summary_json("gradient:#ff0000:#0000ff")
+    assert g.contains("\"kind\":\"gradient\"")
+    assert g.contains("\"r\":255") && g.contains("\"b\":0")
+    assert g.contains("\"r2\":0") && g.contains("\"b2\":255")
+    let b = effect_summary_json("breathing:#00ff00")
+    assert b.contains("\"kind\":\"breathing\"") && b.contains("\"g\":255")
+}
+
+test "read clamp bounds text without splitting utf8" {
+    assert clamp_read_text("abcdefghij", 4u64) == "abcd"
+    assert clamp_read_text("abcdefghij", 100u64) == "abcdefghij"
+    assert clamp_read_text("abcdefghij", 0u64) == ""
+    let uni = "éé"
+    assert uni.len() == 4u64
+    assert clamp_read_text(uni, 3u64) == "é"
+    assert clamp_read_text(uni, 2u64) == "é"
+    assert clamp_read_text(uni, 1u64) == ""
+}
+
+test "app state json reports version effect and counts" {
+    let j = app_state_json(APP_VERSION, "wave", 2u64, 3u64)
+    assert j.contains("\"version\":\"0.1.0\"")
+    assert j.contains("\"effect\":\"wave\"")
+    assert j.contains("\"device_count\":2")
+    assert j.contains("\"plugin_count\":3")
+}
+
+test "claude desktop config snippet points at the mcp url" {
+    assert server_url(16037u16) == "http://127.0.0.1:16037/mcp"
+    let cfg = claude_desktop_config_json(16037u16)
+    assert cfg == "{\"mcpServers\":{\"bloodrgb\":{\"url\":\"http://127.0.0.1:16037/mcp\"}}}"
+    assert claude_desktop_config_json(1234u16).contains("http://127.0.0.1:1234/mcp")
+    let .Ok(doc) = try std.json.Doc.parse(cfg) else { assert false; return }
+    let .Some(servers) = doc.root().get("mcpServers") else { assert false; return }
+    let .Some(entry) = servers.get("bloodrgb") else { assert false; return }
+    let .Some(url) = entry.get("url") else { assert false; return }
+    match url.as_str() {
+        .Some(u) => assert u == "http://127.0.0.1:16037/mcp",
+        .None => assert false,
+    }
+}
+
+test "mcp exchange serves initialize tools/list sensors presets and held GET sse" {
+    let srv = new_server()?
+    let state = std.sync.Shared.new_mutex<McpState>(McpState {
+        server: move srv,
+        effect: "rainbow",
+        plugin_dirs: [],
+        listen_streams: [],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        McpExchange(state),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.SystemStdio,
+        Hid,
+        Qjs,
+        Native,
+        Providers,
+    } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "/mcp-test-local")
+        let presets_path = std.path.join(config_dir(), "presets.json")
+        let pstore = empty_preset_store()
+        upsert_preset(mut pstore, "night", "solid:#001122")
+        save_presets_at(presets_path, pstore)
+
+        let srv = http.TestServer.new()?
+        let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodrgb-test\",\"version\":\"1.0\"}}}"
+        let init_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").host("127.0.0.1:16037").body_json(init_body)
+        let init_res = srv.call(init_req)
+        assert init_res.status == 200u16
+        let init_text = init_res.body_text() ?? ""
+        assert init_text.contains("\"protocolVersion\"")
+        assert init_text.contains("bloodrgb")
+        let sid: str = match init_res.header("Mcp-Session-Id") {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        assert sid.len() > 0u64
+
+        let note_body = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let note_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").header("Host", "127.0.0.1:16037").header("Mcp-Session-Id", sid).body_json(note_body)
+        let note_res = srv.call(note_req)
+        assert note_res.status == 202u16
+
+        let list_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+        let list_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").header("Host", "127.0.0.1:16037").header("Mcp-Session-Id", sid).body_json(list_body)
+        let list_res = srv.call(list_req)
+        assert list_res.status == 200u16
+        let list_text = list_res.body_text() ?? ""
+        assert list_text.contains("\"devices\"")
+        assert list_text.contains("\"plugins\"")
+        assert list_text.contains("\"effect\"")
+        assert list_text.contains("\"app\"")
+        assert list_text.contains("\"read\"")
+        assert list_text.contains("\"sensors\"")
+        assert list_text.contains("\"presets\"")
+
+        let call_body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"app\",\"arguments\":{}}}"
+        let call_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").header("Host", "127.0.0.1:16037").header("Mcp-Session-Id", sid).body_json(call_body)
+        let call_res = srv.call(call_req)
+        assert call_res.status == 200u16
+        let call_text = call_res.body_text() ?? ""
+        let .Ok(call_doc) = try std.json.Doc.parse(call_text) else { assert false; return }
+        let .Some(call_result) = call_doc.root().get("result") else { assert false; return }
+        let .Some(call_content) = call_result.get("content") else { assert false; return }
+        let .Some(call_first) = call_content.at(0) else { assert false; return }
+        let .Some(call_text_node) = call_first.get("text") else { assert false; return }
+        let .Some(app_json) = call_text_node.as_str() else { assert false; return }
+        assert app_json.contains("\"version\":\"0.1.0\"")
+        assert app_json.contains("\"effect\":\"rainbow\"")
+        assert app_json.contains("\"device_count\":")
+        assert app_json.contains("\"plugin_count\":0")
+
+        let sensors_body = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"sensors\",\"arguments\":{}}}"
+        let sensors_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").header("Host", "127.0.0.1:16037").header("Mcp-Session-Id", sid).body_json(sensors_body)
+        let sensors_res = srv.call(sensors_req)
+        assert sensors_res.status == 200u16
+        let .Ok(sensors_doc) = try std.json.Doc.parse(sensors_res.body_text() ?? "") else { assert false; return }
+        let .Some(sensors_result) = sensors_doc.root().get("result") else { assert false; return }
+        let .Some(sensors_content) = sensors_result.get("content") else { assert false; return }
+        let .Some(sensors_first) = sensors_content.at(0) else { assert false; return }
+        let .Some(sensors_text_node) = sensors_first.get("text") else { assert false; return }
+        let .Some(sensors_payload) = sensors_text_node.as_str() else { assert false; return }
+        assert sensors_payload.contains("\"gpu_names\":[")
+        assert sensors_payload.contains("\"temperatures\":[")
+        assert sensors_payload.contains("\"fan_rpms\":[")
+        assert sensors_payload.contains("\"motherboard\":{")
+
+        let presets_body = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"presets\",\"arguments\":{}}}"
+        let presets_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").header("Host", "127.0.0.1:16037").header("Mcp-Session-Id", sid).body_json(presets_body)
+        let presets_res = srv.call(presets_req)
+        assert presets_res.status == 200u16
+        let .Ok(presets_doc) = try std.json.Doc.parse(presets_res.body_text() ?? "") else { assert false; return }
+        let .Some(presets_result) = presets_doc.root().get("result") else { assert false; return }
+        let .Some(presets_content) = presets_result.get("content") else { assert false; return }
+        let .Some(presets_first) = presets_content.at(0) else { assert false; return }
+        let .Some(presets_text_node) = presets_first.get("text") else { assert false; return }
+        let .Some(presets_payload) = presets_text_node.as_str() else { assert false; return }
+        assert presets_payload.contains("\"name\":\"night\"")
+        assert presets_payload.contains("\"effect\":\"solid:#001122\"")
+
+        // GET /mcp opens a legacy listen stream; the sans-I/O server returns the SSE head and
+        // a stream id (live HTTP delivery holds it via Exchange.pull with keepalives and pushes).
+        let open_listen = std.sync.Shared.with_mutex<McpState, (u16, str, u64)>(state) { mut st =>
+            let status: u16 = 0u16
+            let ct: str = ""
+            let stream_id: u64 = 0u64
+            match try st.server.handle(mcp.http.Request {
+                method: .Get,
+                headers: [
+                    mcp.http.Header { name: "Accept", value: "text/event-stream" },
+                    mcp.http.Header { name: "Mcp-Session-Id", value: sid.clone() },
+                ],
+                body: [],
+            }, 1_000_000u64, .None) {
+                .Ok(out) => {
+                    status = out.response.status
+                    for h in out.response.headers {
+                        if std.text.eq_ignore_ascii_case(h.name.clone(), "Content-Type") {
+                            ct = h.value.clone()
+                        }
+                    }
+                    stream_id = out.stream_id ?? 0u64
+                    record_listen_stream(mut st, 0u64, stream_id, sid.clone())
+                }
+                .Err(_) => {}
+            }
+            (status, ct, stream_id)
+        }
+        assert open_listen.0 == 200u16
+        assert open_listen.1.contains("text/event-stream")
+        assert open_listen.2 > 0u64
+        std.sync.Shared.with_mutex<McpState, ()>(state) { mut st =>
+            assert st.listen_streams.len() == 1u64
+            assert st.server.stream_count() == 1u64
+            let ls = st.listen_streams.get_cloned(0u64) ?? ListenStream {
+                conn_raw: 0u64,
+                stream_id: 0u64,
+                session_id: "",
+                last_keepalive_ms: 0u64,
+            }
+            assert ls.session_id == sid
+            assert ls.stream_id == open_listen.2
+        }
+        // A client disconnect runs on_close, which finishes the server-side listen stream.
+        http.Exchange.on_close(http.RequestMeta {}, http.StreamCloseReason.PeerClosed)
+        std.sync.Shared.with_mutex<McpState, ()>(state) { mut st =>
+            assert st.listen_streams.len() == 0u64
+            assert st.server.stream_count() == 0u64
+        }
+
+        // GET without a session id stays a plain 405 response and records no listen stream.
+        let get_no_session = http.TestReq.get("/mcp").header("Accept", "text/event-stream").host("127.0.0.1:16037")
+        let no_session_res = srv.call(get_no_session)
+        assert no_session_res.status == 405u16
+        std.sync.Shared.with_mutex<McpState, ()>(state) { mut st =>
+            assert st.listen_streams.len() == 0u64
+        }
+    }
+}
+
+test "merge mcp config creates a fresh object for empty invalid or non-object input" {
+    let url = "http://127.0.0.1:16037/mcp"
+    let want = "{\"mcpServers\":{\"bloodrgb\":{\"url\":\"http://127.0.0.1:16037/mcp\"}}}"
+    assert merge_mcp_config("", url) == want
+    assert merge_mcp_config("   ", url) == want
+    assert merge_mcp_config("not json {", url) == want
+    assert merge_mcp_config("[]", url) == want
+    assert merge_mcp_config("null", url) == want
+    assert merge_mcp_config("42", url) == want
+    assert merge_mcp_config("", url) == merge_mcp_config("", url)
+}
+
+test "merge mcp config preserves other keys and other mcp servers entries" {
+    let url = "http://127.0.0.1:16037/mcp"
+    let existing = "{\"theme\":\"dark\",\"mcpServers\":{\"other\":{\"command\":\"npx\",\"args\":[\"a\"]}},\"n\":42,\"flag\":true}"
+    let merged = merge_mcp_config(existing, url)
+    let .Ok(doc) = try std.json.Doc.parse(merged) else { assert false; return }
+    let root = doc.root()
+    assert root.is_object()
+    assert doc_obj_str(root, "theme") == "dark"
+    match root.get("n") {
+        .Some(n) => assert n.as_i64() is .Some(42),
+        .None => assert false,
+    }
+    match root.get("flag") {
+        .Some(f) => match f.as_bool() {
+            .Some(b) => assert b,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let .Some(servers) = root.get("mcpServers") else { assert false; return }
+    assert servers.is_object()
+    let .Some(bloodrgb) = servers.get("bloodrgb") else { assert false; return }
+    assert doc_obj_str(bloodrgb, "url") == url
+    let .Some(other) = servers.get("other") else { assert false; return }
+    assert doc_obj_str(other, "command") == "npx"
+    let .Some(args) = other.get("args") else { assert false; return }
+    assert args.is_array() && args.len() == 1u64
+    let .Some(arg0) = args.at(0) else { assert false; return }
+    match arg0.as_str() {
+        .Some(s) => assert s == "a",
+        .None => assert false,
+    }
+}
+
+test "merge mcp config overwrites bloodrgb entry and stays idempotent" {
+    let url = "http://127.0.0.1:16037/mcp"
+    let existing = "{\"mcpServers\":{\"bloodrgb\":{\"url\":\"http://127.0.0.1:9999/old\",\"disabled\":true},\"keep\":{\"url\":\"http://keep\"}}}"
+    let merged = merge_mcp_config(existing, url)
+    let .Ok(doc) = try std.json.Doc.parse(merged) else { assert false; return }
+    let .Some(servers) = doc.root().get("mcpServers") else { assert false; return }
+    let .Some(bloodrgb) = servers.get("bloodrgb") else { assert false; return }
+    assert doc_obj_str(bloodrgb, "url") == url
+    assert bloodrgb.get("disabled") is .None
+    let .Some(keep) = servers.get("keep") else { assert false; return }
+    assert doc_obj_str(keep, "url") == "http://keep"
+    assert merge_mcp_config(merged, url) == merged
+
+    let dup = "{\"mcpServers\":{\"bloodrgb\":{\"url\":\"a\"},\"keep\":{\"url\":\"http://keep\"},\"bloodrgb\":{\"url\":\"b\"}}}"
+    let merged_dup = merge_mcp_config(dup, url)
+    let .Ok(dup_doc) = try std.json.Doc.parse(merged_dup) else { assert false; return }
+    let .Some(dup_servers) = dup_doc.root().get("mcpServers") else { assert false; return }
+    assert dup_servers.len() == 2u64
+    let .Some(dup_bloodrgb) = dup_servers.get("bloodrgb") else { assert false; return }
+    assert doc_obj_str(dup_bloodrgb, "url") == url
+    assert merge_mcp_config(merged_dup, url) == merged_dup
+}
+
+test "install mcp config creates parent dirs merges and is idempotent on MemFs" {
+    provide { std.sys.MemFs } {
+        let url = "http://127.0.0.1:16037/mcp"
+        let fresh_path = "/nested/claude/claude.json"
+        assert install_mcp_config(fresh_path, url)
+        let fresh = std.sys.Fs.read_text(fresh_path) ?? ""
+        assert fresh == "{\"mcpServers\":{\"bloodrgb\":{\"url\":\"http://127.0.0.1:16037/mcp\"}}}"
+        let .Ok(fresh_doc) = try std.json.Doc.parse(fresh) else { assert false; return }
+        let .Some(fresh_servers) = fresh_doc.root().get("mcpServers") else { assert false; return }
+        let .Some(fresh_entry) = fresh_servers.get("bloodrgb") else { assert false; return }
+        assert doc_obj_str(fresh_entry, "url") == url
+
+        std.sys.Fs.make_dir_all("/cfg") ?? ()
+        let existing_path = "/cfg/claude.json"
+        std.sys.write_text(
+            existing_path,
+            "{\"theme\":\"dark\",\"mcpServers\":{\"other\":{\"url\":\"http://other\"}}}",
+        ) ?? ()
+        assert install_mcp_config(existing_path, url)
+        let first = std.sys.Fs.read_text(existing_path) ?? ""
+        let .Ok(doc) = try std.json.Doc.parse(first) else { assert false; return }
+        assert doc_obj_str(doc.root(), "theme") == "dark"
+        let .Some(servers) = doc.root().get("mcpServers") else { assert false; return }
+        let .Some(entry) = servers.get("bloodrgb") else { assert false; return }
+        assert doc_obj_str(entry, "url") == url
+        let .Some(other) = servers.get("other") else { assert false; return }
+        assert doc_obj_str(other, "url") == "http://other"
+
+        assert install_mcp_config(existing_path, url)
+        let second = std.sys.Fs.read_text(existing_path) ?? ""
+        assert second == first
+
+        // A path whose parent component is a regular file cannot be written: returns false.
+        std.sys.write_text("/blocker", "x") ?? ()
+        assert !install_mcp_config("/blocker/claude.json", url)
+    }
+}
+
+test "sensors json reports provider fields and decodes through SensorsReport" {
+    provide { Providers } {
+        let j = sensors_json()
+        assert j.starts_with("{")
+        assert j.contains("\"gpu_names\":[")
+        assert j.contains("\"temperatures\":[")
+        assert j.contains("\"fan_rpms\":[")
+        assert j.contains("\"motherboard\":{")
+        let .Ok(doc) = try std.json.Doc.parse(j) else { assert false; return }
+        let root = doc.root()
+        assert root.is_object()
+        let .Some(gpus) = root.get("gpu_names") else { assert false; return }
+        assert gpus.is_array()
+        let .Some(temps) = root.get("temperatures") else { assert false; return }
+        assert temps.is_array()
+        let .Some(fans) = root.get("fan_rpms") else { assert false; return }
+        assert fans.is_array()
+        let .Some(mb) = root.get("motherboard") else { assert false; return }
+        assert mb.is_object()
+        assert mb.get("manufacturer").is_some()
+        assert mb.get("product").is_some()
+        let rep = std.json.decode<SensorsReport>(j)?
+        assert rep.gpu_names.len() == gpus.len()
+        assert rep.temperatures.len() == temps.len()
+        assert rep.fan_rpms.len() == fans.len()
+        assert rep.motherboard.manufacturer == doc_obj_str(mb, "manufacturer")
+        assert rep.motherboard.product == doc_obj_str(mb, "product")
+    }
+}
+
+test "presets json lists stored presets from path and config dir" {
+    provide { std.sys.MemFs } {
+        let path = "/presets-dir/presets.json"
+        assert presets_json_at(path) == "[]"
+        let store = empty_preset_store()
+        upsert_preset(mut store, "night", "solid:#001122")
+        upsert_preset(mut store, "party", "rainbow")
+        save_presets_at(path, store)
+        let j = presets_json_at(path)
+        let .Ok(doc) = try std.json.Doc.parse(j) else { assert false; return }
+        let root = doc.root()
+        assert root.is_array() && root.len() == 2u64
+        let .Some(first) = root.at(0) else { assert false; return }
+        assert doc_obj_str(first, "name") == "night"
+        assert doc_obj_str(first, "effect") == "solid:#001122"
+        let .Some(second) = root.at(1) else { assert false; return }
+        assert doc_obj_str(second, "name") == "party"
+        assert doc_obj_str(second, "effect") == "rainbow"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "/mcp-env")
+        let store = empty_preset_store()
+        upsert_preset(mut store, "night", "solid:#001122")
+        save_presets_at(std.path.join(config_dir(), "presets.json"), store)
+        let j = presets_json()
+        assert j.contains("\"name\":\"night\"")
+        assert j.contains("\"effect\":\"solid:#001122\"")
+    }
+}
+
+test "mcp notification encoding and keepalive helpers" {
+    let j = log_notification_json("effect", "wave")
+    let .Ok(doc) = try std.json.Doc.parse(j) else { assert false; return }
+    let root = doc.root()
+    assert doc_obj_str(root, "jsonrpc") == "2.0"
+    assert doc_obj_str(root, "method") == "notifications/message"
+    let .Some(params) = root.get("params") else { assert false; return }
+    assert doc_obj_str(params, "logger") == "bloodrgb"
+    assert doc_obj_str(params, "level") == "info"
+    let .Some(data) = params.get("data") else { assert false; return }
+    assert doc_obj_str(data, "event") == "effect"
+    assert doc_obj_str(data, "detail") == "wave"
+    let frame = format_sse_json_event(j)
+    assert frame.starts_with("event: message\ndata: ")
+    assert frame.ends_with("\n\n")
+    assert keepalive_due(0u64, 5000u64) == false
+    assert keepalive_due(1000u64, 15999u64) == false
+    assert keepalive_due(1000u64, 16000u64) == true
+    assert keepalive_due(1000u64, 20000u64) == true
+}
+
+test "mcp pull delivers queued notifications and waits when idle" {
+    let srv = new_server()?
+    let state = std.sync.Shared.new_mutex<McpState>(McpState {
+        server: move srv,
+        effect: "rainbow",
+        plugin_dirs: [],
+        listen_streams: [],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        McpExchange(state),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.SystemStdio,
+        Hid,
+        Qjs,
+        Native,
+        Providers,
+    } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "/mcp-pump-local")
+        let srv = http.TestServer.new()?
+        let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"pump-test\",\"version\":\"1.0\"}}}"
+        let init_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").host("127.0.0.1:16037").body_json(init_body)
+        let init_res = srv.call(init_req)
+        let sid: str = match init_res.header("Mcp-Session-Id") {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        let note_body = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let note_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").header("Host", "127.0.0.1:16037").header("Mcp-Session-Id", sid).body_json(note_body)
+        let _ = srv.call(note_req)
+        let open_listen = std.sync.Shared.with_mutex<McpState, u64>(state) { mut st =>
+            let stream_id: u64 = 0u64
+            match try st.server.handle(mcp.http.Request {
+                method: .Get,
+                headers: [
+                    mcp.http.Header { name: "Accept", value: "text/event-stream" },
+                    mcp.http.Header { name: "Mcp-Session-Id", value: sid.clone() },
+                ],
+                body: [],
+            }, 1_000_000u64, .None) {
+                .Ok(out) => {
+                    stream_id = out.stream_id ?? 0u64
+                    record_listen_stream(mut st, 4242u64, stream_id, sid.clone())
+                }
+                .Err(_) => {}
+            }
+            stream_id
+        }
+        assert open_listen > 0u64
+        let stream_id = open_listen
+        let call_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"effect\",\"arguments\":{\"spec\":\"solid:#112233\"}}}"
+        let call_req = http.TestReq.post("/mcp").header("Accept", "application/json, text/event-stream").header("Host", "127.0.0.1:16037").header("Mcp-Session-Id", sid).body_json(call_body)
+        let call_res = srv.call(call_req)
+        assert call_res.status == 200u16
+        std.sync.Shared.with_mutex<McpState, ()>(state) { mut st =>
+            assert st.notifications.len() == 1u64
+            assert st.listen_streams.len() == 1u64
+            let ls = st.listen_streams.get_cloned(0u64) ?? ListenStream { conn_raw: 0u64, stream_id: 0u64, session_id: "", last_keepalive_ms: 0u64 }
+            assert ls.stream_id == stream_id
+            assert ls.session_id == sid
+            let n0 = st.notifications.get_cloned(0u64) ?? McpNotification { session_id: "", json: "" }
+            assert n0.session_id == sid
+        }
+        let buf = std.bytes.Bytes.new()
+        let step = http.Exchange.pull(http.RequestMeta {}, http.FlightId.new(stream_id), mut buf)
+        assert step is .More
+        let text = buf.into_str_lossy()
+        assert text.starts_with("event: message\ndata: ")
+        assert text.contains("notifications/message")
+        assert text.contains("solid:#112233")
+        std.sync.Shared.with_mutex<McpState, ()>(state) {
+            mut st => {
+                assert st.notifications.len() == 0u64
+            }
+        }
+        let buf2 = std.bytes.Bytes.new()
+        let step2 = http.Exchange.pull(http.RequestMeta {}, http.FlightId.new(stream_id), mut buf2)
+        assert step2 is .Wait
+        let buf3 = std.bytes.Bytes.new()
+        let step3 = http.Exchange.pull(http.RequestMeta {}, http.FlightId.new(stream_id + 999u64), mut buf3)
+        assert step3 is .Done
+    }
+}
+
+test "mcp evict_sessions closes idle sessions and drops their notifications" {
+    let srv = new_server()?
+    let state = std.sync.Shared.new_mutex<McpState>(McpState {
+        server: move srv,
+        effect: "rainbow",
+        plugin_dirs: [],
+        listen_streams: [],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    let ttl: u64 = 1_800_000_000_000u64
+    std.sync.Shared.with_mutex<McpState, ()>(state) { mut st =>
+        let init_req = mcp.http.Request {
+            method: .Post,
+            headers: [
+                mcp.http.Header { name: "Content-Type", value: "application/json" },
+                mcp.http.Header { name: "Accept", value: "application/json, text/event-stream" },
+            ],
+            body: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ev\",\"version\":\"1\"}}}"),
+        }
+        match try st.server.handle(init_req, 1_000u64, .Some("sess-evict")) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let note_req = mcp.http.Request {
+            method: .Post,
+            headers: [
+                mcp.http.Header { name: "Content-Type", value: "application/json" },
+                mcp.http.Header { name: "Accept", value: "application/json, text/event-stream" },
+                mcp.http.Header { name: "Mcp-Session-Id", value: "sess-evict" },
+            ],
+            body: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"),
+        }
+        match try st.server.handle(note_req, 1_000u64, .None) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let get_req = mcp.http.Request {
+            method: .Get,
+            headers: [
+                mcp.http.Header { name: "Accept", value: "text/event-stream" },
+                mcp.http.Header { name: "Mcp-Session-Id", value: "sess-evict" },
+            ],
+            body: [],
+        }
+        let stream_id: u64 = 0u64
+        match try st.server.handle(get_req, 1_000u64, .None) {
+            .Ok(out) => { stream_id = out.stream_id ?? 0u64 }
+            .Err(_) => {}
+        }
+        assert stream_id > 0u64
+        record_listen_stream(mut st, 0u64, stream_id, "sess-evict")
+        queue_notification(mut st, "sess-evict", log_notification_json("effect", "wave"))
+        assert st.server.stream_count() == 1u64
+        assert st.listen_streams.len() == 1u64
+        assert st.notifications.len() == 1u64
+        let early = evict_sessions(mut st, 1_100u64)
+        assert early == 0u64
+        assert st.server.stream_count() == 1u64
+        assert st.listen_streams.len() == 1u64
+        assert st.notifications.len() == 1u64
+        let expired = evict_sessions(mut st, 1_000u64 + ttl + 1u64)
+        assert expired == 1u64
+        assert st.server.stream_count() == 0u64
+        assert st.listen_streams.len() == 0u64
+        assert st.notifications.len() == 0u64
+    }
+}

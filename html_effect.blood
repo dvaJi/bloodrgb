@@ -1,0 +1,468 @@
+/// SignalRGB HTML effect format: pure parser for the shipped `.html` effect
+/// files (title/description/publisher meta, `<meta property=...>` property
+/// declarations, `<canvas>` size and `<script>` body) plus the FFI service and
+/// renderer runner that execute the effect's canvas-2D script in QuickJS over
+/// the C raster framebuffer in `vendor/html_effect_win.c`.
+namespace bloodrgb
+
+/// One `<meta property="..." ...>` declaration of an HTML effect.
+/// `kind` is the meta `type` attribute (`number`, `boolean`, `color`,
+/// `combobox`, ...) and is encoded/decoded under the JSON field name `type`.
+@derive(std.Json)
+pub struct HtmlEffectProp {
+    pub property: str = "",
+    pub label: str = "",
+    @std.Json(rename: "type") pub kind: str = "",
+    pub values: str = "",
+    pub min: str = "",
+    pub max: str = "",
+    pub default: str = "",
+}
+
+/// Parsed HTML effect: metadata, canvas size (default 320x200, capped 1024)
+/// and the raw `<script>` body.
+pub struct HtmlEffect {
+    pub title: str = "",
+    pub publisher: str = "",
+    pub description: str = "",
+    pub width: i32 = 320,
+    pub height: i32 = 200,
+    pub script: str = "",
+    pub props: Vec<HtmlEffectProp> = [],
+}
+
+// ------------------------------------------------------------------ parser helpers
+
+struct TagAttr {
+    name: str = "",
+    value: str = "",
+}
+
+/// Case-sensitive substring search in `s` starting at byte `from`.
+fn find_sub(s: str, needle: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return .None }
+    let i: u64 = from
+    while i + m <= n {
+        let ok = true
+        let k: u64 = 0
+        while k < m && ok {
+            if s.byte(i + k) != needle.byte(k) { ok = false }
+            k += 1u64
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn find_byte(s: str, b: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+/// Parses the attributes of one tag (`<name a="1" b='2' c=3>`), lower-casing
+/// attribute names. Values may be single-, double-quoted or bare; multi-line
+/// tags are fine (newlines count as whitespace).
+fn parse_attrs(tag: str) -> Vec<TagAttr> {
+    let out: Vec<TagAttr> = []
+    let n = tag.len()
+    let i: u64 = 0
+    while i < n && !is_ws(tag.byte(i)) && tag.byte(i) != 62u8 { i += 1u64 }
+    while i < n {
+        while i < n && (is_ws(tag.byte(i)) || tag.byte(i) == 47u8) { i += 1u64 }
+        if i >= n || tag.byte(i) == 62u8 { break }
+        let start = i
+        while i < n && !is_ws(tag.byte(i)) && tag.byte(i) != 61u8 && tag.byte(i) != 62u8 && tag.byte(i) != 47u8 {
+            i += 1u64
+        }
+        if i <= start {
+            i += 1u64
+            continue
+        }
+        let name = std.text.ascii_lower_str(tag[start..i].clone())
+        while i < n && is_ws(tag.byte(i)) { i += 1u64 }
+        let val: str = ""
+        if i < n && tag.byte(i) == 61u8 {
+            i += 1u64
+            while i < n && is_ws(tag.byte(i)) { i += 1u64 }
+            if i < n && (tag.byte(i) == 34u8 || tag.byte(i) == 39u8) {
+                let q = tag.byte(i)
+                i += 1u64
+                let vs = i
+                while i < n && tag.byte(i) != q { i += 1u64 }
+                val = tag[vs..i].clone()
+                if i < n { i += 1u64 }
+            } else {
+                let vs = i
+                while i < n && !is_ws(tag.byte(i)) && tag.byte(i) != 62u8 { i += 1u64 }
+                val = tag[vs..i].clone()
+            }
+        }
+        out.push(TagAttr { name: name, value: val })
+    }
+    out
+}
+
+fn attr_of(attrs: Vec<TagAttr>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// Parses a canvas dimension attribute: positive integers up to 1024, else 0.
+fn parse_dim(v: str) -> i32 {
+    let t = v.trim()
+    let n = std.num.parse_i64(t) ?? 0i64
+    if n <= 0i64 { return 0 }
+    if n > 1024i64 { return 1024 }
+    n.to_i32()
+}
+
+// ------------------------------------------------------------------ parser
+
+/// Parses an HTML effect file. Pure string scanning: case-insensitive tag and
+/// attribute names, single/double quotes, multi-line `<meta>` tags, HTML
+/// comments (`<!-- ... -->`) skipped, the first `<title>`/`<meta description>`
+/// winning, every `<meta property=...>` collected in document order and all
+/// `<script>` bodies concatenated.
+pub fn parse_html_effect(text: str) -> HtmlEffect {
+    let e = HtmlEffect {}
+    let lower = std.text.ascii_lower_str(text)
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        match find_byte(text, 60u8, i) {
+            .None => { i = n },
+            .Some(lt) => {
+                let is_comment = lt + 3u64 < n
+                    && text.byte(lt + 1u64) == 33u8
+                    && text.byte(lt + 2u64) == 45u8
+                    && text.byte(lt + 3u64) == 45u8
+                if is_comment {
+                    match find_sub(lower, "-->", lt + 4u64) {
+                        .Some(p) => { i = p + 3u64 },
+                        .None => { i = n },
+                    }
+                } else {
+                    match find_byte(text, 62u8, lt + 1u64) {
+                        .None => { i = n },
+                        .Some(gt) => {
+                            let tl = lower[lt + 1u64..gt].clone()
+                            let tag_text = text[lt..gt + 1u64].clone()
+                            let is_meta = tl.starts_with("meta")
+                                && (tl.len() == 4u64 || is_ws(tl.byte(4u64)) || tl.byte(4u64) == 47u8)
+                            let is_title = tl.starts_with("title")
+                                && (tl.len() == 5u64 || is_ws(tl.byte(5u64)) || tl.byte(5u64) == 47u8)
+                            let is_canvas = tl.starts_with("canvas")
+                                && (tl.len() == 6u64 || is_ws(tl.byte(6u64)) || tl.byte(6u64) == 47u8)
+                            let is_script = tl.starts_with("script")
+                                && (tl.len() == 6u64 || is_ws(tl.byte(6u64)) || tl.byte(6u64) == 47u8)
+                            if is_meta {
+                                let attrs = parse_attrs(tag_text)
+                                match attr_of(attrs, "description") {
+                                    .Some(v) => { if e.description.is_empty() { e.description = v } },
+                                    .None => {},
+                                }
+                                match attr_of(attrs, "publisher") {
+                                    .Some(v) => { if e.publisher.is_empty() { e.publisher = v } },
+                                    .None => {},
+                                }
+                                match attr_of(attrs, "property") {
+                                    .Some(prop) => {
+                                        if !prop.is_empty() {
+                                            let label = attr_of(attrs, "label") ?? ""
+                                            let kind = attr_of(attrs, "type") ?? ""
+                                            let values = attr_of(attrs, "values") ?? ""
+                                            let mn = attr_of(attrs, "min") ?? ""
+                                            let mx = attr_of(attrs, "max") ?? ""
+                                            let df = attr_of(attrs, "default") ?? ""
+                                            e.props.push(HtmlEffectProp {
+                                                property: prop,
+                                                label,
+                                                kind,
+                                                values,
+                                                min: mn,
+                                                max: mx,
+                                                default: df,
+                                            })
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                i = gt + 1u64
+                            } else if is_title {
+                                match find_sub(lower, "</title", gt + 1u64) {
+                                    .Some(p) => {
+                                        if e.title.is_empty() {
+                                            e.title = text[gt + 1u64..p].trim()
+                                        }
+                                        match find_byte(text, 62u8, p) {
+                                            .Some(q) => { i = q + 1u64 },
+                                            .None => { i = n },
+                                        }
+                                    },
+                                    .None => { i = gt + 1u64 },
+                                }
+                            } else if is_canvas {
+                                let attrs = parse_attrs(tag_text)
+                                match attr_of(attrs, "width") {
+                                    .Some(v) => {
+                                        let w = parse_dim(v)
+                                        if w > 0 { e.width = w }
+                                    },
+                                    .None => {},
+                                }
+                                match attr_of(attrs, "height") {
+                                    .Some(v) => {
+                                        let hh = parse_dim(v)
+                                        if hh > 0 { e.height = hh }
+                                    },
+                                    .None => {},
+                                }
+                                i = gt + 1u64
+                            } else if is_script {
+                                match find_sub(lower, "</script", gt + 1u64) {
+                                    .Some(p) => {
+                                        let body = text[gt + 1u64..p].clone()
+                                        if !body.is_empty() {
+                                            if !e.script.is_empty() { e.script.push("\n") }
+                                            e.script.push(body)
+                                        }
+                                        match find_byte(text, 62u8, p) {
+                                            .Some(q) => { i = q + 1u64 },
+                                            .None => { i = n },
+                                        }
+                                    },
+                                    .None => {
+                                        let body = text[gt + 1u64..n].clone()
+                                        if !body.is_empty() {
+                                            if !e.script.is_empty() { e.script.push("\n") }
+                                            e.script.push(body)
+                                        }
+                                        i = n
+                                    },
+                                }
+                            } else {
+                                i = gt + 1u64
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+    e
+}
+
+// ------------------------------------------------------------------ props JSON
+
+/// JSON-quotes `s` (with `"`, `\`, control escapes).
+fn json_quote(s: str) -> str {
+    let b: Vec<u8> = []
+    b.push(34u8)
+    let hex = "0123456789abcdef"
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34u8 {
+            b.push(92u8)
+            b.push(34u8)
+        } else if c == 92u8 {
+            b.push(92u8)
+            b.push(92u8)
+        } else if c == 10u8 {
+            b.push(92u8)
+            b.push(110u8)
+        } else if c == 13u8 {
+            b.push(92u8)
+            b.push(114u8)
+        } else if c == 9u8 {
+            b.push(92u8)
+            b.push(116u8)
+        } else if c < 32u8 {
+            b.push(92u8)
+            b.push(117u8)
+            b.push(48u8)
+            b.push(48u8)
+            b.push(hex.byte(((c >> 4u8) & 15u8).to_u64()))
+            b.push(hex.byte((c & 15u8).to_u64()))
+        } else {
+            b.push(c)
+        }
+        i += 1u64
+    }
+    b.push(34u8)
+    std.text.from_utf8_slice(b.view_of()) ?? "\"\""
+}
+
+/// Formats a JSON number for a `number` prop default.
+fn f64_json(n: f64) -> str {
+    let out: str = ""
+    if std.f64.is_finite(n) {
+        let whole = std.f64.floor(n)
+        if n == whole && std.f64.abs(n) < 1000000000000.0f64 {
+            std.text.push_i64(mut out, n.to_i64())
+            return out
+        }
+        return std.json.encode<f64>(n)
+    }
+    out.push("0")
+    out
+}
+
+/// Flat JSON object mapping each prop name to its coerced default:
+/// `number` -> JSON number, `boolean` -> JSON bool ("true"/"1" true, everything
+/// else false), any other kind -> JSON string. Deterministic prop order; the
+/// first declaration of a duplicated property wins.
+pub fn html_effect_props_json(e: HtmlEffect) -> str {
+    let out: str = "{"
+    let seen: Vec<str> = []
+    let first = true
+    for p in e.props {
+        if p.property.is_empty() { continue }
+        if seen.contains(p.property.clone()) { continue }
+        seen.push(p.property.clone())
+        if !first { out.push(",") }
+        first = false
+        out.push(json_quote(p.property))
+        out.push(":")
+        let k = std.text.ascii_lower_str(p.kind)
+        if k == "number" {
+            let n = std.num.parse_f64(p.default.trim()) ?? 0.0f64
+            out.push(f64_json(n))
+        } else if k == "boolean" {
+            let t = std.text.ascii_lower_str(p.default.trim())
+            if t == "true" || t == "1" {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+        } else {
+            out.push(json_quote(p.default))
+        }
+    }
+    out.push("}")
+    out
+}
+
+// ------------------------------------------------------------------ FFI + wrappers
+
+extern service HtmlFx {
+    fn new(script: std.ffi.CStr, props: std.ffi.CStr, w: i32, h: i32) -> i64 = "htmlfx_new"
+    fn frame(h: i64, mut out: [u8], w: i32, hh: i32) -> i32 = "htmlfx_frame"
+    fn set_prop(h: i64, name: std.ffi.CStr, lit: std.ffi.CStr) -> i32 = "htmlfx_set_prop"
+    fn free(h: i64) = "htmlfx_free"
+    fn error(h: i64, mut out: [u8]) -> i32 = "htmlfx_error"
+}
+
+/// Creates a dedicated QuickJS runtime + raster canvas for `e` (prop globals
+/// installed from the coerced defaults, script evaluated, `on<prop>Changed()`
+/// handlers invoked once). Returns the effect handle, 0 on failure.
+pub fn html_effect_open(e: HtmlEffect) -> i64 needs { HtmlFx } {
+    provide { std.mem.Arena } {
+        let pj = html_effect_props_json(e)
+        let cscript = std.ffi.CStr.from_str(e.script) ?? c""
+        let cprops = std.ffi.CStr.from_str(pj) ?? c""
+        HtmlFx.new(cscript, cprops, e.width, e.height)
+    }
+}
+
+/// Runs one animation frame of effect `h` and returns the `w` x `hh` RGB canvas
+/// (nearest-neighbour sample of the effect's RGBA framebuffer).
+pub fn html_effect_frame(h: i64, w: i32, hh: i32) -> Canvas needs { HtmlFx } {
+    let out: Vec<u8> = []
+    if w > 0 && hh > 0 {
+        let n = w.to_u64() * hh.to_u64() * 3u64
+        let buf = Vec.filled<u8>(n, 0)
+        let rc = HtmlFx.frame(h, mut buf, w, hh)
+        if rc == 0 { return Canvas { w, h: hh, rgb: buf } }
+        return Canvas { w, h: hh, rgb: out }
+    }
+    Canvas { w, h: hh, rgb: out }
+}
+
+/// Last JS error text captured by effect `h` ("" when none).
+pub fn html_effect_error(h: i64) -> str needs { HtmlFx } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = HtmlFx.error(h, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Sets one prop global from a JSON literal (e.g. `"\"#ff0000\""`, `"true"`,
+/// `"42"`) and calls `on<name>Changed()` if the script defines it.
+pub fn html_effect_set_prop(h: i64, name: str, json_literal: str) needs { HtmlFx } {
+    provide { std.mem.Arena } {
+        let cn = std.ffi.CStr.from_str(name) ?? c""
+        let cl = std.ffi.CStr.from_str(json_literal) ?? c""
+        let _ = HtmlFx.set_prop(h, cn, cl)
+    }
+}
+
+// ------------------------------------------------------------------ runner
+
+/// Renders an HTML effect file over `frames` ticks of a JS plugin, mirroring
+/// `run_js_ambience`: plugin load (read_exact_bytes + module), validate unless
+/// simulated, defaults, device bind, Initialize, then per frame the HTML effect
+/// renders its canvas which is handed to the plugin as the device canvas and
+/// `Render` is called. Missing/unreadable HTML returns 0 cleanly. Returns the
+/// plugin host's device write count.
+pub fn run_js_html(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    vid: i32,
+    pid: i32,
+    html_path: str,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+    dev_iface: i32,
+    dev_usage: i32,
+    dev_usage_page: i32,
+) -> u64 needs { std.sys.Fs, Qjs, HtmlFx, std.sys.Clock } {
+    let html = std.sys.Fs.read_text(html_path) ?? ""
+    if html.is_empty() { return 0 }
+    let src: Vec<u8> = read_exact_bytes(path)
+    if src.len() == 0u64 { return 0 }
+    let h = Qjs.new_host()
+    if h == 0 { return 0 }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return 0 }
+    if !sim {
+        let ok = qjs_validate(h, dev_iface, dev_usage, dev_usage_page)
+        if ok == 0 { return 0 }
+    }
+    let _ = qjs_defaults(h)
+    bind_js_device(h, dev_path, vid, pid)
+    if info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
+    let fx = parse_html_effect(html)
+    let eh = html_effect_open(fx)
+    if eh == 0 { return 0 }
+    defer HtmlFx.free(eh)
+    let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
+    let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
+    let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+    let tick: u32 = 0
+    while tick < frames {
+        let canvas = html_effect_frame(eh, w, hh)
+        qjs_set_canvas(h, canvas.rgb, w, hh)
+        if info.has_render { let _ = qjs_call_json(h, "Render") }
+        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+        tick += 1u32
+    }
+    if info.has_shutdown { let _ = qjs_call_json(h, "Shutdown") }
+    Qjs.write_count(h)
+}

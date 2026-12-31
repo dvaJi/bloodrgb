@@ -1,0 +1,146 @@
+/// Effect playlists: an ordered list of native effects, each played for `seconds`.
+namespace bloodrgb
+
+@derive(std.Json)
+pub struct PlayItem {
+    effect: str,
+    seconds: u32 = 10,
+}
+
+@derive(std.Json)
+pub struct Playlist {
+    name: str = "",
+    items: Vec<PlayItem> = [],
+}
+
+/// Index of the next item, wrapping from the last back to 0 (0 when empty).
+pub fn next_item(p: Playlist, idx: u64) -> u64 {
+    let n = p.items.len()
+    if n == 0 { return 0 }
+    let i = idx % n
+    if i + 1 == n { 0 } else { i + 1 }
+}
+
+/// Index of the previous item, wrapping from 0 to the last one (0 when empty).
+pub fn prev_item(p: Playlist, idx: u64) -> u64 {
+    let n = p.items.len()
+    if n == 0 { return 0 }
+    let i = idx % n
+    if i == 0 { n - 1 } else { i - 1 }
+}
+
+/// Cloned item at `idx`, or None past the end of the playlist.
+pub fn item_at(p: Playlist, idx: u64) -> Option<PlayItem> {
+    p.items.get_cloned(idx)
+}
+
+/// Playback state over a `Playlist`: position in the active order, seconds spent
+/// on the current item, and the shuffled order when `shuffle` is set.
+pub struct PlaybackState {
+    pos: u64 = 0,
+    elapsed: u64 = 0,
+    shuffle: bool = false,
+    order: Vec<u64> = [],
+}
+
+/// Fisher-Yates shuffle of `0..n` driven by a deterministic LCG seeded with
+/// `seed` (0 maps to a fixed nonzero state).
+pub fn shuffle_order(n: u64, seed: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n < 2u64 { return order }
+    let state: u64 = if seed == 0u64 { 0x9E3779B9u64 } else { seed % 2147483648u64 }
+    let k: u64 = n - 1u64
+    while k > 0u64 {
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        let j = state % (k + 1u64)
+        order.swap(k, j)
+        k -= 1u64
+    }
+    order
+}
+
+fn playback_order_len(st: PlaybackState, n: u64) -> u64 {
+    if st.shuffle && st.order.len() > 0u64 { st.order.len() } else { n }
+}
+
+/// Playlist index of the current play position (absolute index when not
+/// shuffled, else the shuffled order entry).
+pub fn active_index(st: PlaybackState, n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    let len = playback_order_len(st, n)
+    if len == 0u64 { return 0u64 }
+    let pos = st.pos % len
+    if st.shuffle && st.order.len() > 0u64 {
+        return (st.order.get_cloned(pos) ?? 0u64) % n
+    }
+    pos % n
+}
+
+/// Starts playback at position 0; shuffles the order when `shuffle` is set.
+pub fn start_playback(p: Playlist, shuffle: bool, seed: u64) -> PlaybackState {
+    if shuffle {
+        PlaybackState { pos: 0, elapsed: 0, shuffle: true, order: shuffle_order(p.items.len(), seed) }
+    } else {
+        PlaybackState { pos: 0, elapsed: 0, shuffle: false, order: [] }
+    }
+}
+
+/// The item currently playing, or None for an empty playlist.
+pub fn current_playback(p: Playlist, st: PlaybackState) -> Option<PlayItem> {
+    let n = p.items.len()
+    if n == 0u64 { return .None }
+    p.items.get_cloned(active_index(st, n))
+}
+
+/// Advances playback by `seconds`; when the current item's `seconds` elapse it
+/// moves to the next slot (wrapping), carrying the remainder. Returns true when
+/// the current item changed.
+pub fn advance_playback(p: Playlist, mut st: PlaybackState, seconds: u64) -> bool {
+    let n = p.items.len()
+    if n == 0u64 { return false }
+    st.elapsed += seconds
+    let len = playback_order_len(st, n)
+    let changed: bool = false
+    let guard: u64 = 0
+    while guard < n {
+        let idx = active_index(st, n)
+        match p.items.get_cloned(idx) {
+            .Some(it) => {
+                let dur = it.seconds.to_u64()
+                if st.elapsed >= dur {
+                    st.elapsed -= dur
+                    st.pos = (st.pos + 1u64) % len
+                    changed = true
+                } else {
+                    return changed
+                }
+            }
+            .None => return changed,
+        }
+        guard += 1u64
+    }
+    changed
+}
+
+/// Jumps to the next item (wrapping) and resets elapsed to 0.
+pub fn next_playback(p: Playlist, mut st: PlaybackState) {
+    let n = p.items.len()
+    if n == 0u64 { return }
+    st.pos = (st.pos + 1u64) % playback_order_len(st, n)
+    st.elapsed = 0
+}
+
+/// Jumps to the previous item (wrapping) and resets elapsed to 0.
+pub fn prev_playback(p: Playlist, mut st: PlaybackState) {
+    let n = p.items.len()
+    if n == 0u64 { return }
+    let len = playback_order_len(st, n)
+    let pos = st.pos % len
+    st.pos = if pos == 0u64 { len - 1u64 } else { pos - 1u64 }
+    st.elapsed = 0
+}

@@ -1,0 +1,98 @@
+/// Tests for screen ambience: monitor enumeration, GDI sampling, audio level
+/// and the ambience effect spec / engine path.
+namespace bloodrgb
+
+test "screen_count is non-negative and a present monitor samples" {
+    provide { Capture } {
+        let n = screen_count()
+        assert n >= 0
+        if n >= 1 {
+            let c = sample_screen(0, 16, 9)
+            match c {
+                .Some(cv) => {
+                    assert cv.w == 16
+                    assert cv.h == 9
+                    assert cv.rgb.len() == 16u64 * 9u64 * 3u64
+                }
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "sample_screen rejects out-of-range monitors and bad sizes" {
+    provide { Capture } {
+        match sample_screen(-1, 4, 4) {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+        match sample_screen(9999, 4, 4) {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+        match sample_screen(0, 0, 0) {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+    }
+}
+
+test "audio_level is callable and in range" {
+    provide { Capture } {
+        let lv = audio_level()
+        assert lv >= -1
+        assert lv <= 255
+    }
+}
+
+test "ambience effect spec parses monitor index into r" {
+    let e = parse_effect("ambience")
+    assert e.kind is .Ambience
+    assert e.r == 0u8
+    let e1 = parse_effect("ambience:1")
+    assert e1.kind is .Ambience
+    assert e1.r == 1u8
+    let e2 = parse_effect("ambience:12")
+    assert e2.kind is .Ambience
+    assert e2.r == 12u8
+    let ebad = parse_effect("ambience:zz")
+    assert ebad.kind is .Ambience
+    assert ebad.r == 0u8
+    // Not an ambience spec: falls through to the hex/rainbow path.
+    let other = parse_effect("ambiencex")
+    assert other.kind is .Rainbow
+    // effect_color/make_canvas stay pure: ambience is black there.
+    let (r, g, b) = effect_color(e1, 3u32, 4u32, 5u32)
+    assert r == 0u8 && g == 0u8 && b == 0u8
+    let c = make_canvas(e1, 2, 2, 0u32)
+    assert c.rgb.len() == 12u64
+    assert c.rgb[0] == 0u8 && c.rgb[11] == 0u8
+}
+
+test "run_js_ambience renders a sampled screen into a plugin" {
+    provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+        assert src.len() > 0u64
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "testdata/Steelseries_Rival_650_Mouse.js", src)
+        assert rc == 0
+        let info = std.json.decode<PluginInfo>(qjs_describe_json(h))?
+        let writes = run_js_ambience(
+            "testdata/Steelseries_Rival_650_Mouse.js",
+            info,
+            "",
+            0,
+            0,
+            1u32,
+            1000u32,
+            true,
+            0,
+            0,
+            0,
+            0,
+        )
+        assert writes > 0u64
+    }
+}

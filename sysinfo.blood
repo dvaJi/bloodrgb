@@ -1,0 +1,119 @@
+/// Windows system information (OS, CPU, RAM, host name) and process helpers.
+namespace bloodrgb
+
+/// Machine facts decoded from `sys_info_json`.
+@derive(std.Json)
+pub struct SysInfo {
+    os_version: str,
+    computer_name: str,
+    cpu_name: str,
+    ram_mb: u64,
+    user_name: str = "",
+}
+
+extern service Sys {
+    fn info_json(mut out: [u8]) -> i32 = "sys_info_json"
+    fn process_names_json(mut out: [u8]) -> i32 = "sys_process_names_json"
+    fn process_running(name: std.ffi.CStr) -> i32 = "sys_process_running"
+    fn kill_processes(name: std.ffi.CStr) -> i32 = "sys_kill_processes"
+}
+
+/// Machine info as raw JSON text ("" when unavailable).
+pub fn sys_info_json() -> str needs { Sys } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = Sys.info_json(mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Machine info decoded into `SysInfo`; .None when the backend or JSON decode fails.
+pub fn sys_info() -> Option<SysInfo> needs { Sys } {
+    let text = sys_info_json()
+    if text.is_empty() { return .None }
+    try {
+        .Some(std.json.decode<SysInfo>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Unique exe names of running processes, e.g. ["System", "explorer.exe", ...].
+pub fn process_names() -> Vec<str> needs { Sys } {
+    let buf = Vec.filled<u8>(262144, 0)
+    let n = Sys.process_names_json(mut buf)
+    if n <= 0 { return [] }
+    let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+    if s.is_empty() { return [] }
+    let names: Vec<str> = std.json.decode<Vec<str>>(s) ?? []
+    names
+}
+
+/// True when any process with exe name `name` (case-insensitive, ".exe" optional) is running.
+/// Read-only: never terminates anything.
+pub fn process_running(name: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c""
+        Sys.process_running(cname) == 1
+    }
+}
+
+/// Terminates every process whose exe name matches `name` (SignalRGB ConflictingProcesses).
+/// Returns how many were terminated (0 when none matched), negative on snapshot failure.
+/// Skips the current process.
+pub fn kill_processes(name: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c""
+        Sys.kill_processes(cname)
+    }
+}
+
+/// GUID of the Windows "Power saver" plan (locale-independent).
+pub const POWER_SAVER_GUID: str = "a1841308-3541-4fab-bc81-f71556f20b4a"
+
+/// Raw `powercfg /getactivescheme` stdout, "" on failure.
+fn powercfg_output() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("powercfg")
+    cmd.args.push("/getactivescheme")
+    let out = try { std.sys.Process.run(cmd)? } catch { e => { return "" } }
+    out.stdout
+}
+
+/// Active Windows power plan display name (locale dependent), "" on failure.
+pub fn power_plan() -> str needs { std.sys.Process } {
+    let text = powercfg_output()
+    let lp = try { text.find("(")? } catch { e => { return "" } }
+    let rp = try { text.find(")")? } catch { e => { return "" } }
+    if rp <= lp + 1u64 { return "" }
+    text[lp + 1u64..rp].clone()
+}
+
+/// True when the active plan is Windows "Power saver" (matched by GUID, so any locale works).
+pub fn power_saver_active() -> bool needs { std.sys.Process } {
+    let text = powercfg_output()
+    text.contains(POWER_SAVER_GUID)
+}
+
+/// Combined machine report: `SysInfo` plus best-effort hardware providers
+/// (GPU adapter names, GPU temperatures, fan RPMs, motherboard identity).
+@derive(std.Json)
+pub struct SysReport {
+    info: Option<SysInfo> = .None,
+    gpu_names: Vec<str> = [],
+    temperatures: Vec<Temperature> = [],
+    fans: Vec<FanRpm> = [],
+    motherboard: Option<Motherboard> = .None,
+}
+
+/// Machine report as JSON text (`SysReport`): system facts from `Sys` plus the
+/// best-effort hardware providers. Every section degrades to empty/None, so the
+/// result is always valid JSON.
+pub fn sys_report_json() -> str needs { Sys, Providers } {
+    let rep = SysReport {
+        info: sys_info(),
+        gpu_names: gpu_names(),
+        temperatures: temperatures(),
+        fans: fan_rpms(),
+        motherboard: motherboard(),
+    }
+    std.json.encode<SysReport>(rep)
+}

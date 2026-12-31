@@ -1,0 +1,860 @@
+/// SignalRGB-compatible MCP server: JSON-RPC MCP over Streamable HTTP on
+/// http://127.0.0.1:16037/mcp with tools for devices, plugins, effect, app, read, sensors, and
+/// presets. Legacy `GET /mcp` listen streams are held open as Server-Sent Events.
+namespace bloodrgb
+
+/// Version reported by the bloodrgb MCP server.
+pub const APP_VERSION: str = "0.1.0"
+
+/// Default SignalRGB MCP port.
+pub const DEFAULT_PORT: u16 = 16037u16
+
+/// Interval between keep-alive comments (`: keepalive`) on a held `GET /mcp` SSE stream.
+pub const SSE_KEEPALIVE_MS: u64 = 15_000u64
+
+/// Maximum bytes returned by the `read` tool (64 KiB).
+pub const READ_MAX_BYTES: u64 = 65_536u64
+
+/// Largest regular file the `read` tool will load before clamping to `READ_MAX_BYTES`.
+priv const READ_HARD_MAX_BYTES: u64 = 1_048_576u64
+
+/// The public URL of the MCP endpoint for a given port.
+pub fn server_url(port: u16) -> str {
+    "http://127.0.0.1:${port}/mcp"
+}
+
+/// The Claude Code / Claude Desktop `mcpServers` JSON snippet pointing at this server.
+/// SignalRGB edits `~/.claude.json`; bloodrgb prints/applies the same snippet itself.
+pub fn claude_desktop_config_json(port: u16) -> str {
+    "{\"mcpServers\":{\"bloodrgb\":{\"url\":\"${server_url(port)}\"}}}"
+}
+
+/// Builds an empty JSON object value.
+fn json_empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+/// Builds the `{"url": url}` JSON object stored under `mcpServers.bloodrgb`.
+fn json_url_object(url: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("url", std.json.Value.Str { value: url.clone() })
+    o.finish()
+}
+
+/// Merges the `bloodrgb` entry into an `mcpServers` value, preserving every other entry in its
+/// original order and replacing (or dropping duplicate) `bloodrgb` entries in place.
+fn merge_mcp_servers(existing: std.json.Value, url: str) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    let wrote = false
+    match existing {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key: str = keys.get(i).clone()
+                if key == "bloodrgb" {
+                    if !wrote {
+                        out.push("bloodrgb", json_url_object(url))
+                        wrote = true
+                    }
+                } else {
+                    out.push(key, values.get(i).clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    if !wrote {
+        out.push("bloodrgb", json_url_object(url))
+    }
+    out.finish()
+}
+
+/// Merges `mcpServers.bloodrgb = {"url": url}` into `existing_json`, preserving all other
+/// top-level keys and all other `mcpServers` entries in source order. An empty, invalid, or
+/// non-object `existing_json` starts from a fresh object (`{"mcpServers":{"bloodrgb":...}}`);
+/// a non-object `mcpServers` member is replaced. Output is compact deterministic JSON.
+pub fn merge_mcp_config(existing_json: str, url: str) -> str {
+    let parsed: Option<std.json.Value> = match try std.json.Value.parse(existing_json) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    let root: std.json.Value = match parsed {
+        .Some(v) => if v.is_object() { v } else { json_empty_object() },
+        .None => json_empty_object(),
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    let wrote_servers = false
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key: str = keys.get(i).clone()
+                if key == "mcpServers" {
+                    if !wrote_servers {
+                        out.push("mcpServers", merge_mcp_servers(values.get(i).clone(), url))
+                        wrote_servers = true
+                    }
+                } else {
+                    out.push(key, values.get(i).clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    if !wrote_servers {
+        out.push("mcpServers", merge_mcp_servers(json_empty_object(), url))
+    }
+    std.json.encode<std.json.Value>(out.finish())
+}
+
+/// Reads the Claude / Claude Code config file at `path` (if present), merges the `bloodrgb`
+/// MCP server URL into `mcpServers`, creates its parent directories, and writes the result.
+/// Returns true when the merged config was written.
+pub fn install_mcp_config(path: str, url: str) -> bool needs { std.sys.Fs } {
+    let existing: str = std.sys.Fs.read_text(path) ?? ""
+    let merged: str = merge_mcp_config(existing, url)
+    let dir: str = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) ?? ()
+    }
+    try {
+        std.sys.write_text(path, merged)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Extracts a string property from a compact JSON object (for example `call.arguments_raw`).
+/// Returns `.None` when the JSON is malformed, the key is absent, or the value is not a string.
+pub fn json_arg_str(raw: str, key: str) -> Option<str> {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .None }
+    let .Some(node) = doc.root().get(key) else { return .None }
+    node.as_str()
+}
+
+/// Formats HID devices as the JSON array returned by the `devices` tool.
+pub fn devices_json(devs: Vec<HidDevice>) -> str {
+    std.json.encode<Vec<HidDevice>>(devs)
+}
+
+/// One `{name, path, native}` entry returned by the `plugins` tool.
+@derive(std.Json)
+pub struct PluginSummary {
+    name: str,
+    path: str,
+    native: bool,
+}
+
+/// Converts loaded plugin entries into compact summaries.
+pub fn plugin_summaries(entries: Vec<PluginEntry>) -> Vec<PluginSummary> {
+    let out: Vec<PluginSummary> = []
+    for e in entries {
+        out.push(PluginSummary {
+            name: e.info.name.clone(),
+            path: e.path.clone(),
+            native: e.native,
+        })
+    }
+    out
+}
+
+/// Formats plugin entries as the `[{name, path, native}]` JSON array of the `plugins` tool.
+pub fn plugins_json(entries: Vec<PluginEntry>) -> str {
+    std.json.encode<Vec<PluginSummary>>(plugin_summaries(entries))
+}
+
+/// JSON report returned by the `sensors` tool.
+@derive(std.Json)
+pub struct SensorsReport {
+    gpu_names: Vec<str>,
+    temperatures: Vec<Temperature>,
+    fan_rpms: Vec<FanRpm>,
+    motherboard: Motherboard,
+}
+
+/// Collects the hardware provider readings for the `sensors` tool. `motherboard` is an empty
+/// `{manufacturer:"",product:""}` object when SMBIOS is unavailable.
+pub fn sensors_report() -> SensorsReport needs { Providers } {
+    SensorsReport {
+        gpu_names: gpu_names(),
+        temperatures: temperatures(),
+        fan_rpms: fan_rpms(),
+        motherboard: motherboard() ?? Motherboard { manufacturer: "", product: "" },
+    }
+}
+
+/// Formats the `sensors` report as compact JSON.
+pub fn sensors_json() -> str needs { Providers } {
+    std.json.encode<SensorsReport>(sensors_report())
+}
+
+/// Formats the presets stored in `path` as the `[{name, effect}]` JSON array of the `presets`
+/// tool (empty array when the file is missing or malformed).
+pub fn presets_json_at(path: str) -> str needs { std.sys.Fs } {
+    let store: PresetStore = load_presets_at(path)
+    std.json.encode<Vec<EffectPreset>>(store.presets.clone())
+}
+
+/// Formats the user's saved effect presets (`<config_dir>/presets.json`) as compact JSON.
+pub fn presets_json() -> str needs { std.sys.Fs, std.sys.Env } {
+    presets_json_at(std.path.join(config_dir(), "presets.json"))
+}
+
+/// Wire name of an effect kind: `solid`, `rainbow`, `wave`, `breathing`, or `gradient`.
+pub fn effect_kind_name(e: Effect) -> str {
+    match e.kind {
+        .Solid => "solid",
+        .Rainbow => "rainbow",
+        .Wave => "wave",
+        .Breathing => "breathing",
+        .Gradient => "gradient",
+        .Ambience => "ambience",
+        .Audio => "audio",
+    }
+}
+
+/// JSON description of the parsed effect returned by the `effect` tool.
+@derive(std.Json)
+pub struct EffectSummary {
+    spec: str,
+    kind: str,
+    r: u32,
+    g: u32,
+    b: u32,
+    r2: u32,
+    g2: u32,
+    b2: u32,
+}
+
+/// Parses `spec` with `parse_effect` and describes the resulting effect.
+pub fn effect_summary(spec: str) -> EffectSummary {
+    let e = parse_effect(spec)
+    EffectSummary {
+        spec: spec.clone(),
+        kind: effect_kind_name(e).clone(),
+        r: e.r.to_u32(),
+        g: e.g.to_u32(),
+        b: e.b.to_u32(),
+        r2: e.r2.to_u32(),
+        g2: e.g2.to_u32(),
+        b2: e.b2.to_u32(),
+    }
+}
+
+/// Formats the parsed effect for `spec` as compact JSON.
+pub fn effect_summary_json(spec: str) -> str {
+    std.json.encode<EffectSummary>(effect_summary(spec))
+}
+
+/// JSON description of the running app returned by the `app` tool.
+@derive(std.Json)
+pub struct AppState {
+    version: str,
+    effect: str,
+    device_count: u32,
+    plugin_count: u32,
+}
+
+/// Formats the app state (version, selected effect, device count, plugin count).
+pub fn app_state_json(version: str, effect: str, device_count: u64, plugin_count: u64) -> str {
+    std.json.encode<AppState>(AppState {
+        version: version.clone(),
+        effect: effect.clone(),
+        device_count: device_count.to_u32(),
+        plugin_count: plugin_count.to_u32(),
+    })
+}
+
+/// Clamps `text` to at most `max_bytes` UTF-8 bytes without splitting a code point.
+pub fn clamp_read_text(text: str, max_bytes: u64 = READ_MAX_BYTES) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max_bytes)
+    text[0..cut].clone()
+}
+
+/// Builds the MCP catalog with the `devices`, `plugins`, `effect`, `app`, `read`, `sensors`, and
+/// `presets` tools.
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let empty = mcp.Schema.empty_object()
+    let plugins_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"dir":{"type":"string","description":"Directory to scan for SignalRGB .js and native .dll plugins."}},"required":["dir"]}"#,
+    )?
+    let effect_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"spec":{"type":"string","description":"Effect spec: rainbow, wave, solid:#rrggbb, breathing:#rrggbb, gradient:#rrggbb:#rrggbb."}},"required":["spec"]}"#,
+    )?
+    let read_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Path of a UTF-8 text file to read (at most 64 KiB)."}},"required":["path"]}"#,
+    )?
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("devices", "List present HID devices.", empty.clone()),
+        mcp.Tool.new(
+            "plugins",
+            "Scan a directory for SignalRGB JS plugins and native Blood plugins.",
+            plugins_schema,
+        ),
+        mcp.Tool.new("effect", "Select the active effect from an effect spec.", effect_schema),
+        mcp.Tool.new(
+            "app",
+            "Describe app state: version, effect, device count, plugin count.",
+            empty.clone(),
+        ),
+        mcp.Tool.new("read", "Read a UTF-8 text file (at most 64 KiB).", read_schema),
+        mcp.Tool.new(
+            "sensors",
+            "Read GPU names, GPU temperatures, fan RPMs, and motherboard identity.",
+            empty.clone(),
+        ),
+        mcp.Tool.new(
+            "presets",
+            "List saved effect presets as [{name, effect}].",
+            empty.clone(),
+        ),
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+}
+
+/// Builds the MCP Streamable HTTP server with the default bloodrgb catalog.
+pub fn new_server() -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
+    let catalog = build_catalog()?
+    let cfg = mcp.http.Server.Config {
+        session: mcp.Session.Config.new("bloodrgb", APP_VERSION.clone()),
+    }
+    mcp.http.Server.new(move cfg, move catalog)?
+}
+
+/// One held `GET /mcp` SSE listen stream bound to a legacy MCP session.
+pub struct ListenStream {
+    conn_raw: u64,
+    stream_id: u64,
+    session_id: str,
+    last_keepalive_ms: u64 = 0u64,
+}
+
+/// One queued server→client JSON-RPC notification bound to a legacy MCP session's held
+/// `GET /mcp` stream, drained by `McpExchange.pull`.
+pub struct McpNotification {
+    session_id: str,
+    json: str,
+}
+
+/// `notifications/message` params.data payload.
+@derive(std.Json)
+pub struct McpLogData {
+    event: str,
+    detail: str,
+}
+
+/// `notifications/message` params.
+@derive(std.Json)
+pub struct McpLogParams {
+    level: str,
+    logger: str,
+    data: McpLogData,
+}
+
+/// A JSON-RPC `notifications/message` server→client notification.
+@derive(std.Json)
+pub struct McpLogNotification {
+    @std.Json(rename: "jsonrpc")
+    version: str,
+    method: str,
+    params: McpLogParams,
+}
+
+/// Result of one `McpExchange.pull` step: bytes to append plus the pull verdict.
+pub struct PullPlan {
+    data: std.bytes.Bytes,
+    step: http.PullStep,
+}
+
+/// Mutable server state protected by one mutex: the MCP HTTP server, the selected
+/// effect spec, the directories scanned by the `plugins` tool, and the open GET SSE streams.
+pub struct McpState {
+    server: mcp.http.Server,
+    effect: str,
+    plugin_dirs: Vec<str>,
+    listen_streams: Vec<ListenStream>,
+    notifications: Vec<McpNotification> = [],
+}
+
+/// Records one held `GET /mcp` SSE listen stream for disconnect cleanup (deduplicated).
+fn record_listen_stream(mut st: McpState, conn_raw: u64, stream_id: u64, session_id: str) {
+    let i: u64 = 0
+    while i < st.listen_streams.len() {
+        let existing = st.listen_streams.get_cloned(i) ?? ListenStream {
+            conn_raw: 0u64,
+            stream_id: 0u64,
+            session_id: "",
+        }
+        if existing.conn_raw == conn_raw && existing.stream_id == stream_id { return }
+        i += 1
+    }
+    st.listen_streams.push(ListenStream {
+        conn_raw: conn_raw,
+        stream_id: stream_id,
+        session_id: session_id.clone(),
+        last_keepalive_ms: 0u64,
+    })
+}
+
+/// Encodes a JSON-RPC `notifications/message` (level info, logger bloodrgb).
+pub fn log_notification_json(event: str, detail: str) -> str {
+    std.json.encode<McpLogNotification>(McpLogNotification {
+        version: "2.0",
+        method: "notifications/message",
+        params: McpLogParams {
+            level: "info",
+            logger: "bloodrgb",
+            data: McpLogData { event: event.clone(), detail: detail.clone() },
+        },
+    })
+}
+
+/// Formats one queued notification as an SSE `event: message` frame.
+pub fn format_sse_json_event(json: str) -> str {
+    "event: message\ndata: ${json}\n\n"
+}
+
+/// Returns true when `now_ms` is at least `SSE_KEEPALIVE_MS` after a nonzero `last_ms`.
+pub fn keepalive_due(last_ms: u64, now_ms: u64) -> bool {
+    last_ms != 0u64 && now_ms >= last_ms + SSE_KEEPALIVE_MS
+}
+
+/// Queues one notification for `session_id` (ignored when empty; bounded to 64 entries).
+fn queue_notification(mut st: McpState, session_id: str, json: str) {
+    if session_id.is_empty() { return }
+    if st.notifications.len() >= 64u64 {
+        let kept: Vec<McpNotification> = []
+        let i: u64 = 1u64
+        while i < st.notifications.len() {
+            kept.push(st.notifications.get_cloned(i) ?? McpNotification { session_id: "", json: "" })
+            i += 1u64
+        }
+        st.notifications = kept
+    }
+    st.notifications.push(McpNotification { session_id: session_id.clone(), json: json.clone() })
+}
+
+/// Index of the listen stream with `stream_id` in `st.listen_streams`, or -1.
+pub fn find_listen_stream_idx(st: McpState, stream_id: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < st.listen_streams.len() {
+        let ls = st.listen_streams.get_cloned(i) ?? ListenStream { conn_raw: 0u64, stream_id: 0u64, session_id: "", last_keepalive_ms: 0u64 }
+        if ls.stream_id == stream_id { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Removes the listen stream with `stream_id` from `st.listen_streams`.
+pub fn remove_listen_stream(mut st: McpState, stream_id: u64) {
+    let kept: Vec<ListenStream> = []
+    let i: u64 = 0u64
+    while i < st.listen_streams.len() {
+        let ls = st.listen_streams.get_cloned(i) ?? ListenStream { conn_raw: 0u64, stream_id: 0u64, session_id: "", last_keepalive_ms: 0u64 }
+        if ls.stream_id != stream_id { kept.push(ls) }
+        i += 1u64
+    }
+    st.listen_streams = kept
+}
+
+/// Records `now_ms` as the last keepalive time of the listen stream `stream_id`.
+pub fn set_listen_keepalive(mut st: McpState, stream_id: u64, now_ms: u64) {
+    let i: u64 = 0u64
+    while i < st.listen_streams.len() {
+        let ls = st.listen_streams.get_cloned(i) ?? ListenStream { conn_raw: 0u64, stream_id: 0u64, session_id: "", last_keepalive_ms: 0u64 }
+        if ls.stream_id == stream_id {
+            let next = ListenStream {
+                conn_raw: ls.conn_raw,
+                stream_id: ls.stream_id,
+                session_id: ls.session_id.clone(),
+                last_keepalive_ms: now_ms,
+            }
+            st.listen_streams.set(i, next) ?? ()
+        }
+        i += 1u64
+    }
+}
+
+/// Evicts idle legacy MCP sessions at `now_ns` via `Server.evict_expired`, removing their
+/// held listen streams and dropping queued notifications for sessions with no remaining
+/// listen stream. Returns the number of closed server streams.
+pub fn evict_sessions(mut st: McpState, now_ns: u64) -> u64 {
+    let closed = st.server.evict_expired(now_ns)
+    let count: u64 = closed.len()
+    if count == 0u64 { return 0u64 }
+    let closed_sids: Vec<str> = []
+    let kept_ls: Vec<ListenStream> = []
+    let i: u64 = 0u64
+    while i < st.listen_streams.len() {
+        let ls = st.listen_streams.get_cloned(i) ?? ListenStream { conn_raw: 0u64, stream_id: 0u64, session_id: "", last_keepalive_ms: 0u64 }
+        let is_closed = false
+        let j: u64 = 0u64
+        while j < closed.len() {
+            if (closed.get_cloned(j) ?? 0u64) == ls.stream_id { is_closed = true }
+            j += 1u64
+        }
+        if is_closed {
+            closed_sids.push(ls.session_id.clone())
+        } else {
+            kept_ls.push(ls)
+        }
+        i += 1u64
+    }
+    st.listen_streams = kept_ls
+    let kept_n: Vec<McpNotification> = []
+    let k: u64 = 0u64
+    while k < st.notifications.len() {
+        let n = st.notifications.get_cloned(k) ?? McpNotification { session_id: "", json: "" }
+        let drop = false
+        let c: u64 = 0u64
+        while c < closed_sids.len() {
+            if (closed_sids.get_cloned(c) ?? "") == n.session_id {
+                let still = false
+                let l: u64 = 0u64
+                while l < st.listen_streams.len() {
+                    let ls = st.listen_streams.get_cloned(l) ?? ListenStream { conn_raw: 0u64, stream_id: 0u64, session_id: "", last_keepalive_ms: 0u64 }
+                    if ls.session_id == n.session_id { still = true }
+                    l += 1u64
+                }
+                if !still { drop = true }
+            }
+            c += 1u64
+        }
+        if !drop { kept_n.push(n) }
+        k += 1u64
+    }
+    st.notifications = kept_n
+    count
+}
+
+/// Records a plugin directory in state (deduplicated).
+fn record_plugin_dir(mut st: McpState, dir: str) {
+    let i: u64 = 0
+    while i < st.plugin_dirs.len() {
+        let existing = st.plugin_dirs.get_cloned(i) ?? ""
+        if existing == dir { return }
+        i += 1
+    }
+    st.plugin_dirs.push(dir.clone())
+}
+
+/// Persists the selected effect spec into the user's settings.json.
+fn persist_effect(spec: str) needs { std.sys.Env, std.sys.Fs } {
+    let cfg_path = std.path.join(config_dir(), "settings.json")
+    let settings = load_settings_at(cfg_path)
+    settings.effect = spec.clone()
+    save_settings_at(cfg_path, settings)
+}
+
+/// Executes one MCP `tools/call` and queues its result on the server stream.
+fn handle_tool_call(
+    mut st: McpState,
+    sid: u64,
+    session_id: str,
+    call: mcp.Tool.Call,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Hid, Qjs, Native, Providers } {
+    let res = match call.name {
+        "devices" => {
+            let devs = list_devices()
+            mcp.Tool.Result.text(devices_json(devs))
+        }
+        "plugins" => match json_arg_str(call.arguments_raw, "dir") {
+            .Some(dir) => {
+                if dir.is_empty() {
+                    mcp.Tool.Result.error("plugins: argument \"dir\" must not be empty")
+                } else {
+                    let dirs: Vec<str> = []
+                    dirs.push(dir.clone())
+                    let entries: Vec<PluginEntry> = []
+                    load_plugins_from(dirs, mut entries)
+                    record_plugin_dir(mut st, dir.clone())
+                    queue_notification(mut st, session_id.clone(), log_notification_json("plugins", dir.clone()))
+                    mcp.Tool.Result.text(plugins_json(entries))
+                }
+            }
+            .None => mcp.Tool.Result.error("plugins: missing required argument \"dir\""),
+        },
+        "effect" => match json_arg_str(call.arguments_raw, "spec") {
+            .Some(spec) => {
+                let summary = effect_summary_json(spec.clone())
+                st.effect = spec.clone()
+                persist_effect(spec.clone())
+                queue_notification(mut st, session_id.clone(), log_notification_json("effect", spec.clone()))
+                mcp.Tool.Result.text(summary)
+            }
+            .None => mcp.Tool.Result.error("effect: missing required argument \"spec\""),
+        },
+        "app" => {
+            let devs = list_devices()
+            let entries: Vec<PluginEntry> = []
+            load_plugins_from(st.plugin_dirs, mut entries)
+            mcp.Tool.Result.text(app_state_json(
+                APP_VERSION,
+                st.effect,
+                devs.len(),
+                entries.len(),
+            ))
+        }
+        "read" => match json_arg_str(call.arguments_raw, "path") {
+            .Some(path) => {
+                if path.is_empty() {
+                    mcp.Tool.Result.error("read: argument \"path\" must not be empty")
+                } else {
+                    match try std.sys.Fs.lstat(path) {
+                        .Ok(stat) => {
+                            if stat.len > READ_HARD_MAX_BYTES {
+                                mcp.Tool.Result.error(
+                                    "read failed: ${path}: file has ${stat.len} bytes (limit ${READ_HARD_MAX_BYTES})",
+                                )
+                            } else {
+                                match try std.sys.Fs.read_regular_bounded(
+                                    path,
+                                    READ_HARD_MAX_BYTES,
+                                ) {
+                                    .Ok(bytes) => {
+                                        let text = bytes.into_str_lossy()
+                                        mcp.Tool.Result.text(clamp_read_text(text, READ_MAX_BYTES))
+                                    }
+                                    .Err(err) => match err {
+                                        std.sys.IoError { kind, path: p } => mcp.Tool.Result.error(
+                                            "read failed: ${p}: ${std.sys.IoKind.message(kind)}",
+                                        ),
+                                    },
+                                }
+                            }
+                        }
+                        .Err(err) => match err {
+                            std.sys.IoError { kind, path: p } => mcp.Tool.Result.error(
+                                "read failed: ${p}: ${std.sys.IoKind.message(kind)}",
+                            ),
+                        },
+                    }
+                }
+            }
+            .None => mcp.Tool.Result.error("read: missing required argument \"path\""),
+        },
+        "sensors" => mcp.Tool.Result.text(sensors_json()),
+        "presets" => mcp.Tool.Result.text(presets_json()),
+        _ => mcp.Tool.Result.error("Unknown tool: ${call.name}"),
+    }
+    let _ = st.server.reply_tool(sid, move res)
+}
+
+/// `pkg/http` Exchange layer bridging `/mcp` into the shared `mcp.http.Server`.
+/// Synchronous replies are finalized with `Server.finish_http_response` inside `handle`.
+/// A legacy `GET /mcp` listen stream is returned as a held `http.Outcome.Sse` response whose
+/// `SseConfig.heartbeat_ms` makes the reactor emit `: keepalive` comments until the peer closes.
+pub layer McpExchange(
+    state: std.sync.Shared<std.sync.Mutex<McpState>>,
+): http.Exchange needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    Hid,
+    Qjs,
+    Native,
+    Providers,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        mcp.http.register_routes(mut b, "/mcp", 1, 2, 3)?
+    }
+
+    fn handle(
+        meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(ans) {
+            return .Reply(move ans)
+        }
+        let is_get: bool = req.method() is .Get
+        std.sync.Shared.with_mutex<McpState, http.Outcome>(state) { mut st =>
+            let _ = evict_sessions(mut st, std.sys.Clock.now())
+            try {
+                let outcome = st.server.handle_http(req)?
+                let mcp.http.Outcome { response, event, stream_id, session_id, .. } = move outcome
+                if is_get && stream_id is .Some(sid) {
+                    match try mcp.http.to_http_response_head(response) {
+                        .Ok(head) => {
+                            record_listen_stream(mut st, meta.conn_id.raw(), sid, session_id ?? "")
+                            .Pull {
+                                head: move head,
+                                flight: http.FlightId.new(sid),
+                            }
+                        },
+                        .Err(_) => {
+                            let _ = st.server.finish_stream(sid)
+                            .Reply(http.Response.status(500))
+                        },
+                    }
+                } else {
+                    if stream_id is .Some(sid) {
+                        match move event {
+                            .Some(.CallTool { call }) => handle_tool_call(mut st, sid, session_id ?? "", call),
+                            _ => {}
+                        }
+                    }
+                    .Reply(st.server.finish_http_response(move response))
+                }
+            } catch {
+                mcp.http.Error { .. } => .Reply(http.Response.status(500)),
+                std.os.Errno { .. } => .Reply(http.Response.status(500)),
+            }
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let conn_raw: u64 = meta.conn_id.raw()
+        std.sync.Shared.with_mutex<McpState, ()>(state) { mut st =>
+            let kept: Vec<ListenStream> = []
+            let i: u64 = 0
+            while i < st.listen_streams.len() {
+                let ls = st.listen_streams.get_cloned(i) ?? ListenStream {
+                    conn_raw: 0u64,
+                    stream_id: 0u64,
+                    session_id: "",
+                }
+                if ls.conn_raw == conn_raw {
+                    let _ = st.server.finish_stream(ls.stream_id)
+                } else {
+                    kept.push(ls)
+                }
+                i += 1
+            }
+            st.listen_streams = kept
+        }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key: u64 = http.FlightId.raw(flight)
+        let now_ns: u64 = std.sys.Clock.now()
+        let now_ms: u64 = now_ns / 1_000_000u64
+        let plan = std.sync.Shared.with_mutex<McpState, PullPlan>(state) { mut st =>
+            let _ = evict_sessions(mut st, now_ns)
+            let idx = find_listen_stream_idx(st, key)
+            if idx < 0i64 {
+                PullPlan { data: std.bytes.Bytes.new(), step: http.PullStep.Done }
+            } else {
+                let ls = st.listen_streams.get_cloned(idx.to_u64()) ?? ListenStream { conn_raw: 0u64, stream_id: 0u64, session_id: "", last_keepalive_ms: 0u64 }
+                let frames = st.server.take_stream_frames(ls.stream_id)
+                let data = std.bytes.Bytes.new()
+                if frames.bytes.len() > 0u64 {
+                    data.push_bytes(frames.bytes.view_of())
+                }
+                if frames.finished {
+                    remove_listen_stream(mut st, ls.stream_id)
+                    PullPlan { data: data, step: http.PullStep.Done }
+                } else if data.len() > 0u64 {
+                    PullPlan { data: data, step: http.PullStep.More }
+                } else {
+                    let kept: Vec<McpNotification> = []
+                    let wrote = false
+                    let j: u64 = 0u64
+                    while j < st.notifications.len() {
+                        let n = st.notifications.get_cloned(j) ?? McpNotification { session_id: "", json: "" }
+                        if n.session_id == ls.session_id {
+                            let frame: str = format_sse_json_event(n.json.clone())
+                            data.push_str(frame)
+                            wrote = true
+                        } else {
+                            kept.push(n)
+                        }
+                        j += 1u64
+                    }
+                    st.notifications = kept
+                    if wrote {
+                        PullPlan { data: data, step: http.PullStep.More }
+                    } else if keepalive_due(ls.last_keepalive_ms, now_ms) {
+                        data.push_str(": keepalive\n\n")
+                        set_listen_keepalive(mut st, ls.stream_id, now_ms)
+                        PullPlan { data: data, step: http.PullStep.More }
+                    } else {
+                        if ls.last_keepalive_ms == 0u64 {
+                            set_listen_keepalive(mut st, ls.stream_id, now_ms)
+                        }
+                        PullPlan { data: data, step: http.PullStep.Wait }
+                    }
+                }
+            }
+        }
+        if plan.data.len() > 0u64 {
+            out.push_bytes(plan.data.view_of())
+        }
+        plan.step
+    }
+}
+
+/// Runs the SignalRGB-compatible MCP server on `port` (16037 for SignalRGB) until
+/// the server stops or fails. Prints `LISTENING http://127.0.0.1:<port>/mcp`.
+pub fn run_mcp(port: u16) -> u8
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Env,
+        http.WorkerLane,
+        http.PipeLane,
+        http.SseHub,
+        http.Ticker,
+        Hid,
+        Qjs,
+        Native,
+        Providers,
+    }
+{
+    let srv = new_server() catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodrgb mcp: server error: $message")
+            return 1u8
+        }
+        mcp.http.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodrgb mcp: server error: $message")
+            return 1u8
+        }
+    }
+    let hcfg = http.Config {
+        idle_ms: 30_000,
+        read_progress_ms: 30_000,
+        write_ms: 30_000,
+        ..srv.http_config()
+    }
+    let cfg_path = std.path.join(config_dir(), "settings.json")
+    let settings = load_settings_at(cfg_path)
+    let state = std.sync.Shared.new_mutex<McpState>(McpState {
+        server: move srv,
+        effect: settings.effect.clone(),
+        plugin_dirs: [],
+        listen_streams: [],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    try {
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig {
+            port,
+            config: hcfg,
+            tick_ms: .Some(20),
+            drain_ms: 200,
+        })?
+        defer handle.release()
+        std.sys.Stdio.write_out("LISTENING ${server_url(bound.port())}\n") ?? ()
+        provide { McpExchange(state) } { bound.run()? }
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(
+                "bloodrgb mcp: io error: ${path}: ${std.sys.IoKind.message(kind)}",
+            )
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("bloodrgb mcp: route error: $err")
+            1u8
+        }
+    }
+}

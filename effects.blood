@@ -1,0 +1,200 @@
+/// Canvas effects rendered in native Blood: solid colors and a hue rainbow.
+namespace bloodrgb
+
+fn hex_val(c: u8) -> i32 {
+    let n = c.to_i32()
+    if n >= 48 && n <= 57 { n - 48 }
+    else if n >= 97 && n <= 102 { n - 87 }
+    else if n >= 65 && n <= 70 { n - 55 }
+    else { -1 }
+}
+
+/// Parses 6 hex digits starting at byte `start` into an (r, g, b) triple.
+fn parse_hex_at(s: str, start: u64) -> Option<(u8, u8, u8)> {
+    if s.len() < start + 6 { return .None }
+    let r: i32 = 0
+    let g: i32 = 0
+    let b: i32 = 0
+    let k: u64 = 0
+    while k < 6 {
+        let v = hex_val(s.byte(start + k))
+        if v < 0 { return .None }
+        if k < 2 { r = r * 16 + v }
+        else if k < 4 { g = g * 16 + v }
+        else { b = b * 16 + v }
+        k += 1
+    }
+    .Some((r.to_u8(), g.to_u8(), b.to_u8()))
+}
+
+/// Parses "#rrggbb" or "rrggbb" into an (r, g, b) triple.
+pub fn parse_hex_color(s: str) -> Option<(u8, u8, u8)> {
+    if s.len() > 0 && s.byte(0) == 35u8 {
+        parse_hex_at(s, 1)
+    } else {
+        parse_hex_at(s, 0)
+    }
+}
+
+/// Decimal digits at `start` of `s` as a u32 (0 when there are none; saturates
+/// at 4294967295).
+fn parse_dec_at(s: str, start: u64) -> u32 {
+    let v: u32 = 0
+    let i: u64 = start
+    let any = false
+    let stop = false
+    while i < s.len() && !stop {
+        let c = s.byte(i).to_i32()
+        if c < 48 || c > 57 {
+            stop = true
+        } else {
+            let d: u32 = (c - 48).to_u32()
+            if v <= 429496729u32 { v = v * 10u32 + d }
+            any = true
+            i += 1
+        }
+    }
+    if any { v } else { 0u32 }
+}
+
+/// Effect spec: "rainbow" (or ""), "wave", "solid:#rrggbb" / "breathing:#rrggbb" /
+/// "gradient:#rrggbb:#rrggbb", "ambience" / "ambience:<monitor>", or a bare
+/// "#rrggbb" / "rrggbb". For "ambience" the monitor index (0 = primary, default 0)
+/// is stored in `Effect.r`.
+pub fn parse_effect(spec: str) -> Effect {
+    if spec.is_empty() || spec == "rainbow" {
+        Effect { kind: .Rainbow, r: 0, g: 0, b: 0 }
+    } else if spec == "wave" {
+        Effect { kind: .Wave, r: 0, g: 0, b: 0 }
+    } else if spec == "ambience" {
+        Effect { kind: .Ambience, r: 0, g: 0, b: 0 }
+    } else if spec.starts_with("ambience:") {
+        let mon: u32 = parse_dec_at(spec, 9)
+        let mon8: u8 = if mon > 255u32 { 255u8 } else { mon.to_u8() }
+        Effect { kind: .Ambience, r: mon8, g: 0, b: 0 }
+    } else if spec == "audio" {
+        Effect { kind: .Audio, r: 0, g: 0, b: 0 }
+    } else if spec.starts_with("audio:") {
+        let start: u64 = 6
+        let hs: u64 = if start < spec.len() && spec.byte(start) == 35u8 { start + 1 } else { start }
+        match parse_hex_at(spec, hs) {
+            .Some((r, g, b)) => Effect { kind: .Audio, r, g, b, audio_solid: true },
+            .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+        }
+    } else if spec.starts_with("breathing:") {
+        let start: u64 = 10
+        let hs: u64 = if start < spec.len() && spec.byte(start) == 35u8 { start + 1 } else { start }
+        let parsed = parse_hex_at(spec, hs)
+        match parsed {
+            .Some((r, g, b)) => Effect { kind: .Breathing, r, g, b },
+            .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+        }
+    } else if spec.starts_with("gradient:") {
+        let rest: u64 = 9
+        let first: u64 = if rest < spec.len() && spec.byte(rest) == 35u8 { rest + 1 } else { rest }
+        let end1: u64 = first + 6
+        let parsed = parse_hex_at(spec, first)
+        match parsed {
+            .Some((r1, g1, b1)) => {
+                if end1 < spec.len() && spec.byte(end1) == 58u8 && end1 + 1 < spec.len() {
+                    let second: u64 = if spec.byte(end1 + 1) == 35u8 { end1 + 2 } else { end1 + 1 }
+                    let second_parsed = parse_hex_at(spec, second)
+                    match second_parsed {
+                        .Some((r2, g2, b2)) => Effect { kind: .Gradient, r: r1, g: g1, b: b1, r2, g2, b2 },
+                        .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+                    }
+                } else {
+                    Effect { kind: .Rainbow, r: 0, g: 0, b: 0 }
+                }
+            }
+            .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+        }
+    } else if spec.starts_with("solid:") {
+        let n = spec.len()
+        let start: u64 = 6
+        let hs: u64 = if n > start && spec.byte(start) == 35u8 { start + 1 } else { start }
+        match parse_hex_at(spec, hs) {
+            .Some((r, g, b)) => Effect { kind: .Solid, r, g, b },
+            .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+        }
+    } else {
+        match parse_hex_color(spec) {
+            .Some((r, g, b)) => Effect { kind: .Solid, r, g, b },
+            .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+        }
+    }
+}
+
+/// Full-saturation, full-value hue to RGB (h in degrees).
+pub fn hue_rgb(h: u32) -> (u8, u8, u8) {
+    let hh: u32 = h % 360u32
+    let sector: u32 = hh / 60u32
+    let f: u32 = (hh % 60u32) * 255u32 / 60u32
+    if sector == 0u32 { (255u8, f.to_u8(), 0u8) }
+    else if sector == 1u32 { ((255u32 - f).to_u8(), 255u8, 0u8) }
+    else if sector == 2u32 { (0u8, 255u8, f.to_u8()) }
+    else if sector == 3u32 { (0u8, (255u32 - f).to_u8(), 255u8) }
+    else if sector == 4u32 { (f.to_u8(), 0u8, 255u8) }
+    else { (255u8, 0u8, (255u32 - f).to_u8()) }
+}
+
+/// Triangle-wave brightness for `Breathing`: 62-tick period, 0 at tick 0, 248 at tick 31.
+fn breathing_rgb(e: Effect, tick: u32) -> (u8, u8, u8) {
+    let s: u32 = tick % 62u32
+    let f: u32 = if s < 31u32 { s * 8u32 } else { (62u32 - s) * 8u32 }
+    let r: u32 = e.r.to_u32() * f / 248u32
+    let g: u32 = e.g.to_u32() * f / 248u32
+    let b: u32 = e.b.to_u32() * f / 248u32
+    (r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+/// Linear blend of the two gradient colors across x, spanning GRADIENT_SPAN columns.
+const GRADIENT_SPAN: u32 = 16u32
+
+fn gradient_rgb(e: Effect, x: u32) -> (u8, u8, u8) {
+    let t: u32 = if x < GRADIENT_SPAN { x } else { GRADIENT_SPAN }
+    let inv: u32 = GRADIENT_SPAN - t
+    let r: u32 = (e.r.to_u32() * inv + e.r2.to_u32() * t) / GRADIENT_SPAN
+    let g: u32 = (e.g.to_u32() * inv + e.g2.to_u32() * t) / GRADIENT_SPAN
+    let b: u32 = (e.b.to_u32() * inv + e.b2.to_u32() * t) / GRADIENT_SPAN
+    (r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+pub fn effect_color(e: Effect, x: u32, y: u32, tick: u32) -> (u8, u8, u8) {
+    match e.kind {
+        .Solid => (e.r, e.g, e.b),
+        .Rainbow => hue_rgb((x * 12u32 + y * 6u32 + tick * 4u32) % 360u32),
+        .Wave => hue_rgb((y * 20u32 + tick * 3u32) % 360u32),
+        .Breathing => breathing_rgb(e, tick),
+        .Gradient => gradient_rgb(e, x),
+        // Ambience reads the screen, which a pure fn cannot do: black here, and
+        // the engine's run_*_ambience paths substitute `sample_screen` canvases.
+        .Ambience => (0u8, 0u8, 0u8),
+        // Audio pulses the base color/rainbow with the live level in the engine.
+        .Audio => (0u8, 0u8, 0u8),
+    }
+}
+
+/// A canvas is a w*h grid of RGB bytes, row-major, that `device.color(x,y)` samples.
+pub struct Canvas {
+    w: i32,
+    h: i32,
+    rgb: Vec<u8>,
+}
+
+pub fn make_canvas(e: Effect, w: i32, h: i32, tick: u32) -> Canvas {
+    let rgb: Vec<u8> = []
+    if w > 0 && h > 0 {
+        let uw: u32 = w.to_u32()
+        let uh: u32 = h.to_u32()
+        for y in 0u32..uh {
+            for x in 0u32..uw {
+                let (r, g, b) = effect_color(e, x, y, tick)
+                rgb.push(r)
+                rgb.push(g)
+                rgb.push(b)
+            }
+        }
+    }
+    Canvas { w, h, rgb }
+}

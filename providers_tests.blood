@@ -1,0 +1,115 @@
+/// Tests for the best-effort hardware providers (GPU adapter names, GPU
+/// temperatures, fan RPMs, motherboard identity) and the combined `SysReport`.
+namespace bloodrgb
+
+test "gpu_names lists at least one non-empty adapter" {
+    provide { Providers } {
+        let names = gpu_names()
+        assert names.len() >= 1u64
+        for n in names {
+            assert !n.is_empty()
+        }
+    }
+}
+
+test "temperatures return plausible GPU readings and round-trip JSON" {
+    provide { Providers } {
+        let ts = temperatures()
+        for t in ts {
+            assert !t.name.is_empty()
+            assert t.name.starts_with("GPU ")
+            assert t.celsius > -40
+            assert t.celsius < 150
+        }
+        let raw = std.json.encode<Vec<Temperature>>(ts)
+        let back = std.json.decode<Vec<Temperature>>(raw)?
+        assert back.len() == ts.len()
+    }
+}
+
+test "fan_rpms is well formed and empty without a generic provider" {
+    provide { Providers } {
+        let fans = fan_rpms()
+        for f in fans {
+            assert !f.name.is_empty()
+            assert f.rpm > 0u32
+        }
+        let shape = std.json.decode<Vec<FanRpm>>(
+            "[{\"name\":\"Fan 0\",\"rpm\":1200},{\"name\":\"Fan 1\",\"rpm\":800}]",
+        )?
+        assert shape.len() == 2u64
+        assert shape[0].rpm == 1200u32
+        assert shape[1].name == "Fan 1"
+        // Nothing generic exists today, so the provider returns an empty list.
+        assert fans.len() == 0u64
+    }
+}
+
+test "motherboard is none or reports a non-empty product" {
+    provide { Providers } {
+        match motherboard() {
+            .Some(m) => {
+                assert !m.product.is_empty()
+                assert !m.manufacturer.is_empty()
+            }
+            .None => assert true,
+        }
+    }
+}
+
+test "provider structs encode and decode JSON" {
+    let t = Temperature { name: "GPU 0", celsius: 55 }
+    let tb = std.json.decode<Temperature>(std.json.encode<Temperature>(t))?
+    assert tb.name == "GPU 0"
+    assert tb.celsius == 55
+    let tdef = Temperature {}
+    assert tdef.name == "" && tdef.celsius == 0
+
+    let tlist = std.json.decode<Vec<Temperature>>(
+        "[{\"name\":\"GPU 0\",\"celsius\":55},{\"name\":\"GPU 1\",\"celsius\":61}]",
+    )?
+    assert tlist.len() == 2u64
+    assert tlist[1].name == "GPU 1"
+    assert tlist[1].celsius == 61
+
+    let f = FanRpm { name: "Fan 0", rpm: 1200u32 }
+    let fb = std.json.decode<FanRpm>(std.json.encode<FanRpm>(f))?
+    assert fb.name == "Fan 0"
+    assert fb.rpm == 1200u32
+    let fdef = FanRpm {}
+    assert fdef.name == "" && fdef.rpm == 0u32
+    let empty: Vec<FanRpm> = std.json.decode<Vec<FanRpm>>("[]")?
+    assert empty.len() == 0u64
+    let bad: Vec<FanRpm> = std.json.decode<Vec<FanRpm>>("not json") ?? []
+    assert bad.len() == 0u64
+
+    let m = Motherboard { manufacturer: "ACME", product: "Board X" }
+    let mb = std.json.decode<Motherboard>(std.json.encode<Motherboard>(m))?
+    assert mb.manufacturer == "ACME"
+    assert mb.product == "Board X"
+    let md = std.json.decode<Motherboard>("{}")?
+    assert md.manufacturer == "" && md.product == ""
+}
+
+test "sys_report_json includes system facts and provider sections" {
+    provide { Sys, Providers } {
+        let txt = sys_report_json()
+        assert txt.starts_with("{")
+        assert txt.contains("\"info\"")
+        assert txt.contains("\"gpu_names\"")
+        assert txt.contains("\"temperatures\"")
+        assert txt.contains("\"fans\"")
+        assert txt.contains("\"motherboard\"")
+        let rep = std.json.decode<SysReport>(txt)?
+        assert rep.gpu_names.len() >= 1u64
+        assert rep.fans.len() == 0u64
+        match rep.info {
+            .Some(i) => assert !i.computer_name.is_empty(),
+            .None => assert false,
+        }
+        match rep.motherboard {
+            .Some(m) => assert !m.product.is_empty(),
+            .None => assert true,
+        }
+    }
+}

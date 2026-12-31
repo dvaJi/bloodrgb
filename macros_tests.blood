@@ -1,0 +1,219 @@
+/// Tests for the Macroscripts host (WS-D): listing, executing, URL routing, Win32 probes.
+/// Samples live in testdata/macroscripts/{actions,inputs} (SignalRGB macroscripts).
+namespace bloodrgb
+
+fn macro_find_info(infos: Vec<MacroInfo>, name: str) -> Option<MacroInfo> {
+    for info in infos {
+        if info.name == name { return .Some(info.clone()) }
+    }
+    .None
+}
+
+fn macro_route_name(r: ActionRoute) -> str {
+    match r {
+        .ApplyEffect { name } => name.clone(),
+        .ApplyLayout { name } => name.clone(),
+        .ApplyLcdProfile { name } => name.clone(),
+        .View { page } => page.clone(),
+        .PlayPlaylist { name } => name.clone(),
+        .SetDeviceEnabled { name, on } => name.clone(),
+        .Other { url } => url.clone(),
+        _ => "",
+    }
+}
+
+test "macroscripts list_actions sees the sample actions with names from the scripts" {
+    provide { Macro } {
+        let actions = list_actions("testdata/macroscripts/actions")
+        assert actions.len() == 4u64
+        let names: Vec<str> = []
+        for a in actions {
+            assert a.kind == "action"
+            assert a.name.len() > 0u64
+            assert a.description.len() > 0u64
+            assert a.file.ends_with(".js")
+            names.push(a.name.clone())
+        }
+        assert names.contains("Activate Effect")
+        assert names.contains("Activate Next Effect")
+        assert names.contains("Set Global Brightness")
+        assert names.contains("Play/Pause Canvas")
+
+        let found = macro_find_info(actions, "Activate Effect")
+        match found {
+            .Some(info) => {
+                assert info.description == "Activates an installed effect."
+                assert info.options.is_array()
+                assert info.options.len() == 1u64
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "macroscripts list_inputs sees the sample inputs" {
+    provide { Macro } {
+        let inputs = list_inputs("testdata/macroscripts/inputs")
+        assert inputs.len() == 2u64
+        let names: Vec<str> = []
+        for i in inputs {
+            assert i.kind == "input"
+            assert i.description.len() > 0u64
+            names.push(i.name.clone())
+        }
+        assert names.contains("Application Started")
+        assert names.contains("System Idle")
+    }
+}
+
+test "macroscripts list_actions on a missing directory is empty" {
+    provide { Macro } {
+        let none = list_actions("testdata/macroscripts/does_not_exist")
+        assert none.len() == 0u64
+    }
+}
+
+test "macroscripts execute_action runs Activate Effect with its default option" {
+    provide { Macro } {
+        let urls = execute_action("testdata/macroscripts/actions/Activate Effect.js")
+        assert urls.len() == 1u64
+        assert urls[0] == "effect/apply/Rainbow"
+        match parse_action_url(urls[0]) {
+            .ApplyEffect { name } => assert name == "Rainbow",
+            _ => assert false,
+        }
+    }
+}
+
+test "macroscripts execute_action maps signalrgb calls to action URLs" {
+    provide { Macro } {
+        // Set Global Brightness: defaults TargetMode="Set", TargetBrightness=100.
+        let bright = execute_action("testdata/macroscripts/actions/Set Global Brightness.js")
+        assert bright.len() == 1u64
+        assert bright[0] == "brightness/set/100"
+        match parse_action_url(bright[0]) {
+            .SetBrightness { value } => assert value == 100i64,
+            _ => assert false,
+        }
+
+        // Activate Next Effect calls signalrgb.SelectNextEffect().
+        let next = execute_action("testdata/macroscripts/actions/Activate Next Effect.js")
+        assert next.len() == 1u64
+        assert next[0] == "effect/next"
+        match parse_action_url(next[0]) {
+            .NextEffect => assert true,
+            _ => assert false,
+        }
+
+        // Play/Pause Canvas toggles: GetCanvasPauseState() is false, so it pauses.
+        let canvas = execute_action("testdata/macroscripts/actions/Play Pause Canvas.js")
+        assert canvas.len() == 1u64
+        assert canvas[0] == "canvas/pause/true"
+        match parse_action_url(canvas[0]) {
+            .PauseCanvas { paused } => assert paused,
+            _ => assert false,
+        }
+    }
+}
+
+test "macroscripts execute_action on an input script emits nothing" {
+    provide { Macro } {
+        let urls = execute_action("testdata/macroscripts/inputs/Application Started.js")
+        assert urls.len() == 0u64
+    }
+}
+
+test "macroscripts parse_action_url maps the shipped URL forms" {
+    assert macro_route_name(parse_action_url("effect/apply/Rainbow")) == "Rainbow"
+    match parse_action_url("effect/apply/Aurora") {
+        .ApplyEffect { name } => assert name == "Aurora",
+        _ => assert false,
+    }
+    match parse_action_url("effect/next") {
+        .NextEffect => assert true,
+        _ => assert false,
+    }
+    match parse_action_url("effect/previous") {
+        .PreviousEffect => assert true,
+        _ => assert false,
+    }
+    match parse_action_url("effect/preset/Rainbow/Night") {
+        .ApplyEffectPreset { effect, preset } => assert effect == "Rainbow" && preset == "Night",
+        _ => assert false,
+    }
+    match parse_action_url("effect/shuffle/true") {
+        .SetEffectShuffle { on } => assert on,
+        _ => assert false,
+    }
+    match parse_action_url("brightness/set/75") {
+        .SetBrightness { value } => assert value == 75i64,
+        _ => assert false,
+    }
+    match parse_action_url("brightness/increment/-10") {
+        .AdjustBrightness { delta } => assert delta == -10i64,
+        _ => assert false,
+    }
+    match parse_action_url("layout/apply/My Layout") {
+        .ApplyLayout { name } => assert name == "My Layout",
+        _ => assert false,
+    }
+    match parse_action_url("layout/applyprevious") {
+        .PreviousLayout => assert true,
+        _ => assert false,
+    }
+    match parse_action_url("lcdprofile/apply/Work?device=LCD%201") {
+        .ApplyLcdProfile { name } => assert name == "Work",
+        _ => assert false,
+    }
+    match parse_action_url("lcdprofile/applyprevious") {
+        .PreviousLcdProfile => assert true,
+        _ => assert false,
+    }
+    match parse_action_url("lcdprofile/previous") {
+        .PreviousLcdProfile => assert true,
+        _ => assert false,
+    }
+    match parse_action_url("lcdprofile/next") {
+        .NextLcdProfile => assert true,
+        _ => assert false,
+    }
+    match parse_action_url("view/macros") {
+        .View { page } => assert page == "macros",
+        _ => assert false,
+    }
+    match parse_action_url("app/raiseWindow") {
+        .RaiseWindow => assert true,
+        _ => assert false,
+    }
+    match parse_action_url("canvas/pause/false") {
+        .PauseCanvas { paused } => assert !paused,
+        _ => assert false,
+    }
+    match parse_action_url("playlist/play/Chill") {
+        .PlayPlaylist { name } => assert name == "Chill",
+        _ => assert false,
+    }
+    match parse_action_url("playlist/stop") {
+        .StopPlaylist => assert true,
+        _ => assert false,
+    }
+    match parse_action_url("device/enabled/Keyboard/true") {
+        .SetDeviceEnabled { name, on } => assert name == "Keyboard" && on,
+        _ => assert false,
+    }
+    match parse_action_url("mystery/route?x=1") {
+        .Other { url } => assert url == "mystery/route?x=1",
+        _ => assert false,
+    }
+}
+
+test "macroscripts win32 probes report the foreground process and idle time" {
+    provide { Macro } {
+        let name = foreground_process()
+        assert name.len() > 0u64
+        assert !name.contains("/")
+        let ms = idle_ms()
+        assert ms >= 0u64
+        assert ms < 1000000000000u64
+    }
+}

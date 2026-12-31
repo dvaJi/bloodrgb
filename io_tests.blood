@@ -1,0 +1,117 @@
+/// Tests for the IO backends: serial, system info/process helpers, and SMBus availability.
+namespace bloodrgb
+
+test "serial enumerates COM ports as a well-formed json list" {
+    provide { Serial } {
+        let ports = serial_list()
+        for p in ports {
+            assert !p.is_empty()
+            assert p.starts_with("COM")
+        }
+    }
+}
+
+test "serial rejects missing ports and invalid handles fail cleanly" {
+    provide { Serial } {
+        let h = serial_open("bloodrgb_no_such_com_port", 115200u32)
+        assert h == 0i64
+        let empty = serial_open("", 9600u32)
+        assert empty == 0i64
+        assert serial_write(h, b"ping") < 0
+        assert serial_write(h, []) < 0
+        let buf = Vec.filled<u8>(8, 0)
+        assert serial_read(h, mut buf, 10) < 0
+        assert serial_read(h, mut buf, 0) < 0
+        serial_close(h)
+        serial_close(empty)
+        serial_close(0i64)
+    }
+}
+
+test "sys info decodes os cpu ram and host name" {
+    provide { Sys } {
+        let raw = sys_info_json()
+        assert raw.starts_with("{")
+        assert raw.contains("\"os_version\"")
+        assert raw.contains("\"ram_mb\"")
+        match sys_info() {
+            .Some(info) => {
+                assert info.os_version.len() > 0u64
+                assert info.os_version.contains(".")
+                assert info.computer_name.len() > 0u64
+                assert info.cpu_name.len() > 0u64
+                assert info.ram_mb > 0u64
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "sysinfo json round-trips and tolerates a missing user_name" {
+    let s = SysInfo {
+        os_version: "10.0.19045",
+        computer_name: "PC",
+        cpu_name: "CPU",
+        ram_mb: 4096u64,
+        user_name: "u",
+    }
+    let j = std.json.encode(s)
+    let back = std.json.decode<SysInfo>(j)?
+    assert back.os_version == "10.0.19045"
+    assert back.computer_name == "PC"
+    assert back.cpu_name == "CPU"
+    assert back.ram_mb == 4096u64
+    assert back.user_name == "u"
+
+    let sparse = "{\"os_version\":\"0.0.0\",\"computer_name\":\"c\",\"cpu_name\":\"x\",\"ram_mb\":1}"
+    let d = std.json.decode<SysInfo>(sparse)?
+    assert d.user_name == ""
+
+    let defaulted = SysInfo { os_version: "a", computer_name: "b", cpu_name: "c", ram_mb: 1u64 }
+    assert defaulted.user_name == ""
+}
+
+test "process list is non-empty and process_running agrees with it" {
+    provide { Sys } {
+        let names = process_names()
+        assert names.len() >= 1u64
+        for n in names {
+            assert !n.is_empty()
+        }
+        let seen_running = false
+        for n in names {
+            if process_running(n) {
+                seen_running = true
+                break
+            }
+        }
+        assert seen_running
+        let missing = "__bloodrgb_io_test_no_such_process__.exe"
+        assert !process_running(missing)
+        assert !process_running("__bloodrgb_io_test_no_such_process__")
+        assert !process_running("")
+    }
+}
+
+test "kill_processes with a nonexistent name terminates nothing" {
+    provide { Sys } {
+        assert kill_processes("__bloodrgb_io_test_no_such_process__.exe") == 0
+        assert kill_processes("") == 0
+    }
+}
+
+test "bus backend reports unavailable instead of faking success" {
+    provide { Bus } {
+        if bus_available() {
+            // PawnIO + signed SMBus module present: calls must stay well-formed.
+            assert bus_kind() >= 1 && bus_kind() <= 3
+            let _ = bus_read_byte(0x50, 0x00)
+            assert bus_write_byte(0x50, 0x00, 1u8) <= 0
+        } else {
+            assert !bus_available()
+            assert bus_kind() == 0
+            assert bus_read_byte(0x50, 0x00).is_none()
+            assert bus_write_byte(0x50, 0x00, 1u8) < 0
+        }
+    }
+}

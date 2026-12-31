@@ -1,0 +1,49 @@
+/// SignalRGB component descriptors (Components/*.json): physical LED layouts
+/// of fans, strips, water blocks and other lighting components.
+namespace bloodrgb
+
+/// One component JSON file (SignalRGB `Components/`). Keys measured across the
+/// reference corpus: ProductName, DisplayName, Brand, Type, LedCount, Width,
+/// Height, LedMapping (flat row-major LED index positions), LedCoordinates
+/// ([x, y] per LED; absent in some files), LedNames, Image (absent in some
+/// files, defaults to "").
+@derive(std.Json)
+pub struct ComponentDef {
+    @std.Json(rename: "ProductName") product_name: str,
+    @std.Json(rename: "DisplayName") display_name: str = "",
+    @std.Json(rename: "Brand") brand: str = "",
+    @std.Json(rename: "Type") kind: str = "",
+    @std.Json(rename: "LedCount") led_count: u32 = 0,
+    @std.Json(rename: "Width") width: u32 = 0,
+    @std.Json(rename: "Height") height: u32 = 0,
+    @std.Json(rename: "LedMapping") led_mapping: Vec<i64> = [],
+    @std.Json(rename: "LedCoordinates") led_coordinates: Vec<Vec<i32>> = [],
+    @std.Json(rename: "LedNames") led_names: Vec<str> = [],
+    @std.Json(rename: "Image") image: str = "",
+}
+
+/// One component definition found on disk: its file path and decoded contents.
+pub struct ComponentEntry {
+    path: str,
+    def: ComponentDef,
+}
+
+/// Recursively loads every `.json` component file under `dir`. Files that are
+/// unreadable, empty or malformed JSON are skipped.
+pub fn load_components(dir: str) -> Vec<ComponentEntry> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    collect_files(dir, ".json", mut files)
+    let out: Vec<ComponentEntry> = []
+    for f in files {
+        let txt = std.sys.Fs.read_text(f) ?? ""
+        if !txt.is_empty() {
+            let parsed: Option<ComponentDef> = try {
+                .Some(std.json.decode<ComponentDef>(txt)?)
+            } catch { e => .None }
+            if parsed is .Some(def) {
+                out.push(ComponentEntry { path: f.clone(), def })
+            }
+        }
+    }
+    out
+}

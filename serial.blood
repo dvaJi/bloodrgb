@@ -1,0 +1,89 @@
+/// Windows serial (COM) port enumeration and I/O bindings.
+namespace bloodrgb
+
+extern service Serial {
+    fn list_json(mut out: [u8]) -> i32 = "serial_list_json"
+    fn open(port: std.ffi.CStr, baud: i32) -> i64 = "serial_open"
+    fn open_ex(port: std.ffi.CStr, baud: i32, data_bits: i32, stop_bits: i32, parity: i32) -> i64 = "serial_open_ex"
+    fn port_info_json(port: std.ffi.CStr, mut out: [u8]) -> i32 = "serial_port_info_json"
+    fn write(h: i64, data: [u8]) -> i32 = "serial_write"
+    fn read(h: i64, mut buf: [u8], timeout_ms: i32) -> i32 = "serial_read"
+    fn close(h: i64) = "serial_close"
+}
+
+/// Enumerates present COM ports, e.g. ["COM1", "COM3"] (empty when none are present).
+pub fn serial_list() -> Vec<str> needs { Serial } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = Serial.list_json(mut buf)
+    if n <= 0 { return [] }
+    let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+    if s.is_empty() { return [] }
+    let ports: Vec<str> = std.json.decode<Vec<str>>(s) ?? []
+    ports
+}
+
+/// Metadata for one COM port as reported by Windows (best effort).
+@derive(std.Json)
+pub struct SerialPortInfo {
+    @std.Json(rename: "portName") port_name: str = "",
+    @std.Json(rename: "vendorId") vendor_id: u32 = 0,
+    @std.Json(rename: "productId") product_id: u32 = 0,
+    manufacturer: str = "",
+    product: str = "",
+    @std.Json(rename: "serialNumber") serial_number: str = "",
+}
+
+/// Opens `name` (e.g. "COM3") at `baud` with 8N1 framing. Returns an opaque handle, 0 on failure.
+pub fn serial_open(name: str, baud: u32) -> i64 needs { Serial } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c""
+        Serial.open(cname, baud.to_i32())
+    }
+}
+
+/// Opens `name` with explicit framing: `data_bits` 5..8, `stop_bits` 0 = One,
+/// 1 = OneAndHalf, 2 = Two, `parity` 0 = None, 1 = Odd, 2 = Even, 3 = Mark,
+/// 4 = Space. Returns an opaque handle, 0 on failure.
+pub fn serial_open_ex(name: str, baud: u32, data_bits: u32, stop_bits: u32, parity: u32) -> i64 needs { Serial } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c""
+        Serial.open_ex(cname, baud.to_i32(), data_bits.to_i32(), stop_bits.to_i32(), parity.to_i32())
+    }
+}
+
+/// Best-effort port info (vendor/product ids, manufacturer, product, serial).
+/// Unknown ports still decode to a `SerialPortInfo` with zero ids and empty strings;
+/// an empty name or a failed query yields `None`.
+pub fn serial_port_info(port: str) -> Option<SerialPortInfo> needs { Serial } {
+    if port.is_empty() { return .None }
+    let buf = Vec.filled<u8>(2048, 0)
+    let n = serial_port_info_raw(port, mut buf)
+    if n <= 0 { return .None }
+    let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+    if s.is_empty() { return .None }
+    let info = std.json.decode<SerialPortInfo>(s) ?? SerialPortInfo {}
+    .Some(info)
+}
+
+fn serial_port_info_raw(port: str, mut buf: [u8]) -> i32 needs { Serial } {
+    provide { std.mem.Arena } {
+        let cport = std.ffi.CStr.from_str(port) ?? c""
+        Serial.port_info_json(cport, mut buf)
+    }
+}
+
+/// Writes all bytes to the open port. Returns bytes written, negative on error.
+pub fn serial_write(h: i64, data: [u8]) -> i32 needs { Serial } {
+    Serial.write(h, data)
+}
+
+/// Reads up to `buf.len()` bytes, waiting at most `timeout_ms` (negative blocks until full).
+/// Returns bytes read, 0 when the timeout elapsed with no data, negative on error.
+pub fn serial_read(h: i64, mut buf: [u8], timeout_ms: i32) -> i32 needs { Serial } {
+    Serial.read(h, mut buf, timeout_ms)
+}
+
+/// Closes a handle returned by `serial_open`; 0 is a no-op.
+pub fn serial_close(h: i64) needs { Serial } {
+    Serial.close(h)
+}

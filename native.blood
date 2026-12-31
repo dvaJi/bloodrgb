@@ -1,0 +1,33 @@
+/// Native Blood plugin loader: Blood-built DLLs (cdylib) exporting the bloodrgb_native_* ABI.
+namespace bloodrgb
+
+extern service Native {
+    fn load(path: std.ffi.CStr) -> i64 = "nat_load"
+    fn free(h: i64) = "nat_free"
+    fn info(h: i64, mut out: [u8]) -> i32 = "nat_info"
+    fn validate(h: i64, iface: i32, usage: i32, usage_page: i32) -> i32 = "nat_validate"
+    fn open(h: i64, path: [u8]) -> u64 = "nat_open"
+    fn render(h: i64, dev: u64, rgb: [u8], w: i32, hgt: i32) -> i32 = "nat_render"
+    fn shutdown(h: i64, dev: u64) -> i32 = "nat_shutdown"
+}
+
+/// Loads a native Blood plugin DLL, reads its JSON descriptor and appends it.
+pub fn add_native_plugin(path: str, mut entries: Vec<PluginEntry>) -> bool needs { Native, std.sys.Stdio } {
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) ?? c""
+        let h = Native.load(cp)
+        if h == 0 { return false }
+        defer Native.free(h)
+        let buf = Vec.filled<u8>(65536, 0)
+        let n = Native.info(h, mut buf)
+        if n <= 0 { return false }
+        let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+        if s.is_empty() { return false }
+        let info = try { std.json.decode<PluginInfo>(s)? } catch { e => {
+            std.sys.Stdio.eprintln("bloodrgb: bad descriptor in ${path}")
+            return false
+        } }
+        entries.push(PluginEntry { path: path.clone(), info, native: true })
+        true
+    }
+}

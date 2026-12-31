@@ -1,0 +1,514 @@
+/// Tests for mDNS (DNS-SD) parsing and browsing (mdns.blood + vendor/mdns_win.c).
+/// Deterministic tests build raw DNS messages by hand; the two live browse
+/// tests only assert bounded runtime and a gracile empty/valid result.
+namespace bloodrgb
+
+fn put_ascii(mut b: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        b.push_byte(s.byte(i))
+        i += 1u64
+    }
+}
+
+fn mdns_name_len(name: str) -> u16 {
+    let n = name.len()
+    let total: u64 = 1u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || name.byte(i) == 46u8 {
+            let l = i - start
+            if l > 0u64 { total += l + 1u64 }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    total.to_u16()
+}
+
+fn put_name(mut b: std.bytes.Bytes, name: str) {
+    let n = name.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || name.byte(i) == 46u8 {
+            let l = i - start
+            if l > 0u64 {
+                b.push_byte(l.to_u8())
+                let k = start
+                while k < i {
+                    b.push_byte(name.byte(k))
+                    k += 1u64
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    b.push_byte(0u8)
+}
+
+fn put_ptr(mut b: std.bytes.Bytes, off: u64) {
+    b.push_byte((0xC0u64 | ((off >> 8u64) & 0x3Fu64)).to_u8())
+    b.push_byte((off & 0xFFu64).to_u8())
+}
+
+fn put_header(mut b: std.bytes.Bytes, qd: u16, an: u16, ns: u16, ar: u16) {
+    b.push_u16_be(0u16)
+    b.push_u16_be(0x8400u16)
+    b.push_u16_be(qd)
+    b.push_u16_be(an)
+    b.push_u16_be(ns)
+    b.push_u16_be(ar)
+}
+
+fn put_ptr_record(mut b: std.bytes.Bytes, owner: str, target: str, ttl: u32) {
+    put_name(mut b, owner)
+    b.push_u16_be(12u16)
+    b.push_u16_be(1u16)
+    b.push_u32_be(ttl)
+    b.push_u16_be(mdns_name_len(target))
+    put_name(mut b, target)
+}
+
+fn put_srv_record(
+    mut b: std.bytes.Bytes,
+    owner: str,
+    target: str,
+    port: u16,
+    priority: u16,
+    weight: u16,
+    ttl: u32,
+) {
+    put_name(mut b, owner)
+    b.push_u16_be(33u16)
+    b.push_u16_be(1u16)
+    b.push_u32_be(ttl)
+    b.push_u16_be(mdns_name_len(target) + 6u16)
+    b.push_u16_be(priority)
+    b.push_u16_be(weight)
+    b.push_u16_be(port)
+    put_name(mut b, target)
+}
+
+fn put_txt_record(mut b: std.bytes.Bytes, owner: str, txt: [str], ttl: u32) {
+    put_name(mut b, owner)
+    b.push_u16_be(16u16)
+    b.push_u16_be(1u16)
+    b.push_u32_be(ttl)
+    let total: u64 = 0u64
+    for s in txt {
+        total += 1u64 + s.len()
+    }
+    b.push_u16_be(total.to_u16())
+    for s in txt {
+        b.push_byte(s.len().to_u8())
+        put_ascii(mut b, s.clone())
+    }
+}
+
+fn put_a_record(mut b: std.bytes.Bytes, owner: str, a: u8, c: u8, d: u8, e: u8, ttl: u32) {
+    put_name(mut b, owner)
+    b.push_u16_be(1u16)
+    b.push_u16_be(1u16)
+    b.push_u32_be(ttl)
+    b.push_u16_be(4u16)
+    b.push_byte(a)
+    b.push_byte(c)
+    b.push_byte(d)
+    b.push_byte(e)
+}
+
+fn build_wled_basic() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_header(mut b, 0u16, 4u16, 0u16, 0u16)
+    put_ptr_record(mut b, "_wled._tcp.local", "wled-abc._wled._tcp.local", 120u32)
+    put_srv_record(mut b, "wled-abc._wled._tcp.local", "wled-abc.local", 80u16, 0u16, 0u16, 120u32)
+    let txt: Vec<str> = ["ver=0.14.0", "mac=AABBCC"].to_vec()
+    put_txt_record(mut b, "wled-abc._wled._tcp.local", txt.view_of(), 120u32)
+    put_a_record(mut b, "wled-abc.local", 192u8, 168u8, 1u8, 50u8, 120u32)
+    b
+}
+
+fn raw_parse_json(bytes: [u8]) -> str needs { Mdns } {
+    let out = Vec.zeroed_u8(65536)
+    let n = Mdns.parse_response(bytes, mut out)
+    if n <= 0 { "" } else {
+        let len = n.to_u64()
+        if len > out.len() { "" } else {
+            std.text.from_utf8_slice(out.slice(0, len)) ?? ""
+        }
+    }
+}
+
+test "mdns parses PTR SRV TXT A into one WLED service" {
+    provide { Mdns } {
+        let b = build_wled_basic()
+        let res = mdns_parse(b.view_of())
+        assert res.records.len() == 4u64
+        assert res.services.len() == 1u64
+
+        let r0 = res.records.get_cloned(0) ?? MdnsRecord {}
+        let r1 = res.records.get_cloned(1) ?? MdnsRecord {}
+        let r2 = res.records.get_cloned(2) ?? MdnsRecord {}
+        let r3 = res.records.get_cloned(3) ?? MdnsRecord {}
+        assert r0.name == "_wled._tcp.local"
+        assert r0.kind == "PTR" && r0.ttl == 120
+        assert r0.target == "wled-abc._wled._tcp.local"
+        assert r1.name == "wled-abc._wled._tcp.local"
+        assert r1.kind == "SRV" && r1.ttl == 120
+        assert r1.port == 80 && r1.priority == 0 && r1.weight == 0
+        assert r1.target == "wled-abc.local"
+        assert r2.name == "wled-abc._wled._tcp.local"
+        assert r2.kind == "TXT" && r2.ttl == 120
+        assert r2.txt.len() == 2u64
+        assert (r2.txt.get_cloned(0) ?? "") == "ver=0.14.0"
+        assert (r2.txt.get_cloned(1) ?? "") == "mac=AABBCC"
+        assert r3.name == "wled-abc.local"
+        assert r3.kind == "A" && r3.ttl == 120 && r3.ip == "192.168.1.50"
+
+        let s = res.services.get_cloned(0) ?? MdnsService {}
+        assert s.instance == "wled-abc"
+        assert s.service == "_wled._tcp.local"
+        assert s.host == "wled-abc.local"
+        assert s.port == 80 && s.ip == "192.168.1.50"
+        assert s.txt.len() == 2u64
+        assert (s.txt.get_cloned(0) ?? "") == "ver=0.14.0"
+        assert (s.txt.get_cloned(1) ?? "") == "mac=AABBCC"
+
+        // The JSON `type` rename and the TXT kv map are part of the C schema.
+        let enc = std.json.encode<MdnsRecord>(r0)
+        assert enc.contains("\"type\":\"PTR\"")
+        assert enc.contains("\"name\":\"_wled._tcp.local\"")
+        let raw = raw_parse_json(b.view_of())
+        assert raw.contains("\"kv\":{\"ver\":\"0.14.0\",\"mac\":\"AABBCC\"}")
+        assert raw.contains("\"services\":[{\"instance\":\"wled-abc\",\"service\":\"_wled._tcp.local\",\"host\":\"wled-abc.local\",\"port\":80,\"ip\":\"192.168.1.50\",\"txt\":[\"ver=0.14.0\",\"mac=AABBCC\"]}]")
+    }
+}
+
+test "mdns resolves 0xC0 name compression pointers" {
+    provide { Mdns } {
+        let b = std.bytes.Bytes.new()
+        put_header(mut b, 0u16, 4u16, 0u16, 0u16)
+        let owner_off = b.len()
+        put_name(mut b, "_wled._tcp.local")
+
+        // PTR: owner full, target = "wled-abc" label + pointer to owner.
+        b.push_u16_be(12u16)
+        b.push_u16_be(1u16)
+        b.push_u32_be(120u32)
+        let target_off = b.len() + 2u64
+        b.push_u16_be(11u16) // 1 + 8 + 2
+        b.push_byte(8u8)
+        put_ascii(mut b, "wled-abc")
+        put_ptr(mut b, owner_off)
+
+        // SRV: owner pointer to the PTR target; target "wled-abc.local" full.
+        put_ptr(mut b, target_off)
+        b.push_u16_be(33u16)
+        b.push_u16_be(1u16)
+        b.push_u32_be(120u32)
+        b.push_u16_be(22u16) // 6 + 16
+        b.push_u16_be(0u16)
+        b.push_u16_be(0u16)
+        b.push_u16_be(80u16)
+        let srv_target_off = b.len()
+        put_name(mut b, "wled-abc.local")
+
+        // TXT: owner pointer to the PTR target.
+        put_ptr(mut b, target_off)
+        b.push_u16_be(16u16)
+        b.push_u16_be(1u16)
+        b.push_u32_be(120u32)
+        b.push_u16_be(20u16) // (1+8) + (1+10)
+        b.push_byte(8u8)
+        put_ascii(mut b, "ver=0.14")
+        b.push_byte(10u8)
+        put_ascii(mut b, "mac=AABBCC")
+
+        // A: owner pointer to the SRV target.
+        put_ptr(mut b, srv_target_off)
+        b.push_u16_be(1u16)
+        b.push_u16_be(1u16)
+        b.push_u32_be(120u32)
+        b.push_u16_be(4u16)
+        b.push_byte(192u8)
+        b.push_byte(168u8)
+        b.push_byte(1u8)
+        b.push_byte(50u8)
+
+        let res = mdns_parse(b.view_of())
+        assert res.records.len() == 4u64
+        let r0 = res.records.get_cloned(0) ?? MdnsRecord {}
+        let r1 = res.records.get_cloned(1) ?? MdnsRecord {}
+        let r2 = res.records.get_cloned(2) ?? MdnsRecord {}
+        let r3 = res.records.get_cloned(3) ?? MdnsRecord {}
+        assert r0.target == "wled-abc._wled._tcp.local"
+        assert r1.name == "wled-abc._wled._tcp.local"
+        assert r1.target == "wled-abc.local" && r1.port == 80
+        assert r2.name == "wled-abc._wled._tcp.local"
+        assert r2.txt.len() == 2u64
+        assert r3.name == "wled-abc.local" && r3.ip == "192.168.1.50"
+        assert res.services.len() == 1u64
+        let s = res.services.get_cloned(0) ?? MdnsService {}
+        assert s.instance == "wled-abc" && s.service == "_wled._tcp.local"
+        assert s.host == "wled-abc.local" && s.port == 80 && s.ip == "192.168.1.50"
+    }
+}
+
+test "mdns joins multiple instances and chooses the first A record" {
+    provide { Mdns } {
+        let b = std.bytes.Bytes.new()
+        put_header(mut b, 0u16, 8u16, 0u16, 0u16)
+        put_ptr_record(mut b, "_wled._tcp.local", "wled-abc._wled._tcp.local", 120u32)
+        put_srv_record(mut b, "wled-abc._wled._tcp.local", "wled-abc.local", 80u16, 0u16, 0u16, 120u32)
+        put_a_record(mut b, "wled-abc.local", 192u8, 168u8, 1u8, 50u8, 120u32)
+        put_a_record(mut b, "wled-abc.local", 192u8, 168u8, 1u8, 99u8, 120u32)
+        let txt: Vec<str> = ["ver=0.14"].to_vec()
+        put_txt_record(mut b, "wled-abc._wled._tcp.local", txt.view_of(), 120u32)
+        put_ptr_record(mut b, "_wled._tcp.local", "wled-def._wled._tcp.local", 120u32)
+        put_srv_record(mut b, "wled-def._wled._tcp.local", "wled-def.local", 81u16, 0u16, 0u16, 120u32)
+        put_a_record(mut b, "wled-def.local", 192u8, 168u8, 1u8, 77u8, 120u32)
+
+        let res = mdns_parse(b.view_of())
+        assert res.records.len() == 8u64
+        assert res.services.len() == 2u64
+        let s0 = res.services.get_cloned(0) ?? MdnsService {}
+        let s1 = res.services.get_cloned(1) ?? MdnsService {}
+        assert s0.instance == "wled-abc" && s0.port == 80
+        assert s0.ip == "192.168.1.50" // first A wins over 192.168.1.99
+        assert s0.txt.len() == 1u64
+        assert s1.instance == "wled-def" && s1.host == "wled-def.local"
+        assert s1.port == 81 && s1.ip == "192.168.1.77"
+        assert s1.txt.len() == 0u64
+    }
+}
+
+test "mdns missing A or SRV pieces default to empty" {
+    provide { Mdns } {
+        let b = std.bytes.Bytes.new()
+        put_header(mut b, 0u16, 3u16, 0u16, 0u16)
+        put_ptr_record(mut b, "_wled._tcp.local", "wled-ghost._wled._tcp.local", 120u32)
+        put_srv_record(mut b, "wled-ghost._wled._tcp.local", "ghost.local", 90u16, 0u16, 0u16, 120u32)
+        put_ptr_record(mut b, "_wled._tcp.local", "wled-nosrv._wled._tcp.local", 120u32)
+
+        let res = mdns_parse(b.view_of())
+        assert res.records.len() == 3u64
+        assert res.services.len() == 2u64
+        let s0 = res.services.get_cloned(0) ?? MdnsService {}
+        let s1 = res.services.get_cloned(1) ?? MdnsService {}
+        assert s0.instance == "wled-ghost" && s0.host == "ghost.local" && s0.port == 90
+        assert s0.ip.is_empty() && s0.txt.len() == 0u64
+        assert s1.instance == "wled-nosrv"
+        assert s1.host.is_empty() && s1.port == 0 && s1.ip.is_empty()
+    }
+}
+
+test "mdns TXT preserves empty strings and a=b=c values" {
+    provide { Mdns } {
+        let b = std.bytes.Bytes.new()
+        put_header(mut b, 0u16, 4u16, 0u16, 0u16)
+        put_ptr_record(mut b, "_wled._tcp.local", "wled-txt._wled._tcp.local", 120u32)
+        put_srv_record(mut b, "wled-txt._wled._tcp.local", "wled-txt.local", 80u16, 0u16, 0u16, 120u32)
+        let txt: Vec<str> = ["ver=0.14", "", "a=b=c", "flag"].to_vec()
+        put_txt_record(mut b, "wled-txt._wled._tcp.local", txt.view_of(), 120u32)
+        put_a_record(mut b, "wled-txt.local", 10u8, 0u8, 0u8, 7u8, 120u32)
+
+        let res = mdns_parse(b.view_of())
+        assert res.records.len() == 4u64
+        let r2 = res.records.get_cloned(2) ?? MdnsRecord {}
+        assert r2.kind == "TXT" && r2.txt.len() == 4u64
+        assert (r2.txt.get_cloned(0) ?? "") == "ver=0.14"
+        assert (r2.txt.get_cloned(1) ?? "").is_empty()
+        assert (r2.txt.get_cloned(2) ?? "") == "a=b=c"
+        assert (r2.txt.get_cloned(3) ?? "") == "flag"
+        let s = res.services.get_cloned(0) ?? MdnsService {}
+        assert s.txt.len() == 4u64
+        assert s.ip == "10.0.0.7"
+        let raw = raw_parse_json(b.view_of())
+        assert raw.contains("\"txt\":[\"ver=0.14\",\"\",\"a=b=c\",\"flag\"]")
+        assert raw.contains("\"kv\":{\"ver\":\"0.14\",\"a\":\"b=c\"}")
+    }
+}
+
+test "mdns malformed packets yield empty results without crashing" {
+    provide { Mdns } {
+        let empty: Vec<u8> = Vec.new<u8>()
+        let r0 = mdns_parse(empty.view_of())
+        assert r0.records.len() == 0u64 && r0.services.len() == 0u64
+
+        // Short header (fewer than 12 bytes).
+        let short = std.bytes.Bytes.new()
+        short.push_byte(0u8)
+        short.push_byte(1u8)
+        short.push_byte(0u8)
+        let r1 = mdns_parse(short.view_of())
+        assert r1.records.len() == 0u64 && r1.services.len() == 0u64
+
+        // Truncated label name in a record.
+        let trunc = std.bytes.Bytes.new()
+        put_header(mut trunc, 0u16, 1u16, 0u16, 0u16)
+        trunc.push_byte(10u8)
+        trunc.push_byte(97u8)
+        trunc.push_byte(98u8)
+        let r2 = mdns_parse(trunc.view_of())
+        assert r2.records.len() == 0u64 && r2.services.len() == 0u64
+
+        // Name compression pointer loop (points at itself).
+        let loopb = std.bytes.Bytes.new()
+        put_header(mut loopb, 1u16, 0u16, 0u16, 0u16)
+        put_ptr(mut loopb, 12u64)
+        put_ptr(mut loopb, 12u64)
+        let r3 = mdns_parse(loopb.view_of())
+        assert r3.records.len() == 0u64 && r3.services.len() == 0u64
+
+        // RDATA length extends past the end of the packet.
+        let over = std.bytes.Bytes.new()
+        put_header(mut over, 0u16, 1u16, 0u16, 0u16)
+        put_name(mut over, "_wled._tcp.local")
+        over.push_u16_be(12u16)
+        over.push_u16_be(1u16)
+        over.push_u32_be(120u32)
+        over.push_u16_be(300u16)
+        over.push_byte(1u8)
+        over.push_byte(120u8)
+        let r4 = mdns_parse(over.view_of())
+        assert r4.records.len() == 0u64 && r4.services.len() == 0u64
+
+        let raw = raw_parse_json(over.view_of())
+        assert raw == "{\"records\":[],\"services\":[]}"
+    }
+}
+
+test "mdns skips unknown AAAA and NSEC records without breaking services" {
+    provide { Mdns } {
+        let b = std.bytes.Bytes.new()
+        put_header(mut b, 0u16, 6u16, 0u16, 0u16)
+        put_ptr_record(mut b, "_wled._tcp.local", "wled-unk._wled._tcp.local", 120u32)
+        put_srv_record(mut b, "wled-unk._wled._tcp.local", "wled-unk.local", 80u16, 0u16, 0u16, 120u32)
+
+        // AAAA (type 28), 16-byte rdata.
+        put_name(mut b, "wled-unk.local")
+        b.push_u16_be(28u16)
+        b.push_u16_be(1u16)
+        b.push_u32_be(120u32)
+        b.push_u16_be(16u16)
+        let i0: u64 = 0u64
+        while i0 < 16u64 {
+            b.push_byte(0u8)
+            i0 += 1u64
+        }
+
+        // NSEC (type 47), arbitrary 4-byte rdata.
+        put_name(mut b, "_wled._tcp.local")
+        b.push_u16_be(47u16)
+        b.push_u16_be(1u16)
+        b.push_u32_be(120u32)
+        b.push_u16_be(4u16)
+        b.push_byte(1u8)
+        b.push_byte(2u8)
+        b.push_byte(3u8)
+        b.push_byte(4u8)
+
+        let txt: Vec<str> = ["ver=0.14"].to_vec()
+        put_txt_record(mut b, "wled-unk._wled._tcp.local", txt.view_of(), 120u32)
+        put_a_record(mut b, "wled-unk.local", 192u8, 168u8, 0u8, 42u8, 120u32)
+
+        let res = mdns_parse(b.view_of())
+        assert res.records.len() == 4u64
+        assert (res.records.get_cloned(0) ?? MdnsRecord {}).kind == "PTR"
+        assert (res.records.get_cloned(1) ?? MdnsRecord {}).kind == "SRV"
+        assert (res.records.get_cloned(2) ?? MdnsRecord {}).kind == "TXT"
+        assert (res.records.get_cloned(3) ?? MdnsRecord {}).kind == "A"
+        assert res.services.len() == 1u64
+        let s = res.services.get_cloned(0) ?? MdnsService {}
+        assert s.instance == "wled-unk" && s.ip == "192.168.0.42"
+    }
+}
+
+test "mdns JSON escaping round-trips quotes and backslashes in names" {
+    provide { Mdns } {
+        let target: str = r#"wled"a\b._wled._tcp.local"#
+        let host: str = r#"ho"st\local"#
+        let txt_ok: str = r#"q=va"l\ue"#
+        let b = std.bytes.Bytes.new()
+        put_header(mut b, 0u16, 4u16, 0u16, 0u16)
+        put_ptr_record(mut b, "_wled._tcp.local", target, 120u32)
+        put_srv_record(mut b, target, host, 80u16, 0u16, 0u16, 120u32)
+        let txt: Vec<str> = [txt_ok.clone()].to_vec()
+        put_txt_record(mut b, target, txt.view_of(), 120u32)
+        put_a_record(mut b, host, 10u8, 1u8, 2u8, 3u8, 120u32)
+
+        let res = mdns_parse(b.view_of())
+        assert res.records.len() == 4u64
+        assert res.services.len() == 1u64
+        let r0 = res.records.get_cloned(0) ?? MdnsRecord {}
+        let r1 = res.records.get_cloned(1) ?? MdnsRecord {}
+        assert r0.target == target
+        assert r1.name == target && r1.target == host
+        let r3 = res.records.get_cloned(3) ?? MdnsRecord {}
+        assert r3.name == host && r3.ip == "10.1.2.3"
+        let s = res.services.get_cloned(0) ?? MdnsService {}
+        assert s.instance == r#"wled"a\b"#
+        assert s.service == "_wled._tcp.local"
+        assert s.host == host && s.ip == "10.1.2.3"
+        assert (s.txt.get_cloned(0) ?? "") == txt_ok
+    }
+}
+
+test "mdns parse reports needed bytes and rejects bad buffers" {
+    provide { Mdns } {
+        let b = build_wled_basic()
+        let small = Vec.zeroed_u8(8)
+        let rc = Mdns.parse_response(b.view_of(), mut small)
+        assert rc < 0
+        let need: u64 = (0i32 - rc).to_u64()
+        assert need > 8u64
+        let exact = Vec.zeroed_u8(need)
+        let rc2 = Mdns.parse_response(b.view_of(), mut exact)
+        assert rc2 == (need - 1u64).to_i32()
+        let s = std.text.from_utf8_slice(exact.slice(0, need - 1u64)) ?? ""
+        assert s.contains("\"services\":[{\"instance\":\"wled-abc\"")
+
+        let zero: Vec<u8> = Vec.new<u8>()
+        let rc3 = Mdns.parse_response(b.view_of(), mut zero)
+        assert rc3 < 0
+
+        let none: Vec<u8> = Vec.new<u8>()
+        let r = mdns_parse(none.view_of())
+        assert r.records.len() == 0u64 && r.services.len() == 0u64
+    }
+}
+
+test "mdns live browse smoke returns quickly" {
+    provide { Mdns, std.sys.Clock.Live } {
+        let t0: u64 = std.sys.Clock.now()
+        let r = mdns_browse("_wled._tcp.local", 200)
+        let r2 = mdns_discover_wled(100)
+        let elapsed: u64 = std.sys.Clock.now() - t0
+        assert elapsed <= 2_000_000_000u64
+        for s in r.services {
+            assert !s.instance.is_empty()
+            assert s.port >= 0
+        }
+        for rec in r.records {
+            assert !rec.kind.is_empty()
+        }
+        for s in r2.services {
+            assert !s.service.is_empty()
+        }
+    }
+}
+
+test "mdns garbage service name browse returns empty without crashing" {
+    provide { Mdns, std.sys.Clock.Live } {
+        let t0: u64 = std.sys.Clock.now()
+        let r1 = mdns_browse("@@@..bad..name", 100)
+        assert r1.records.len() == 0u64 && r1.services.len() == 0u64
+        let r2 = mdns_browse("this is not a service", 100)
+        assert r2.records.len() == 0u64 && r2.services.len() == 0u64
+        let elapsed: u64 = std.sys.Clock.now() - t0
+        assert elapsed <= 2_000_000_000u64
+    }
+}

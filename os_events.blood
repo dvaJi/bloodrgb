@@ -1,0 +1,279 @@
+/// OS-level event probes for the event-driven Macroscripts Inputs that cannot be
+/// polled statelessly (see `macro_runtime.blood` for the pollable set):
+///
+///   Audio Playing - `vendor/os_events_win.c` `osev_audio_playing` reads the
+///                   WASAPI peak meter of the default render endpoint (1 sound,
+///                   0 silent, -1 unknown), falling back to the winmm waveIn RMS
+///                   probe only when COM/WASAPI fails. SignalRGB's
+///                   `Audio Playing.js` says "This input has a 1 second debounce
+///                   period", so the host debounces the raw probe here
+///                   (`AudioDebounce`, `AUDIO_DEBOUNCE_MS`) before firing an
+///                   `Audio Capture` event (`fire_audio_event`).
+///   System Resume - the bounded daemon has no window/message hook, so a resume
+///                   is detected *after* waking by comparing wall-clock and
+///                   sleep-excluding clocks (`PowerTracker`, `power_step`): if
+///                   the wall delta exceeds the unbiased delta by more than
+///                   `RESUME_JUMP_MS`, the machine was suspended in between.
+///                   Sleep itself cannot be predicted before it happens; wire
+///                   `fire_resume_event` (which sends `system_resume_json()`) on
+///                   a `1` result.
+///
+/// `fire_audio_event` / `fire_resume_event` wrap `macro_events.fire_application_event`
+/// so the coordinator only has to feed the debounced transition / jump result.
+namespace bloodrgb
+
+extern service OsEvents {
+    fn audio_playing() -> i32 = "osev_audio_playing"
+    fn wall_ms() -> u64 = "osev_wall_ms"
+    fn unbiased_ms() -> u64 = "osev_unbiased_ms"
+    fn hooks_start() -> i32 = "osev_hooks_start"
+    fn hooks_running() -> i32 = "osev_hooks_running"
+    fn poll_event() -> i32 = "osev_poll_event"
+    fn hooks_test_post(code: i32) -> i32 = "osev_hooks_test_post"
+    fn hooks_stop() -> i32 = "osev_hooks_stop"
+}
+
+/// SignalRGB's `Audio Playing.js` documents a 1 second debounce period: a raw
+/// audio state must persist this long before it becomes an event.
+pub const AUDIO_DEBOUNCE_MS: u64 = 1000u64
+
+/// Resume heuristic threshold: wall-clock advancing more than this many ms past
+/// the unbiased (sleep-excluding) clock means the system was suspended in between.
+pub const RESUME_JUMP_MS: u64 = 5000u64
+
+// ------------------------------------------------------------------ audio probe + debounce
+
+/// Raw audio probe, normalized to the C contract: 1 when the default render
+/// endpoint is producing sound, 0 when silent, -1 when the probe is unavailable
+/// (COM/WASAPI failed and the winmm fallback found no recording device). Any
+/// unexpected backend value is reported as unknown (-1) rather than trusted.
+pub fn audio_playing_raw() -> i32 needs { OsEvents } {
+    let r = OsEvents.audio_playing()
+    if r == 1i32 { return 1i32 }
+    if r == 0i32 { return 0i32 }
+    -1i32
+}
+
+/// Host-side debounce state for the `Audio Playing` trigger.
+///
+/// Fields:
+///   active   - the committed debounced state (false until audio has been
+///              observed playing for a full debounce window);
+///   since_ms - timestamp (ms, caller's clock) of the first sample of the
+///              currently pending state change; 0 when nothing is pending;
+///   pending  - true while raw samples disagree with `active` and are waiting
+///              out the debounce window. Because raw is binary (0/1), the
+///              pending target is implicitly `!active`.
+@derive(Copy)
+pub struct AudioDebounce {
+    active: bool = false,
+    since_ms: u64 = 0,
+    pending: bool = false,
+}
+
+/// One pure debounce step.
+/// Returns:
+///   1  - transitioned to active (audio started),
+///   0  - transitioned to inactive (audio stopped),
+///   -1 - no transition (unchanged, still pending, pending cancelled, or raw unknown).
+/// `raw` must be 1 (playing), 0 (silent) or -1 (unknown, ignored); any other
+/// value is treated as unknown. A change only commits once the new raw state
+/// has persisted for at least `debounce_ms`: the window starts at the first
+/// disagreeing sample, any sample that agrees with the committed state before
+/// the threshold cancels the pending change (flicker shorter than the window
+/// emits nothing), and a clock that moves backwards restarts the window.
+pub fn audio_debounce_step(mut d: AudioDebounce, raw: i32, now_ms: u64, debounce_ms: u64) -> i32 {
+    if raw != 0i32 && raw != 1i32 {
+        return -1i32
+    }
+    let want: bool = raw == 1i32
+    if want == d.active {
+        // Consistent with the committed state: cancel any pending flip.
+        d.pending = false
+        d.since_ms = 0u64
+        return -1i32
+    }
+    if !d.pending {
+        d.pending = true
+        d.since_ms = now_ms
+    } else if now_ms < d.since_ms {
+        // Clock stepped backwards: restart the window instead of firing early.
+        d.since_ms = now_ms
+        return -1i32
+    }
+    if now_ms - d.since_ms >= debounce_ms {
+        d.active = want
+        d.pending = false
+        d.since_ms = 0u64
+        if want { return 1i32 }
+        return 0i32
+    }
+    -1i32
+}
+
+/// One live audio step: samples `audio_playing_raw()` and feeds it to
+/// `audio_debounce_step` with the 1 second default window. Returns 1/0/-1 as
+/// above; on 1 or 0 the coordinator fires `fire_audio_event(..., active, ...)`.
+pub fn audio_step(mut d: AudioDebounce, now_ms: u64) -> i32 needs { OsEvents } {
+    let raw = audio_playing_raw()
+    audio_debounce_step(mut d, raw, now_ms, AUDIO_DEBOUNCE_MS)
+}
+
+// ------------------------------------------------------------------ power / resume heuristic
+
+/// Wall-clock milliseconds since boot (`GetTickCount64`; INCLUDES time spent
+/// suspended).
+pub fn wall_ms() -> u64 needs { OsEvents } {
+    OsEvents.wall_ms()
+}
+
+/// Unbiased interrupt-time milliseconds since boot (`QueryUnbiasedInterruptTime`;
+/// EXCLUDES suspended time).
+pub fn unbiased_ms() -> u64 needs { OsEvents } {
+    OsEvents.unbiased_ms()
+}
+
+/// Sleep/resume tracking state.
+///
+/// Fields:
+///   last_wall_ms     - wall-clock reading of the previous tick (includes sleep);
+///   last_unbiased_ms - unbiased interrupt-time reading of the previous tick
+///                      (excludes sleep);
+///   primed           - false until the first sample establishes the baseline
+///                      (the first call never emits an event).
+@derive(Copy)
+pub struct PowerTracker {
+    last_wall_ms: u64 = 0,
+    last_unbiased_ms: u64 = 0,
+    primed: bool = false,
+}
+
+/// Pure resume-jump detector.
+///   first call (primed == false) primes the baseline and returns 0;
+///   later calls return 1 when the wall delta exceeds the unbiased delta by
+///   more than `threshold_ms` (the machine was suspended between ticks),
+///   otherwise 0. The baseline always advances to the new sample, so one
+///   resume emits one `1` and the next tick returns 0. Backwards readings are
+///   clamped to a zero delta (never a jump).
+pub fn power_step_pure(mut pt: PowerTracker, wall_ms: u64, unbiased_ms: u64, threshold_ms: u64) -> i32 {
+    if !pt.primed {
+        pt.last_wall_ms = wall_ms
+        pt.last_unbiased_ms = unbiased_ms
+        pt.primed = true
+        return 0i32
+    }
+    let wall_delta: u64 = if wall_ms >= pt.last_wall_ms { wall_ms - pt.last_wall_ms } else { 0u64 }
+    let unbiased_delta: u64 = if unbiased_ms >= pt.last_unbiased_ms { unbiased_ms - pt.last_unbiased_ms } else { 0u64 }
+    pt.last_wall_ms = wall_ms
+    pt.last_unbiased_ms = unbiased_ms
+    if wall_delta > unbiased_delta && wall_delta - unbiased_delta > threshold_ms {
+        return 1i32
+    }
+    0i32
+}
+
+/// One live power step: samples `wall_ms()` / `unbiased_ms()` and runs
+/// `power_step_pure` with `RESUME_JUMP_MS`. Returns 1 after a wake from sleep
+/// (call `fire_resume_event`), else 0. Sleep before it happens is not detected.
+pub fn power_step(mut pt: PowerTracker) -> i32 needs { OsEvents } {
+    let w = wall_ms()
+    let u = unbiased_ms()
+    power_step_pure(mut pt, w, u, RESUME_JUMP_MS)
+}
+
+// ------------------------------------------------------------------ event firing helpers
+
+/// Fires the `Audio Playing` trigger: every enabled onApplication binding whose
+/// Input script handles onApplication receives the shipped
+/// `{"EventType":"Audio Capture","Data":{"active":<active>}}` event and its bound
+/// Action runs. Call on a debounced transition (`audio_step` returned 1 or 0):
+///   returned 1 -> active = true  (Audio Playing default TriggerOnStarted fires)
+///   returned 0 -> active = false (fires only a TriggerOnStarted=false binding).
+pub fn fire_audio_event(bindings: MacroBindings, inputs_dir: str, active: bool, mut action_state: ActionState) -> Vec<ActionRoute> needs { Macro, std.sys.Fs } {
+    fire_application_event(bindings, inputs_dir, audio_capture_json(active), mut action_state)
+}
+
+/// Fires the `System Resume` trigger: every enabled onApplication binding bound
+/// to a script handling System Resume receives the shipped
+/// `{"Sender":"SignalRGB","SenderType":"System","EventType":"System Resume"}`
+/// event and its bound Action runs. Call when `power_step` returned 1.
+pub fn fire_resume_event(bindings: MacroBindings, inputs_dir: str, mut action_state: ActionState) -> Vec<ActionRoute> needs { Macro, std.sys.Fs } {
+    fire_application_event(bindings, inputs_dir, system_resume_json(), mut action_state)
+}
+
+// ------------------------------------------------------------------ OS notification hooks (WS-Y)
+
+/// One OS notification popped from the hook thread's ring (vendor/os_events_win.c).
+/// `None` means the queue was empty; the other variants map 1..5.
+@derive(Copy, Eq, Show)
+pub enum OsHookEvent {
+    None,
+    Suspend,
+    Resume,
+    Lock,
+    Unlock,
+    Logoff,
+}
+
+/// Starts the hidden-window hook thread that receives real suspend/resume
+/// (WM_POWERBROADCAST), session lock/unlock/logoff (WM_WTSSESSION_CHANGE) and
+/// WM_ENDSESSION notifications. Lazily idempotent: true when the thread is
+/// running (or was already running), false when it could not be started.
+pub fn hooks_start() -> bool needs { OsEvents } {
+    OsEvents.hooks_start() != 0i32
+}
+
+/// True while the hook thread is running.
+pub fn hooks_running() -> bool needs { OsEvents } {
+    OsEvents.hooks_running() != 0i32
+}
+
+/// Best-effort stop of the hook thread (drains the queue); true when stopped.
+pub fn hooks_stop() -> bool needs { OsEvents } {
+    OsEvents.hooks_stop() != 0i32
+}
+
+/// Pops the oldest queued OS notification as an `OsHookEvent`, or `.None` when
+/// the queue is empty / the hooks are not running. Codes: 1 suspend,
+/// 2 resume, 3 lock, 4 unlock, 5 logoff.
+pub fn os_hook_event() -> OsHookEvent needs { OsEvents } {
+    let code = OsEvents.poll_event()
+    if code == 1i32 { return .Suspend }
+    if code == 2i32 { return .Resume }
+    if code == 3i32 { return .Lock }
+    if code == 4i32 { return .Unlock }
+    if code == 5i32 { return .Logoff }
+    .None
+}
+
+/// Test hook: posts the real Win32 message for `code` to the hidden hook window
+/// (1 suspend -> WM_POWERBROADCAST/PBT_APMSUSPEND, 2 resume ->
+/// WM_POWERBROADCAST/PBT_APMRESUMEAUTOMATIC, 3 lock -> WM_WTSSESSION_CHANGE/
+/// WTS_SESSION_LOCK, 4 unlock -> WTS_SESSION_UNLOCK, 5 logoff -> WM_ENDSESSION
+/// wParam=1). False when the hooks are not running, the code is invalid, or
+/// PostMessage fails.
+pub fn hook_test_post(code: i32) -> bool needs { OsEvents } {
+    OsEvents.hooks_test_post(code) != 0i32
+}
+
+/// Fires the event-driven Macroscripts Input bindings for one real OS
+/// notification:
+///   Suspend -> System Sleep event (`system_sleep_json()`, the shipped
+///              "System ReSuspendsume" typo the System Sleep.js script checks)
+///   Resume  -> System Resume event (`system_resume_json()`)
+///   Lock    -> Session Lock locked=true (`session_lock_json(true)`)
+///   Unlock  -> Session Lock locked=false (`session_lock_json(false)`)
+///   Logoff  -> System Logoff event (`system_logoff_json()`)
+///   None    -> no bindings run, empty routes
+/// The coordinator calls this with `os_hook_event()` each tick; the returned
+/// routes are the same ones `fire_application_event` produces.
+pub fn fire_os_hook_event(bindings: MacroBindings, inputs_dir: str, ev: OsHookEvent, mut action_state: ActionState) -> Vec<ActionRoute> needs { Macro, std.sys.Fs } {
+    match ev {
+        .Suspend => fire_application_event(bindings, inputs_dir, system_sleep_json(), mut action_state),
+        .Resume => fire_application_event(bindings, inputs_dir, system_resume_json(), mut action_state),
+        .Lock => fire_application_event(bindings, inputs_dir, session_lock_json(true), mut action_state),
+        .Unlock => fire_application_event(bindings, inputs_dir, session_lock_json(false), mut action_state),
+        .Logoff => fire_application_event(bindings, inputs_dir, system_logoff_json(), mut action_state),
+        .None => Vec.new<ActionRoute>(),
+    }
+}

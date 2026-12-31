@@ -1,0 +1,12 @@
+/// Splash service tests: zero-duration skip and env gating (no window is opened in tests).
+namespace bloodrgb
+
+test "splash zero duration is skipped and env gating defaults to enabled" {
+    provide { Splash } {
+        assert !splash_show(0i32)
+        assert !splash_show(-5i32)
+    }
+    provide { std.sys.Env.Test } {
+        assert splash_enabled()
+    }
+}

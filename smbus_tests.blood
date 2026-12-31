@@ -1,0 +1,320 @@
+/// Tests for host-side SMBus plugin discovery and rendering: `smbus.blood`
+/// address parsing/scanning/bound rendering, the `rjs_scan_bus_json` /
+/// `rjs_bus_bind` / `rjs_bus_state_json` exports wrapped by `qjs.blood`, the UI
+/// SMBus status helper, and lenient live scans of local SMBUS plugins.
+/// Hardware-lenient: every test passes with or without PawnIO; synthetic
+/// fixtures never issue real SMBus I/O.
+namespace bloodrgb
+
+@derive(std.Json)
+struct BoundProbeSnap {
+    addr: i32 = 0,
+    type: str = "",
+    sys: bool = false,
+    init_addr: i32 = -1,
+    init_type: str = "",
+    init_sys: bool = false,
+    renders: i32 = 0,
+}
+
+@derive(std.Json)
+struct HostBusState {
+    bound: bool = false,
+    address: i32 = 0,
+    kind: i32 = 0,
+    available: bool = false,
+    lockDepth: i32 = 0,
+    calls: i32 = 0,
+    logs: i32 = 0,
+}
+
+priv fn smbus_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "is_smbus_plugin recognizes SMBUS descriptors case-insensitively" {
+    assert is_smbus_plugin(PluginInfo { name: "a", io_type: "SMBUS" })
+    assert is_smbus_plugin(PluginInfo { name: "b", io_type: "smbus" })
+    assert is_smbus_plugin(PluginInfo { name: "c", io_type: "SmBus" })
+    assert !is_smbus_plugin(PluginInfo { name: "d", io_type: "HID" })
+    assert !is_smbus_plugin(PluginInfo { name: "e" })
+    provide { std.sys.SystemFs, Qjs } {
+        let src = read_exact_bytes("testdata/smbus/syn_scan.js")
+        assert src.len() > 0u64
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, "testdata/smbus/syn_scan.js", src.view_of()) == 0
+        let described = qjs_describe_json(h)
+        let info = std.json.decode<PluginInfo>(described)?
+        assert info.name == "Syn Scan"
+        assert info.io_type == "SMBUS"
+        assert info.device_type == "ram"
+        assert is_smbus_plugin(info)
+    }
+}
+
+test "parse_smbus_addresses_json keeps integer 1..127 deduped in order" {
+    let a = parse_smbus_addresses_json("[66,67,\"bad\",512,66]")
+    assert a.len() == 2u64
+    assert a[0] == 66 && a[1] == 67
+    assert parse_smbus_addresses_json("[]").len() == 0u64
+    assert parse_smbus_addresses_json("\"oops\"").len() == 0u64
+    assert parse_smbus_addresses_json("not json").len() == 0u64
+    assert parse_smbus_addresses_json("[66,").len() == 0u64
+    let mixed = parse_smbus_addresses_json("[0, 128, -1, 127, 1, [3], {\"a\":4}, 1.5]")
+    assert mixed.len() == 2u64
+    assert mixed[0] == 127 && mixed[1] == 1
+    let nested = parse_smbus_addresses_json("[ [1,2], {\"x\":0}, 0x10, \"7,8\", 9 ]")
+    assert nested.len() == 1u64
+    assert nested[0] == 9
+}
+
+test "plugin_scan_addresses_raw runs syn_scan Scan(bus) and filters" {
+    provide { std.sys.SystemFs, Qjs } {
+        let addrs = plugin_scan_addresses_raw("testdata/smbus/syn_scan.js")
+        assert addrs.len() == 2u64
+        assert addrs[0] == 66 && addrs[1] == 67
+        // Also test the raw JSON path stays stable across repeated calls.
+        assert plugin_scan_addresses_raw("testdata/smbus/syn_scan.js").len() == 2u64
+    }
+}
+
+test "plugin_scan_addresses is guarded by bus availability" {
+    provide { std.sys.SystemFs, Qjs, Bus } {
+        let avail = bus_available()
+        let addrs = plugin_scan_addresses("testdata/smbus/syn_scan.js")
+        let first = plugin_scan_addr("testdata/smbus/syn_scan.js")
+        if avail {
+            assert addrs.len() == 2u64
+            assert addrs[0] == 66 && addrs[1] == 67
+            assert first == 66
+        } else {
+            assert addrs.len() == 0u64
+            assert first == -1
+        }
+    }
+}
+
+test "scan returns empty for missing file no Scan bad Scan and throwing Scan" {
+    provide { std.sys.SystemFs, Qjs } {
+        assert plugin_scan_addresses_raw("testdata/smbus/does_not_exist.js").len() == 0u64
+        assert plugin_scan_addresses_raw("testdata/smbus/no_scan.js").len() == 0u64
+        assert plugin_scan_addresses_raw("testdata/smbus/bad_scan.js").len() == 0u64
+        assert plugin_scan_addresses_raw("testdata/smbus/throw_scan.js").len() == 0u64
+    }
+}
+
+test "qjs_scan_bus_json returns JSON for Scan and empty for missing or throwing" {
+    provide { std.sys.SystemFs, Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let src = read_exact_bytes("testdata/smbus/syn_scan.js")
+        assert qjs_load_module_bytes(h, "testdata/smbus/syn_scan.js", src.view_of()) == 0
+        assert qjs_scan_bus_json(h) == "[66,67,\"bad\",512,66]"
+        let no_src = read_exact_bytes("testdata/smbus/no_scan.js")
+        assert qjs_load_module_bytes(h, "testdata/smbus/no_scan.js", no_src.view_of()) == 0
+        assert qjs_scan_bus_json(h).is_empty()
+        assert qjs_error_text(h).contains("Scan")
+        let bad_src = read_exact_bytes("testdata/smbus/bad_scan.js")
+        assert qjs_load_module_bytes(h, "testdata/smbus/bad_scan.js", bad_src.view_of()) == 0
+        assert qjs_scan_bus_json(h) == "\"oops\""
+        let throw_src = read_exact_bytes("testdata/smbus/throw_scan.js")
+        assert qjs_load_module_bytes(h, "testdata/smbus/throw_scan.js", throw_src.view_of()) == 0
+        assert qjs_scan_bus_json(h).is_empty()
+        assert qjs_error_text(h).contains("scan boom")
+    }
+}
+
+test "qjs_bus_bind binds and unbinds the JS bus seen by bound overloads" {
+    provide { std.sys.SystemFs, Qjs } {
+        let src = read_exact_bytes("testdata/smbus/syn_bound.js")
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, "testdata/smbus/syn_bound.js", src.view_of()) == 0
+        let _ = qjs_defaults(h)
+        assert qjs_bus_bind(h, 0x42) == 0
+        let p = std.json.decode<BoundProbeSnap>(qjs_call_json(h, "Probe"))?
+        assert p.addr == 66
+        assert p.type == "Fixed"
+        let st = std.json.decode<HostBusState>(qjs_bus_state_json(h))?
+        assert st.bound && st.address == 66
+        assert qjs_bus_bind(h, 0) == 0
+        let p2 = std.json.decode<BoundProbeSnap>(qjs_call_json(h, "Probe"))?
+        assert p2.addr == 0
+        assert p2.type == "Free"
+        let st2 = std.json.decode<HostBusState>(qjs_bus_state_json(h))?
+        assert !st2.bound && st2.address == 0
+        assert qjs_bus_bind(h, 0x39) == 0
+        assert qjs_bus_bind(h, -1) == 0
+        let p3 = std.json.decode<BoundProbeSnap>(qjs_call_json(h, "Probe"))?
+        assert p3.type == "Free" && p3.addr == 0
+    }
+}
+
+test "bound syn_bound sees its address in Initialize and writes on Render" {
+    provide { std.sys.SystemFs, Qjs, std.sys.Clock.Live } {
+        let src = read_exact_bytes("testdata/smbus/syn_bound.js")
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, "testdata/smbus/syn_bound.js", src.view_of()) == 0
+        let _ = qjs_defaults(h)
+        assert qjs_bus_bind(h, 0x42) == 0
+        let _ = qjs_bind(h, "", 0, 0)
+        let _ = qjs_call_json(h, "Initialize")
+        let p = std.json.decode<BoundProbeSnap>(qjs_call_json(h, "Probe"))?
+        assert p.init_addr == 66
+        assert p.init_type == "Fixed"
+        assert p.renders == 0
+        let canvas = make_canvas(parse_effect("solid:#010203"), 2, 1, 0u32)
+        qjs_set_canvas(h, canvas.rgb, 2, 1)
+        let _ = qjs_call_json(h, "Render")
+        assert Qjs.write_count(h) == 1u64
+        let p2 = std.json.decode<BoundProbeSnap>(qjs_call_json(h, "Probe"))?
+        assert p2.renders == 1
+        let _ = qjs_call_json(h, "Shutdown")
+    }
+}
+
+test "run_js_smbus renders requested frames on synthetic SMBUS plugins" {
+    provide { std.sys.SystemFs, Qjs, std.sys.Clock.Live } {
+        let eff = parse_effect("solid:#112233")
+        let n = run_js_smbus("testdata/smbus/syn_bound.js", 0x42, eff, 2u32, 1000u32, true)
+        assert n == 2u64
+        let zero = run_js_smbus("testdata/smbus/syn_bound.js", 0x42, eff, 0u32, 1000u32, true)
+        assert zero == 0u64
+        let missing = run_js_smbus("testdata/smbus/does_not_exist.js", 0x42, eff, 2u32, 1000u32, true)
+        assert missing == 0u64
+        let scan_only = run_js_smbus("testdata/smbus/syn_scan.js", 0, eff, 1u32, 1000u32, true)
+        assert scan_only == 1u64
+        let no_render = run_js_smbus("testdata/smbus/no_scan.js", 0x10, eff, 3u32, 1000u32, false)
+        assert no_render == 3u64
+    }
+}
+
+test "smbus address helpers format and parse decimal and hex" {
+    assert smbus_addr_hex(0x42) == "0x42"
+    assert smbus_addr_hex(0) == "0x00"
+    assert smbus_addr_hex(0x7f) == "0x7f"
+    assert smbus_addr_hex(-1) == "0x00"
+    let addrs: Vec<i32> = [0x39i32, 0x42i32].to_vec()
+    assert smbus_addrs_csv(addrs) == "0x39,0x42"
+    let empty: Vec<i32> = []
+    assert smbus_addrs_csv(empty).is_empty()
+    assert parse_smbus_address("66") == 66
+    assert parse_smbus_address(" 0x42 ") == 66
+    assert parse_smbus_address("0X2d") == 45
+    assert parse_smbus_address("0") == -1
+    assert parse_smbus_address("128") == -1
+    assert parse_smbus_address("0x80") == -1
+    assert parse_smbus_address("zz") == -1
+    assert parse_smbus_address("") == -1
+}
+
+test "ui_smbus_line reports SMBus selection state and stays empty for HID" {
+    let hid_plugins: Vec<PluginEntry> = [
+        PluginEntry { path: "p.js", info: PluginInfo { name: "HID" }, native: false },
+    ].to_vec()
+    let hid = UiState { plugins: hid_plugins }
+    assert ui_smbus_line(hid).is_empty()
+
+    let sm_plugins: Vec<PluginEntry> = [
+        PluginEntry {
+            path: "s.js",
+            info: PluginInfo { name: "S", io_type: "SMBUS" },
+            native: false,
+        },
+    ].to_vec()
+    let sm = UiState { plugins: sm_plugins.clone() }
+    assert ui_smbus_line(sm) == "SMBus: not scanned"
+
+    let scanned = UiState {
+        plugins: sm_plugins.clone(),
+        smbus_scanned: true,
+        smbus_addr: 0x42,
+        smbus_plugin: "S",
+    }
+    assert ui_smbus_line(scanned) == "SMBus: 0x42"
+
+    let none = UiState {
+        plugins: sm_plugins.clone(),
+        smbus_scanned: true,
+        smbus_addr: -1,
+        smbus_plugin: "S",
+        smbus_note: "simulated (no address)",
+    }
+    assert ui_smbus_line(none) == "SMBus: none simulated (no address)"
+}
+
+test "ui_refresh clears the cached SMBus scan" {
+    provide { Hid, std.sys.SystemFs, Qjs, Native, std.sys.Stdio.Capture } {
+        let s = UiState {
+            smbus_scanned: true,
+            smbus_addr: 0x42,
+            smbus_plugin: "S",
+            smbus_note: "device 0x42",
+        }
+        ui_refresh(mut s)
+        assert !s.smbus_scanned
+        assert s.smbus_addr == -1
+        assert s.smbus_plugin.is_empty()
+        assert s.smbus_note.is_empty()
+    }
+}
+
+test "ui_render_one renders a synthetic SMBUS plugin through the SMBus branch" {
+    provide { std.sys.SystemFs, Qjs, Native, Capture, std.sys.Clock.Live, Bus, NvBus } {
+        let plugins: Vec<PluginEntry> = [
+            PluginEntry {
+                path: "testdata/smbus/syn_scan.js",
+                info: PluginInfo {
+                    name: "Syn Scan",
+                    io_type: "SMBUS",
+                    size: [1, 1],
+                    device_type: "ram",
+                },
+                native: false,
+            },
+        ].to_vec()
+        let s = UiState { plugins }
+        ui_render_one(mut s)
+        assert s.frames == 1u64
+        assert s.smbus_scanned
+        assert s.smbus_plugin == "Syn Scan"
+        if bus_available() {
+            assert s.smbus_addr == 66
+            assert s.status.contains("smbus frame rendered (device 0x42)")
+        } else {
+            assert s.smbus_addr == -1
+            assert s.status.contains("(simulated)")
+        }
+        assert ui_smbus_line(s).starts_with("SMBus:")
+    }
+}
+
+test "local SMBUS plugins scan leniently on this machine" {
+    provide { std.sys.SystemFs, Qjs, Bus } {
+        let base = "..\\ref\\signal-plugins\\Plugins"
+        let asus = "${base}\\Asus\\Motherboard Controllers\\AsusSMBusMotherboardController.js"
+        let corsair = "${base}\\Corsair\\Ram\\Corsair_Dominator_Ram.js"
+        let evga = "${base}\\EVGA\\GPU's\\EVGA_Ampere_GPU.js"
+        if smbus_file_exists(asus) {
+            let a = plugin_scan_addresses(asus)
+            for x in a { assert x >= 1 && x <= 127 }
+        }
+        if smbus_file_exists(corsair) {
+            let c = plugin_scan_addresses(corsair)
+            for x in c { assert x >= 1 && x <= 127 }
+        }
+        if smbus_file_exists(evga) {
+            // GPU-bus plugins are gated by IsNvidiaBus()/IsAMDGpuBus() == false.
+            let e = plugin_scan_addresses(evga)
+            assert e.len() == 0u64
+        }
+    }
+}

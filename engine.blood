@@ -1,0 +1,571 @@
+/// Matching plugins to HID devices and driving the render loop.
+namespace bloodrgb
+
+pub fn info_matches_device(info: PluginInfo, dev: HidDevice) -> bool {
+    let vid_ok = false
+    for v in info.vendor_ids {
+        if v == dev.vendor_id { vid_ok = true }
+    }
+    if !vid_ok { return false }
+    let pid_ok = false
+    for p in info.product_ids {
+        if p == dev.product_id { pid_ok = true }
+    }
+    pid_ok
+}
+
+/// One plugin-to-device binding for multi-device rendering. `path` is the
+/// plugin file (SignalRGB `.js` or native Blood `.dll`), `info` its descriptor,
+/// `native` selects the native engine (false = JS/QuickJS), and
+/// `dev_path`/`vid`/`pid`/`dev_iface`/`dev_usage`/`dev_usage_page` are the
+/// matched HID device identity (`dev_path` "" = simulated device).
+pub struct DeviceBinding {
+    path: str,
+    info: PluginInfo,
+    native: bool,
+    dev_path: str = "",
+    vid: i32 = 0,
+    pid: i32 = 0,
+    dev_iface: i32 = 0,
+    dev_usage: i32 = 0,
+    dev_usage_page: i32 = 0,
+}
+
+/// The LayoutEntry for a plugin `info` on `layout`: the entry whose `device`
+/// equals `info.name`, else the plugin's DefaultPosition/DefaultScale rescaled
+/// into the global canvas with `default_entry` (missing position -> 0,0).
+pub fn layout_entry_for(layout: Layout, info: PluginInfo) -> LayoutEntry {
+    for e in layout.entries {
+        if e.device == info.name { return e.clone() }
+    }
+    let px: i32 = if info.default_position.len() >= 2 { info.default_position[0] } else { 0 }
+    let py: i32 = if info.default_position.len() >= 2 { info.default_position[1] } else { 0 }
+    default_entry(layout.global_w, layout.global_h, px, py, info.default_scale)
+}
+
+/// Scales a canvas's RGB bytes by `level` (0..=255): out = byte * level / 255.
+pub fn audio_scale_canvas(c: Canvas, level: i32) -> Canvas {
+    let a: u32 = if level < 0 { 0u32 } else if level > 255 { 255u32 } else { level.to_u32() }
+    let out: Vec<u8> = Vec.filled<u8>(c.rgb.len(), 0)
+    let i: u64 = 0
+    while i < c.rgb.len() {
+        out[i] = ((c.rgb[i].to_u32() * a) / 255u32).to_u8()
+        i += 1u64
+    }
+    Canvas { w: c.w, h: c.h, rgb: out }
+}
+
+/// One audio-reactive frame: a solid base color or rainbow modulated by the live
+/// `audio_level()` RMS value (0..255; unavailable audio yields black).
+fn audio_canvas(effect: Effect, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
+    let lvl = audio_level()
+    let base = if effect.audio_solid {
+        Effect { kind: .Solid, r: effect.r, g: effect.g, b: effect.b }
+    } else {
+        Effect { kind: .Rainbow, r: 0, g: 0, b: 0 }
+    }
+    let c = make_canvas(base, w, hh, tick)
+    audio_scale_canvas(c, lvl)
+}
+
+/// Frame canvas for an effect: audio-reactive kinds sample `Capture`, everything
+/// else is the pure `make_canvas`.
+fn frame_canvas(effect: Effect, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
+    if effect.kind is .Audio {
+        return audio_canvas(effect, w, hh, tick)
+    }
+    make_canvas(effect, w, hh, tick)
+}
+
+/// Binds a JS host to its device:
+///   - a `both:` dev_path is a composite dual-handle binding:
+///     `both:<hid_path>|<raw_path>` (first part = HID path for device.write,
+///     second part = WinUSB raw path for control_transfer/bulk_transfer; empty
+///     segments allowed; `|` never occurs in Windows paths) -> `qjs_bind_both`;
+///   - a `usb:` dev_path opens the remaining device interface path as a WinUSB
+///     raw-USB device (`qjs_bind_rawusb`);
+///   - any other path (including "" for simulated devices) binds the HID device.
+/// Callers may also pre-compose `both:` paths themselves and pass them as
+/// dev_path; public signatures and needs are unchanged.
+priv fn bind_js_device(h: i64, dev_path: str, vid: i32, pid: i32) needs { Qjs } {
+    if dev_path.starts_with("both:") {
+        let rest: str = dev_path[5..].clone()
+        let parts = rest.split("|")
+        let hid_part: str = parts.get_cloned(0) ?? ""
+        let raw_part: str = parts.get_cloned(1) ?? ""
+        let _ = qjs_bind_both(h, hid_part, raw_part, vid, pid)
+    } else if dev_path.starts_with("usb:") {
+        let p: str = dev_path[4..].clone()
+        let _ = qjs_bind_rawusb(h, p)
+    } else {
+        let _ = qjs_bind(h, dev_path, vid, pid)
+    }
+}
+
+/// Public wrapper: binds a host to `dev_path`. `usb:` prefix opens a WinUSB raw
+/// device; `both:<hid>|<raw>` opens independent HID + raw-USB handles; anything
+/// else (including "") binds the HID device (or simulated when empty).
+pub fn qjs_bind_device(h: i64, dev_path: str, vid: i32, pid: i32) needs { Qjs } {
+    bind_js_device(h, dev_path, vid, pid)
+}
+
+/// Shared JS render flow behind `run_js`, `run_js_layout` and the parameter
+/// variants: load/validate/defaults/params/bind/Initialize, then `frames`
+/// frames (either device-sized or a `layout` view of a `layout_w` x `layout_h`
+/// global canvas), then Shutdown. Returns the host's device write count.
+priv fn run_js_core(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    vid: i32,
+    pid: i32,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+    dev_iface: i32,
+    dev_usage: i32,
+    dev_usage_page: i32,
+    use_layout: bool,
+    layout: LayoutEntry,
+    layout_w: i32,
+    layout_h: i32,
+    params: Vec<ParamOverride>,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock, Capture } {
+    let src: Vec<u8> = read_exact_bytes(path)
+    if src.len() == 0u64 { return 0 }
+    let h = Qjs.new_host()
+    if h == 0 { return 0 }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return 0 }
+    if !sim {
+        let ok = qjs_validate(h, dev_iface, dev_usage, dev_usage_page)
+        if ok == 0 { return 0 }
+    }
+    let _ = qjs_defaults(h)
+    for p in params {
+        qjs_set_param_json(h, p.property, p.value)
+    }
+    bind_js_device(h, dev_path, vid, pid)
+    if info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
+    let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
+    let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
+    let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+    let tick: u32 = 0
+    while tick < frames {
+        if use_layout {
+            let gcanvas = frame_canvas(effect, layout_w, layout_h, tick)
+            let canvas = transform_canvas(gcanvas, layout, w, hh)
+            qjs_set_canvas(h, canvas.rgb, w, hh)
+        } else {
+            let canvas = frame_canvas(effect, w, hh, tick)
+            qjs_set_canvas(h, canvas.rgb, w, hh)
+        }
+        if info.has_render { let _ = qjs_call_json(h, "Render") }
+        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+        tick += 1u32
+    }
+    if info.has_shutdown { let _ = qjs_call_json(h, "Shutdown") }
+    Qjs.write_count(h)
+}
+
+/// Renders one JS plugin over `frames` ticks on the prepared device path ("" = simulated).
+pub fn run_js(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    vid: i32,
+    pid: i32,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+    dev_iface: i32,
+    dev_usage: i32,
+    dev_usage_page: i32,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock, Capture } {
+    let none: Vec<ParamOverride> = []
+    run_js_core(
+        path, info, dev_path, vid, pid, effect, frames, fps, sim,
+        dev_iface, dev_usage, dev_usage_page,
+        false, LayoutEntry { x: 0, y: 0, scale: 1.0 }, 0, 0, none,
+    )
+}
+
+/// Same as `run_js`, plus `params` (ControllableParameter overrides) applied
+/// after the plugin's defaults and before the first Render.
+pub fn run_js_with_params(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    vid: i32,
+    pid: i32,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+    dev_iface: i32,
+    dev_usage: i32,
+    dev_usage_page: i32,
+    params: Vec<ParamOverride>,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock, Capture } {
+    run_js_core(
+        path, info, dev_path, vid, pid, effect, frames, fps, sim,
+        dev_iface, dev_usage, dev_usage_page,
+        false, LayoutEntry { x: 0, y: 0, scale: 1.0 }, 0, 0, params,
+    )
+}
+
+/// Renders one native Blood plugin DLL over `frames` ticks on `dev_path` ("" = simulated).
+pub fn run_native(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+) -> u64 needs { Native, std.sys.Clock, Capture } {
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) ?? c""
+        let host = Native.load(cp)
+        if host == 0 { return 0 }
+        // Native plugin DLLs stay loaded for the process lifetime: FreeLibrary after hot-box
+        // use crashes the Blood cdylib teardown. The OS unloads it at exit.
+        let dev = Native.open(host, dev_path)
+        let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
+        let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
+        let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+        let tick: u32 = 0
+        let rendered: u64 = 0
+        while tick < frames {
+            let canvas = frame_canvas(effect, w, hh, tick)
+            let _ = Native.render(host, dev, canvas.rgb, w, hh)
+            rendered += 1
+            if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+            tick += 1u32
+        }
+        let _ = Native.shutdown(host, dev)
+        rendered
+    }
+}
+
+/// Renders one JS plugin over `frames` ticks on `dev_path` ("" = simulated), but
+/// each frame is the device's `layout` view (w x hh) of a `layout_w` x `layout_h`
+/// global canvas painted with `effect`. Same validate/defaults/bind/initialize/
+/// render/shutdown flow as `run_js`.
+pub fn run_js_layout(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    vid: i32,
+    pid: i32,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+    dev_iface: i32,
+    dev_usage: i32,
+    dev_usage_page: i32,
+    layout: LayoutEntry,
+    layout_w: i32,
+    layout_h: i32,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock, Capture } {
+    let none: Vec<ParamOverride> = []
+    run_js_core(
+        path, info, dev_path, vid, pid, effect, frames, fps, sim,
+        dev_iface, dev_usage, dev_usage_page,
+        true, layout, layout_w, layout_h, none,
+    )
+}
+
+/// Same as `run_js_layout`, plus `params` (ControllableParameter overrides)
+/// applied after the plugin's defaults and before the first Render.
+pub fn run_js_layout_params(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    vid: i32,
+    pid: i32,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+    dev_iface: i32,
+    dev_usage: i32,
+    dev_usage_page: i32,
+    layout: LayoutEntry,
+    layout_w: i32,
+    layout_h: i32,
+    params: Vec<ParamOverride>,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock, Capture } {
+    run_js_core(
+        path, info, dev_path, vid, pid, effect, frames, fps, sim,
+        dev_iface, dev_usage, dev_usage_page,
+        true, layout, layout_w, layout_h, params,
+    )
+}
+
+/// Renders one native Blood plugin DLL over `frames` ticks on `dev_path`, each
+/// frame being the device's `layout` view (w x hh) of a `layout_w` x `layout_h`
+/// global canvas painted with `effect`. Same flow as `run_native`.
+pub fn run_native_layout(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    layout: LayoutEntry,
+    layout_w: i32,
+    layout_h: i32,
+) -> u64 needs { Native, std.sys.Clock, Capture } {
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) ?? c""
+        let host = Native.load(cp)
+        if host == 0 { return 0 }
+        let dev = Native.open(host, dev_path)
+        let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
+        let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
+        let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+        let tick: u32 = 0
+        let rendered: u64 = 0
+        while tick < frames {
+            let gcanvas = frame_canvas(effect, layout_w, layout_h, tick)
+            let canvas = transform_canvas(gcanvas, layout, w, hh)
+            let _ = Native.render(host, dev, canvas.rgb, w, hh)
+            rendered += 1
+            if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+            tick += 1u32
+        }
+        let _ = Native.shutdown(host, dev)
+        rendered
+    }
+}
+
+/// Multi-device JS composition: one QuickJS host per binding, all sharing the
+/// same per-frame global canvas (`layout.global_w` x `layout.global_h` painted
+/// with `effect` at tick). Each binding samples the canvas through its own
+/// `layout_entry_for(layout, info)` view at the plugin's Size() and renders it.
+/// Initialize runs before the frame loop and Shutdown after, per host; each host
+/// is freed after its writes are collected. Returns total device writes.
+pub fn run_multi_js(
+    bindings: Vec<DeviceBinding>,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+    layout: Layout,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock, Capture } {
+    let hosts: Vec<i64> = []
+    let ws: Vec<i32> = []
+    let hs: Vec<i32> = []
+    let device_entries: Vec<LayoutEntry> = []
+    let renders: Vec<bool> = []
+    let shutdowns: Vec<bool> = []
+    for b in bindings {
+        let src: Vec<u8> = read_exact_bytes(b.path)
+        if src.len() > 0u64 {
+            let h = Qjs.new_host()
+            if h != 0 {
+                let rc = qjs_load_module_bytes(h, b.path, src.view_of())
+                let accepted = false
+                if rc == 0 {
+                    if sim {
+                        accepted = true
+                    } else if qjs_validate(h, b.dev_iface, b.dev_usage, b.dev_usage_page) != 0 {
+                        accepted = true
+                    }
+                }
+                if accepted {
+                    let _ = qjs_defaults(h)
+                    bind_js_device(h, b.dev_path, b.vid, b.pid)
+                    if b.info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
+                    let w: i32 = if b.info.size.len() >= 2 { b.info.size[0] } else { 16 }
+                    let hh: i32 = if b.info.size.len() >= 2 { b.info.size[1] } else { 8 }
+                    hosts.push(h)
+                    ws.push(w)
+                    hs.push(hh)
+                    device_entries.push(layout_entry_for(layout, b.info))
+                    renders.push(b.info.has_render)
+                    shutdowns.push(b.info.has_shutdown)
+                } else {
+                    Qjs.free_host(h)
+                }
+            }
+        }
+    }
+    let count = hosts.len()
+    if count == 0u64 { return 0u64 }
+    let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+    let tick: u32 = 0u32
+    while tick < frames {
+        let gcanvas = frame_canvas(effect, layout.global_w, layout.global_h, tick)
+        let k: u64 = 0u64
+        while k < count {
+            let canvas = transform_canvas(gcanvas, device_entries[k], ws[k], hs[k])
+            qjs_set_canvas(hosts[k], canvas.rgb, ws[k], hs[k])
+            if renders[k] { let _ = qjs_call_json(hosts[k], "Render") }
+            k += 1u64
+        }
+        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+        tick += 1u32
+    }
+    let total: u64 = 0u64
+    let j: u64 = 0u64
+    while j < count {
+        if shutdowns[j] { let _ = qjs_call_json(hosts[j], "Shutdown") }
+        total += Qjs.write_count(hosts[j])
+        Qjs.free_host(hosts[j])
+        j += 1u64
+    }
+    total
+}
+
+/// Multi-device native composition: one native plugin DLL per binding (loaded
+/// and opened once; kept loaded for the process lifetime like `run_native`),
+/// all sharing the per-frame global canvas and each rendering its own
+/// `layout_entry_for(layout, info)` view at the plugin's Size(). Shutdown runs
+/// after the frame loop per binding. Returns rendered frames x devices.
+pub fn run_multi_native(
+    bindings: Vec<DeviceBinding>,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    layout: Layout,
+) -> u64 needs { Native, std.sys.Clock, Capture } {
+    provide { std.mem.Arena } {
+        let hosts: Vec<i64> = []
+        let devs: Vec<u64> = []
+        let ws: Vec<i32> = []
+        let hs: Vec<i32> = []
+        let device_entries: Vec<LayoutEntry> = []
+        for b in bindings {
+            let cp = std.ffi.CStr.from_str(b.path) ?? c""
+            let host = Native.load(cp)
+            if host != 0 {
+                let dev = Native.open(host, b.dev_path)
+                let w: i32 = if b.info.size.len() >= 2 { b.info.size[0] } else { 16 }
+                let hh: i32 = if b.info.size.len() >= 2 { b.info.size[1] } else { 8 }
+                hosts.push(host)
+                devs.push(dev)
+                ws.push(w)
+                hs.push(hh)
+                device_entries.push(layout_entry_for(layout, b.info))
+            }
+        }
+        let count = hosts.len()
+        if count == 0u64 { return 0u64 }
+        let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+        let tick: u32 = 0u32
+        let rendered: u64 = 0u64
+        while tick < frames {
+            let gcanvas = frame_canvas(effect, layout.global_w, layout.global_h, tick)
+            let k: u64 = 0u64
+            while k < count {
+                let canvas = transform_canvas(gcanvas, device_entries[k], ws[k], hs[k])
+                let _ = Native.render(hosts[k], devs[k], canvas.rgb, ws[k], hs[k])
+                rendered += 1u64
+                k += 1u64
+            }
+            if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+            tick += 1u32
+        }
+        let j: u64 = 0u64
+        while j < count {
+            let _ = Native.shutdown(hosts[j], devs[j])
+            j += 1u64
+        }
+        rendered
+    }
+}
+
+/// One ambience frame: the live sample of monitor `monitor` at `w` x `hh`, or a
+/// black canvas when the screen cannot be sampled (no monitor, no desktop).
+fn ambience_canvas(monitor: i32, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
+    let black = Effect { kind: .Solid, r: 0, g: 0, b: 0 }
+    if w <= 0 || hh <= 0 { return make_canvas(black, w, hh, tick) }
+    let got = sample_screen(monitor, w, hh)
+    if got is .Some(c) { return c }
+    make_canvas(black, w, hh, tick)
+}
+
+/// Renders one JS plugin over `frames` ticks on `dev_path` ("" = simulated) like
+/// `run_js`, but each frame's canvas is a live sample of screen `monitor` at the
+/// plugin's `Size()` (a black canvas when the screen cannot be sampled). Same
+/// validate/defaults/bind/initialize/render/shutdown flow as `run_js`.
+pub fn run_js_ambience(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    vid: i32,
+    pid: i32,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+    dev_iface: i32,
+    dev_usage: i32,
+    dev_usage_page: i32,
+    monitor: i32,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock, Capture } {
+    let src: Vec<u8> = read_exact_bytes(path)
+    if src.len() == 0u64 { return 0 }
+    let h = Qjs.new_host()
+    if h == 0 { return 0 }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return 0 }
+    if !sim {
+        let ok = qjs_validate(h, dev_iface, dev_usage, dev_usage_page)
+        if ok == 0 { return 0 }
+    }
+    let _ = qjs_defaults(h)
+    bind_js_device(h, dev_path, vid, pid)
+    if info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
+    let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
+    let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
+    let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+    let tick: u32 = 0
+    while tick < frames {
+        let canvas = ambience_canvas(monitor, w, hh, tick)
+        qjs_set_canvas(h, canvas.rgb, w, hh)
+        if info.has_render { let _ = qjs_call_json(h, "Render") }
+        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+        tick += 1u32
+    }
+    if info.has_shutdown { let _ = qjs_call_json(h, "Shutdown") }
+    Qjs.write_count(h)
+}
+
+/// Renders one native Blood plugin DLL over `frames` ticks on `dev_path` like
+/// `run_native`, but each frame's canvas is a live sample of screen `monitor` at
+/// the plugin's `Size()` (a black canvas when the screen cannot be sampled).
+pub fn run_native_ambience(
+    path: str,
+    info: PluginInfo,
+    dev_path: str,
+    frames: u32,
+    fps: u32,
+    monitor: i32,
+) -> u64 needs { Native, std.sys.Clock, Capture } {
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) ?? c""
+        let host = Native.load(cp)
+        if host == 0 { return 0 }
+        let dev = Native.open(host, dev_path)
+        let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
+        let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
+        let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+        let tick: u32 = 0
+        let rendered: u64 = 0
+        while tick < frames {
+            let canvas = ambience_canvas(monitor, w, hh, tick)
+            let _ = Native.render(host, dev, canvas.rgb, w, hh)
+            rendered += 1
+            if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+            tick += 1u32
+        }
+        let _ = Native.shutdown(host, dev)
+        rendered
+    }
+}

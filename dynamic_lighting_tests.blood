@@ -1,0 +1,140 @@
+/// Tests for the Windows Dynamic Lighting (LampArray) backend
+/// (dynamic_lighting.blood + vendor/winrt_lights_win.c). Deterministic and
+/// hardware-lenient: this desktop may have zero LampArray devices, so the
+/// list shape is only asserted for entries that exist and every color call on
+/// a nonexistent id must fail cleanly (negative / false) without crashing.
+namespace bloodrgb
+
+test "wdl_devices is callable and returns well-formed LampArray entries" {
+    provide { WinRtLights } {
+        let devs = wdl_devices()
+        for d in devs {
+            assert !d.id.is_empty()
+            assert d.led_count > 0u32
+            assert d.kind >= 0i32
+        }
+        if devs.len() > 0u64 {
+            let first = devs[0]
+            let encoded = std.json.encode<LampDevice>(first)
+            assert encoded.contains("\"id\"")
+            assert encoded.contains("\"name\"")
+            assert encoded.contains("\"ledCount\"")
+            assert encoded.contains("\"kind\"")
+            assert encoded.contains("\"enabled\"")
+            let back = std.json.decode<LampDevice>(encoded)?
+            assert back.id == first.id
+            assert back.name == first.name
+            assert back.led_count == first.led_count
+            assert back.kind == first.kind
+            assert back.enabled == first.enabled
+        }
+    }
+}
+
+test "wdl color and enable calls reject a nonexistent lamp array id" {
+    provide { WinRtLights } {
+        let id = r"\\?\nonexistent-lamp-array-id"
+        let rgb: Vec<u8> = [255u8, 0u8, 0u8]
+        let rc1 = wdl_set_colors(id, rgb)
+        assert rc1 < 0i32
+        let rc2 = wdl_set_color(id, 10u8, 20u8, 30u8)
+        assert rc2 < 0i32
+        assert !wdl_enabled(id)
+        // Empty id / empty rgb also fail cleanly.
+        assert wdl_set_colors("", [255u8, 0u8, 0u8]) < 0i32
+        let none: Vec<u8> = []
+        assert wdl_set_colors(id, none) < 0i32
+        assert wdl_set_color("", 0u8, 0u8, 0u8) < 0i32
+        assert !wdl_enabled("")
+    }
+}
+
+test "LampDevice json round-trip uses camelCase ledCount and defaults" {
+    let d = LampDevice { id: "lamp-1", name: "Keyboard", led_count: 87u32, kind: 1i32, enabled: true }
+    let enc = std.json.encode<LampDevice>(d)
+    assert enc.contains("\"ledCount\":87")
+    assert enc.contains("\"kind\":1")
+    assert enc.contains("\"enabled\":true")
+    let back = std.json.decode<LampDevice>(enc)?
+    assert back.id == "lamp-1"
+    assert back.name == "Keyboard"
+    assert back.led_count == 87u32
+    assert back.kind == 1i32
+    assert back.enabled
+
+    let fallback = LampDevice {}
+    assert fallback.id.is_empty()
+    assert fallback.name.is_empty()
+    assert fallback.led_count == 0u32
+    assert fallback.kind == 0i32
+    assert !fallback.enabled
+
+    let parsed = std.json.decode<LampDevice>(
+        "{\"id\":\"x\",\"name\":\"Mouse\",\"ledCount\":12,\"kind\":2,\"enabled\":false}",
+    )?
+    assert parsed.id == "x"
+    assert parsed.name == "Mouse"
+    assert parsed.led_count == 12u32
+    assert parsed.kind == 2i32
+    assert !parsed.enabled
+}
+
+test "LampDevice list decode treats empty and malformed json as empty" {
+    let empty: Vec<LampDevice> = std.json.decode<Vec<LampDevice>>("[]") ?? []
+    assert empty.len() == 0u64
+    let bad: Vec<LampDevice> = std.json.decode<Vec<LampDevice>>("not json") ?? []
+    assert bad.len() == 0u64
+    let wrong: Vec<LampDevice> = std.json.decode<Vec<LampDevice>>("{\"id\":\"x\"}") ?? []
+    assert wrong.len() == 0u64
+    let mixed: Vec<LampDevice> = std.json.decode<Vec<LampDevice>>(
+        "[{\"id\":\"a\",\"name\":\"N\",\"ledCount\":4,\"kind\":1,\"enabled\":true}]",
+    ) ?? []
+    assert mixed.len() == 1u64
+    assert mixed[0].led_count == 4u32
+    // wdl_devices itself must never trap even with no LampArray hardware.
+    provide { WinRtLights } {
+        let devs = wdl_devices()
+        assert devs.len() <= 512u64
+    }
+}
+
+test "wdl_set_canvas on a nonexistent lamp array returns negative" {
+    provide { WinRtLights } {
+        let c = make_canvas(parse_effect("solid:#c86432"), 2, 2, 0u32)
+        assert c.w == 2
+        assert c.h == 2
+        assert c.rgb.len() == 12u64
+        let rc = wdl_set_canvas(r"\\?\nonexistent-lamp-array-id", c)
+        assert rc < 0i32
+        // An empty canvas is rejected cleanly too.
+        let blank = make_canvas(parse_effect("solid:#000000"), 0, 0, 0u32)
+        assert wdl_set_canvas(r"\\?\nonexistent-lamp-array-id", blank) < 0i32
+    }
+}
+
+test "wdl present lamp arrays accept best-effort black without crashing" {
+    provide { WinRtLights } {
+        let devs = wdl_devices()
+        let i: u64 = 0u64
+        while i < devs.len() && i < 4u64 {
+            let d = devs[i]
+            let rc = wdl_set_color(d.id.clone(), 0u8, 0u8, 0u8)
+            assert rc < 1000000i32
+            let en = wdl_enabled(d.id.clone())
+            assert en == true || en == false
+            i += 1u64
+        }
+    }
+}
+
+test "wdl_set_enabled rejects empty ids and accepts present lamp arrays leniently" {
+    provide { WinRtLights } {
+        assert !wdl_set_enabled("", true)
+        assert !wdl_set_enabled("", false)
+        let devs = wdl_devices()
+        if devs.len() > 0u64 {
+            let ok = wdl_set_enabled(devs[0].id.clone(), true)
+            assert ok == true || ok == false
+        }
+    }
+}

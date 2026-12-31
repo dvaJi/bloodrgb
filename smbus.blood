@@ -1,0 +1,243 @@
+/// Host-side SMBus plugin support: calls a SMBUS plugin's exported `Scan(bus)`
+/// on a fresh QuickJS host to discover 7-bit SMBus addresses, binds a discovered
+/// address into the JS `bus` global (`GetAddress()`/`Type()=="Fixed"`), and
+/// renders bound SMBUS plugins frame-by-frame on the PawnIO SMBus controller
+/// (or a simulated canvas when no bus/address is available).
+namespace bloodrgb
+
+/// True when the plugin descriptor declares the SignalRGB SMBUS I/O type
+/// (`Type() == "SMBUS"`, compared case-insensitively).
+pub fn is_smbus_plugin(info: PluginInfo) -> bool {
+    std.text.ascii_lower_str(info.io_type.clone()) == "smbus"
+}
+
+/// `0x42`-style lowercase hex label for a 7-bit SMBus address; negative
+/// addresses clamp to 0x00.
+pub fn smbus_addr_hex(addr: i32) -> str {
+    let v: i32 = if addr < 0 { 0 } else if addr > 255 { 255 } else { addr }
+    let b = [v.to_u8()]
+    let h = std.enc.hex_str(b)
+    "0x${h}"
+}
+
+/// Comma-separated `0x..` labels for a discovered address list ("" when empty).
+pub fn smbus_addrs_csv(addrs: Vec<i32>) -> str {
+    let s = ""
+    for a in addrs {
+        if !s.is_empty() { s.push(",") }
+        s.push(smbus_addr_hex(a))
+    }
+    s
+}
+
+/// Parses a decimal or `0x`-prefixed hexadecimal SMBus address (1..=127);
+/// -1 on malformed text or an out-of-range address.
+pub fn parse_smbus_address(text: str) -> i32 {
+    let t = text.trim()
+    if t.is_empty() { return -1 }
+    let lower = std.text.ascii_lower_str(t.clone())
+    let v: i64 = 0
+    let i: u64 = 0
+    if lower.starts_with("0x") {
+        if lower.len() < 3u64 { return -1 }
+        i = 2u64
+        while i < lower.len() {
+            let c = lower.byte(i)
+            let nib = std.enc.hex_nibble(c) ?? 255u8
+            if nib == 255u8 { return -1 }
+            v = v * 16i64 + nib.to_i64()
+            if v > 127i64 { return -1 }
+            i += 1u64
+        }
+    } else {
+        while i < t.len() {
+            let c = t.byte(i)
+            if c < 48u8 || c > 57u8 { return -1 }
+            v = v * 10i64 + (c - 48u8).to_i64()
+            if v > 127i64 { return -1 }
+            i += 1u64
+        }
+    }
+    if v < 1i64 { return -1 }
+    v.to_i32()
+}
+
+fn push_smbus_addr(mut out: Vec<i32>, addr: i32) {
+    if addr < 0 { return }
+    for a in out {
+        if a == addr { return }
+    }
+    out.push(addr)
+}
+
+/// Parses one top-level JSON array element as an SMBus address: plain decimal
+/// digits only, in 1..=127; everything else yields -1.
+fn json_element_addr(elem: str) -> i32 {
+    let t = elem.trim()
+    if t.is_empty() { return -1 }
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { return -1 }
+        i += 1u64
+    }
+    let v = std.num.parse_i64(t) ?? -1i64
+    if v < 1i64 || v > 127i64 { return -1 }
+    v.to_i32()
+}
+
+/// Decodes the JSON array returned by `Scan(bus)`: integer entries in 1..=127
+/// are kept (non-numbers, nested values, out-of-range values and duplicates
+/// are dropped) in first-seen order. Non-array or malformed JSON yields [].
+pub fn parse_smbus_addresses_json(text: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let t = text.trim()
+    let n = t.len()
+    if n < 2u64 { return out }
+    if t.byte(0) != 91u8 || t.byte(n - 1u64) != 93u8 { return out }
+    let i: u64 = 1u64
+    let start: u64 = i
+    let depth: i32 = 0
+    let in_str = false
+    let esc = false
+    while i < n {
+        let c = t.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 34u8 {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == 34u8 {
+            in_str = true
+            i += 1u64
+            continue
+        }
+        if c == 123u8 || c == 91u8 {
+            depth += 1
+            i += 1u64
+            continue
+        }
+        if c == 125u8 || c == 93u8 {
+            if c == 93u8 && depth == 0 && i == n - 1u64 {
+                let elem = t[start..i].clone()
+                push_smbus_addr(mut out, json_element_addr(elem))
+                break
+            }
+            if depth > 0 { depth -= 1 }
+            i += 1u64
+            continue
+        }
+        if c == 44u8 && depth == 0 {
+            let elem = t[start..i].clone()
+            push_smbus_addr(mut out, json_element_addr(elem))
+            start = i + 1u64
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Runs the plugin's `Scan(bus)` on a fresh QuickJS host without checking
+/// PawnIO availability and decodes the returned address list. Empty on a
+/// missing/unreadable file, load failure, missing `Scan` export, a thrown
+/// `Scan`, or a missing/malformed result.
+pub fn plugin_scan_addresses_raw(path: str) -> Vec<i32> needs { std.sys.Fs, Qjs } {
+    let src = read_exact_bytes(path)
+    if src.len() == 0u64 { return [] }
+    let h = Qjs.new_host()
+    if h == 0 { return [] }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return [] }
+    let _ = qjs_defaults(h)
+    let out = qjs_scan_bus_json(h)
+    if out.is_empty() { return [] }
+    parse_smbus_addresses_json(out)
+}
+
+/// Discovers SMBus addresses for a SMBUS plugin, guarded by the PawnIO bus: returns
+/// [] immediately when no SMBus controller is available (nothing to probe).
+pub fn plugin_scan_addresses(path: str) -> Vec<i32> needs { std.sys.Fs, Qjs, Bus } {
+    if !bus_available() { return [] }
+    plugin_scan_addresses_raw(path)
+}
+
+/// First discovered SMBus address for `path`, or -1 when none.
+pub fn plugin_scan_addr(path: str) -> i32 needs { std.sys.Fs, Qjs, Bus } {
+    let addrs = plugin_scan_addresses(path)
+    if addrs.len() == 0 { return -1 }
+    addrs[0]
+}
+
+/// Human label for the SMBus controller: controller tag + kind when available
+/// ("PIIX4 (kind 1)"), "unavailable" otherwise.
+pub fn smbus_identity_label() -> str needs { Bus } {
+    if !bus_available() { return "unavailable" }
+    let name = bus_name()
+    let k = bus_kind()
+    if name.is_empty() { "available (kind ${k})" } else { "${name} (kind ${k})" }
+}
+
+/// Renders one SMBUS JS plugin for `frames` ticks with the JS `bus` bound to
+/// `address`: load, defaults, `qjs_bus_bind(address)`, simulated HID bind
+/// (`qjs_bind(h, "", 0, 0)`), `Initialize`, per-frame native effect canvas ->
+/// `Render` (sleeping 1000/fps ms between frames), `Shutdown`. The bus is bound
+/// even when `sim` is true so plugins see `GetAddress() == address` and
+/// `Type() == "Fixed"`; real SMBus transactions happen through the bound JS bus
+/// during Initialize/Render when PawnIO is available (address 0 is passed when
+/// no device address was discovered). `sim` is kept for symmetry with `run_js`
+/// (SMBUS plugins never open a HID handle; the canvas is always the native
+/// effect canvas). Returns the number of frames rendered (0 when the file is
+/// missing/empty, fails to load, or `frames == 0`).
+pub fn run_js_smbus(
+    path: str,
+    address: i32,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock } {
+    let _ = sim
+    let src: Vec<u8> = read_exact_bytes(path)
+    if src.len() == 0u64 { return 0u64 }
+    let h = Qjs.new_host()
+    if h == 0 { return 0u64 }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return 0u64 }
+    let _ = qjs_defaults(h)
+    let _ = qjs_bus_bind(h, address)
+    let _ = qjs_bind(h, "", 0, 0)
+    let size_json = qjs_call_json(h, "Size")
+    let w: i32 = 16
+    let hh: i32 = 8
+    if !size_json.is_empty() {
+        let sz: Vec<i32> = try {
+            std.json.decode<Vec<i32>>(size_json)?
+        } catch { e => [] }
+        if sz.len() >= 2 {
+            if sz[0] > 0 { w = sz[0] }
+            if sz[1] > 0 { hh = sz[1] }
+        }
+    }
+    let _ = qjs_call_json(h, "Initialize")
+    let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+    let tick: u32 = 0u32
+    while tick < frames {
+        let canvas = make_canvas(effect, w, hh, tick)
+        qjs_set_canvas(h, canvas.rgb, w, hh)
+        let _ = qjs_call_json(h, "Render")
+        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+        tick += 1u32
+    }
+    let _ = qjs_call_json(h, "Shutdown")
+    frames.to_u64()
+}

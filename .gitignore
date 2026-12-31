@@ -1,0 +1,7 @@
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.lib
+*.obj
+bloodrgb.exe

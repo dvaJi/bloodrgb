@@ -1,0 +1,218 @@
+/// Tests for the WinUSB raw-USB backend (rawusb.blood + vendor/rawusb_win.c)
+/// and the device.control_transfer / device.bulk_transfer bridge in
+/// vendor/rjs_host.c. Deterministic: no test requires a raw-USB device to be
+/// present, and tests that touch a present WinUSB interface are best effort.
+namespace bloodrgb
+
+@derive(std.Json)
+struct RawUsbProbe {
+    c1_arr: bool,
+    b1_arr: bool,
+    b2_arr: bool,
+    c2_arr: bool,
+    c1_len: i32,
+    b1_len: i32,
+    threw: str,
+}
+
+@derive(std.Json)
+struct RawUsbBindProbe {
+    c_arr: bool,
+    b_arr: bool,
+    c_len: i32,
+    b_len: i32,
+    threw: str,
+}
+
+const RAWUSB_PROBE_SRC: str = r#"export function Name() { return "rawusb-probe"; }
+export function Probe() {
+  try {
+    const c1 = device.control_transfer(0xC0, 0x81, 0, 0, [0, 0, 0, 0], 4, 100);
+    const b1 = device.bulk_transfer(0x81, [0, 0, 0, 0], 4, 100);
+    const b2 = device.bulk_transfer(0x01, [1, 2, 3], 3, 100);
+    const c2 = device.control_transfer(0x40, 0x80, 0, 0, [1, 2], 2, 100);
+    device.write([1, 2, 3], 3);
+    return {
+      c1_arr: Array.isArray(c1),
+      b1_arr: Array.isArray(b1),
+      b2_arr: Array.isArray(b2),
+      c2_arr: Array.isArray(c2),
+      c1_len: Array.isArray(c1) ? c1.length : -1,
+      b1_len: Array.isArray(b1) ? b1.length : -1,
+      threw: "",
+    };
+  } catch (e) {
+    return {
+      c1_arr: false, b1_arr: false, b2_arr: false, c2_arr: false,
+      c1_len: -1, b1_len: -1,
+      threw: String((e && e.message) || e),
+    };
+  }
+}
+"#
+
+const RAWUSB_BIND_SRC: str = r#"export function Name() { return "rawusb-bind-probe"; }
+export function Probe() {
+  try {
+    const c = device.control_transfer(0xC0, 0x81, 0, 0, [0, 0, 0, 0], 4, 100);
+    const b = device.bulk_transfer(0x81, [0, 0, 0, 0], 4, 100);
+    return {
+      c_arr: Array.isArray(c),
+      b_arr: Array.isArray(b),
+      c_len: Array.isArray(c) ? c.length : -1,
+      b_len: Array.isArray(b) ? b.length : -1,
+      threw: "",
+    };
+  } catch (e) {
+    return {
+      c_arr: false, b_arr: false, c_len: -1, b_len: -1,
+      threw: String((e && e.message) || e),
+    };
+  }
+}
+"#
+
+test "rawusb list returns a well-formed USB device array" {
+    provide { RawUsb } {
+        let devs = usb_list()
+        for d in devs {
+            assert !d.path.is_empty()
+            assert d.vendor_id <= 65535u32
+            assert d.product_id <= 65535u32
+        }
+        // JSON round-trip keeps the SignalRGB camelCase field names.
+        if devs.len() > 0u64 {
+            let first = devs[0]
+            let encoded = std.json.encode<UsbDevice>(first)
+            assert encoded.contains("\"path\"")
+            assert encoded.contains("\"vendorId\"")
+            assert encoded.contains("\"productId\"")
+            assert encoded.contains("\"product\"")
+            assert encoded.contains("\"winusb\"")
+            let back = std.json.decode<UsbDevice>(encoded)?
+            assert back.path == first.path
+            assert back.vendor_id == first.vendor_id
+            assert back.product_id == first.product_id
+            assert back.product == first.product
+            assert back.winusb == first.winusb
+        }
+    }
+}
+
+test "usb device json defaults optional fields" {
+    let d = UsbDevice { path: "x" }
+    assert d.vendor_id == 0u32
+    assert d.product_id == 0u32
+    assert d.product.is_empty()
+    assert !d.winusb
+    let parsed = std.json.decode<UsbDevice>("{\"path\":\"p\",\"vendorId\":4660,\"productId\":22136,\"product\":\"Widget\",\"winusb\":true}")?
+    assert parsed.path == "p"
+    assert parsed.vendor_id == 4660u32
+    assert parsed.product_id == 22136u32
+    assert parsed.product == "Widget"
+    assert parsed.winusb
+    let encoded = std.json.encode<UsbDevice>(parsed)
+    assert encoded.contains("\"vendorId\":4660")
+    assert encoded.contains("\"productId\":22136")
+    assert encoded.contains("\"winusb\":true")
+}
+
+test "rawusb rejects empty and missing paths and zero handles cleanly" {
+    provide { RawUsb } {
+        assert usb_open("") == 0i64
+        assert usb_open(r"\\?\usb#vid_0000&pid_0000#nonexistent") == 0i64
+        assert usb_open("not_a_device_path") == 0i64
+        usb_close(0i64)
+        let zeros = Vec.filled<u8>(4, 0)
+        let payload = std.bytes.of_str("abc")
+        assert usb_control_transfer(0i64, 0xC0, 0x81, 0, 0, zeros, 100).len() == 0u64
+        assert usb_control_transfer(0i64, 0x40, 0x80, 0, 0, payload, 100).len() == 0u64
+        assert usb_control_transfer(0i64, 0xC0, 0x81, 0, 0, zeros, 0).len() == 0u64
+        assert usb_bulk_transfer(0i64, 0x81, zeros, 100).len() == 0u64
+        assert usb_bulk_transfer(0i64, 0x01, payload, 100).len() == 0u64
+        // An empty data slice is a no-op even for a zero handle.
+        let empty_data: Vec<u8> = Vec.new<u8>()
+        assert usb_control_transfer(0i64, 0xC0, 0x81, 0, 0, empty_data, 100).len() == 0u64
+        assert usb_bulk_transfer(0i64, 0x81, empty_data, 100).len() == 0u64
+        usb_close(0i64)
+    }
+}
+
+test "device control and bulk transfer stubs return arrays without a rawusb binding" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "rawusb_probe.js", RAWUSB_PROBE_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        assert !out.is_empty()
+        let r = std.json.decode<RawUsbProbe>(out)?
+        assert r.c1_arr
+        assert r.b1_arr
+        assert r.b2_arr
+        assert r.c2_arr
+        assert r.c1_len == 0
+        assert r.b1_len == 0
+        assert r.threw.is_empty()
+        // Existing HID/sim device.write behavior still counts writes.
+        assert Qjs.write_count(h) == 1u64
+        assert qjs_error_text(h).is_empty()
+    }
+}
+
+test "qjs_bind_rawusb rejects missing paths and the host still runs a plugin" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_bind_rawusb(h, "") < 0
+        assert qjs_bind_rawusb(h, r"\\?\usb#vid_0000&pid_0000#nonexistent") < 0
+        assert qjs_bind_rawusb(h, "not_a_usb_path") < 0
+        let rc = qjs_load_module(h, "rawusb_bind_probe.js", RAWUSB_BIND_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        assert !out.is_empty()
+        let r = std.json.decode<RawUsbBindProbe>(out)?
+        assert r.c_arr
+        assert r.b_arr
+        assert r.c_len == 0
+        assert r.b_len == 0
+        assert r.threw.is_empty()
+    }
+}
+
+test "rawusb present interfaces open and close crash-safely" {
+    provide { RawUsb } {
+        let devs = usb_list()
+        let winusb_entries: u64 = 0u64
+        let opened: u64 = 0u64
+        let tried_non: u64 = 0u64
+        let i: u64 = 0u64
+        while i < devs.len() {
+            if devs[i].winusb {
+                winusb_entries += 1u64
+                if opened == 0u64 {
+                    let h = usb_open(devs[i].path.clone())
+                    if h != 0i64 {
+                        opened += 1u64
+                        // Harmless standard GET_DESCRIPTOR read; the answer is
+                        // device-dependent and only crash-safety is asserted.
+                        let scratch = Vec.filled<u8>(8, 0)
+                        let got = usb_control_transfer(h, 0x80, 0x06, 0x0100, 0, scratch, 100)
+                        assert got.len() <= 8u64
+                        usb_close(h)
+                    }
+                }
+            } else if tried_non < 4u64 {
+                tried_non += 1u64
+                let h = usb_open(devs[i].path.clone())
+                if h != 0i64 { usb_close(h) }
+            }
+            i += 1u64
+        }
+        assert winusb_entries <= devs.len()
+        assert opened <= winusb_entries
+        assert tried_non <= 4u64
+    }
+}

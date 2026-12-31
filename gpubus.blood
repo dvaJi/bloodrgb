@@ -1,0 +1,130 @@
+/// Host-side GPU FreeAddressBus support: calls a SMBUS GPU plugin's exported
+/// `Scan(bus)` with the JS `bus` global switched into NVIDIA GPU bus mode
+/// (NVIDIA GPU FreeAddressBus semantics via `qjs_bus_set_gpu`), decodes
+/// the discovered 7-bit addresses per physical GPU, and renders bound GPU
+/// plugins frame-by-frame through the NVAPI GPU communication port
+/// (`NvAPI_I2CReadEx`/`NvAPI_I2CWriteEx`). System SMBus plugins (motherboard,
+/// RAM, GPU-less SMBUS devices) remain on the PawnIO path in `smbus.blood`.
+namespace bloodrgb
+
+/// True when the plugin is a SMBUS-type plugin declaring `DeviceType() == "gpu"`
+/// (case-insensitive) — GPU plugins (ASUS, EVGA, Colorful, PNY,
+/// MSI, Gigabyte, ...) gate `Scan(bus)` on `bus.IsNvidiaBus()`.
+pub fn is_gpu_plugin(info: PluginInfo) -> bool {
+    is_smbus_plugin(info.clone())
+        && std.text.ascii_lower_str(info.device_type.clone()) == "gpu"
+}
+
+/// One discovered GPU-bus plugin binding: physical GPU index (as in
+/// `nvbus_gpus()` / NVAPI enumeration) plus the 7-bit GPU I2C address.
+@derive(std.Json, std.Eq)
+pub struct GpuBusBinding {
+    gpu: i32 = 0,
+    address: i32 = 0,
+}
+
+/// Runs the plugin's `Scan(bus)` on a fresh QuickJS host whose `bus` global is
+/// in NVIDIA GPU bus mode for `gpu_index` (default port) and returns the
+/// decoded address list. Empty when NVAPI/the GPU is unavailable, `gpu_index`
+/// is out of range, the file fails to load, or `Scan` throws/misses.
+pub fn plugin_scan_addresses_gpu(path: str, gpu_index: i32) -> Vec<i32> needs { std.sys.Fs, Qjs, NvBus } {
+    if gpu_index < 0 { return [] }
+    if !nvbus_available() { return [] }
+    if gpu_index >= nvbus_gpu_count() { return [] }
+    let src = read_exact_bytes(path)
+    if src.len() == 0u64 { return [] }
+    let h = Qjs.new_host()
+    if h == 0 { return [] }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return [] }
+    let _ = qjs_defaults(h)
+    if qjs_bus_set_gpu(h, gpu_index, -1) != 0 { return [] }
+    let out = qjs_scan_bus_json(h)
+    if out.is_empty() { return [] }
+    parse_smbus_addresses_json(out)
+}
+
+/// Scans a GPU plugin across every physical NVIDIA GPU and returns all
+/// `(gpu, address)` bindings in GPU enumeration order. Empty when no GPU or
+/// NVAPI is available or the plugin matches no GPU's PCI identity.
+pub fn plugin_scan_gpu_bindings(path: str) -> Vec<GpuBusBinding> needs { std.sys.Fs, Qjs, NvBus } {
+    let out: Vec<GpuBusBinding> = []
+    if !nvbus_available() { return out }
+    let n = nvbus_gpu_count()
+    let i: i32 = 0
+    while i < n {
+        let addrs = plugin_scan_addresses_gpu(path.clone(), i)
+        for a in addrs {
+            out.push(GpuBusBinding { gpu: i, address: a })
+        }
+        i += 1
+    }
+    out
+}
+
+/// First GPU binding discovered for `path`, or `GpuBusBinding { gpu: 0,
+/// address: -1 }` when none; convenience for CLI `run`.
+pub fn plugin_first_gpu_binding(path: str) -> GpuBusBinding needs { std.sys.Fs, Qjs, NvBus } {
+    let bs = plugin_scan_gpu_bindings(path)
+    if bs.len() == 0u64 { return GpuBusBinding { gpu: 0, address: -1 } }
+    bs.get_cloned(0) ?? GpuBusBinding { gpu: 0, address: -1 }
+}
+
+/// Renders one GPU SMBUS JS plugin for `frames` ticks with the JS `bus` bound
+/// to `address` on GPU `gpu_index` (default SignalRGB GPU port): load,
+/// defaults, `qjs_bus_set_gpu(gpu_index, -1)`, `qjs_bus_bind(address)`,
+/// simulated HID bind, `Initialize`, per-frame native effect canvas -> `Render`
+/// (sleeping 1000/fps ms between frames), `Shutdown`. Returns 0 when the file
+/// is missing/empty, fails to load, GPU bus mode cannot be entered (NVAPI or
+/// GPU unavailable/out of range), or `frames == 0`; otherwise the frame count.
+/// `sim` is accepted for symmetry with `run_js_smbus` (GPU plugins never open
+/// a HID handle; transactions on an absent address fail cleanly through the
+/// bus shim and do not fall back to the PawnIO system bus).
+pub fn run_js_gpubus(
+    path: str,
+    gpu_index: i32,
+    address: i32,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    sim: bool,
+) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock } {
+    let _ = sim
+    if gpu_index < 0 { return 0u64 }
+    let src: Vec<u8> = read_exact_bytes(path)
+    if src.len() == 0u64 { return 0u64 }
+    let h = Qjs.new_host()
+    if h == 0 { return 0u64 }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return 0u64 }
+    let _ = qjs_defaults(h)
+    if qjs_bus_set_gpu(h, gpu_index, -1) != 0 { return 0u64 }
+    let _ = qjs_bus_bind(h, address)
+    let _ = qjs_bind(h, "", 0, 0)
+    let size_json = qjs_call_json(h, "Size")
+    let w: i32 = 16
+    let hh: i32 = 8
+    if !size_json.is_empty() {
+        let sz: Vec<i32> = try {
+            std.json.decode<Vec<i32>>(size_json)?
+        } catch { e => [] }
+        if sz.len() >= 2 {
+            if sz[0] > 0 { w = sz[0] }
+            if sz[1] > 0 { hh = sz[1] }
+        }
+    }
+    let _ = qjs_call_json(h, "Initialize")
+    let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+    let tick: u32 = 0u32
+    while tick < frames {
+        let canvas = make_canvas(effect, w, hh, tick)
+        qjs_set_canvas(h, canvas.rgb, w, hh)
+        let _ = qjs_call_json(h, "Render")
+        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+        tick += 1u32
+    }
+    let _ = qjs_call_json(h, "Shutdown")
+    frames.to_u64()
+}

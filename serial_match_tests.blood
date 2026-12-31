@@ -1,0 +1,208 @@
+/// Tests for host-side serial plugin VID/PID port matching (Nollie/Turzx style
+/// `Serial.connect({baudRate,...})` with no port name): exported VendorId()/ProductId()
+/// filters, numeric/array/hex-string ProductId forms, first-port fallback, synthetic
+/// port-list override and no-arg getDeviceInfo().
+namespace bloodrgb
+
+@derive(std.Json)
+priv struct SerialProbeOut {
+    ok: bool = false,
+    connected: bool = false,
+    @std.Json(rename: "infoPort")
+    info_port: str = "",
+    @std.Json(rename: "infoVid")
+    info_vid: i32 = 0,
+    @std.Json(rename: "infoPid")
+    info_pid: i32 = 0,
+    @std.Json(rename: "infoProduct")
+    info_product: str = "",
+}
+
+@derive(std.Json)
+priv struct SerialExplicitOut {
+    ok: bool = false,
+    connected: bool = false,
+    port: str = "",
+    product: str = "",
+    @std.Json(rename: "noArgPort")
+    no_arg_port: str = "",
+}
+
+@derive(std.Json)
+priv struct SerialStateSnap {
+    connected: bool = false,
+    port: str = "",
+    requested: str = "",
+    picked: str = "",
+    override: bool = false,
+}
+
+const FIX_NOLLIE: str = "testdata/serial/nollie_num.js"
+const FIX_TURZX_HEX: str = "testdata/serial/turzx_hex.js"
+const FIX_TURZX_NUM: str = "testdata/serial/turzx_num.js"
+const FIX_NO_EXPORTS: str = "testdata/serial/no_exports.js"
+const FIX_SHIPPED_NOLLIE: str = "testdata/serial/shipped_Nollie1.js"
+const FIX_SHIPPED_TURZX: str = "testdata/serial/shipped_Turzx.js"
+
+test "serial choose matches numeric VendorId and ProductId" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes(FIX_NOLLIE)
+        assert src.len() > 0u64
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, FIX_NOLLIE, src.view_of()) == 0
+        let ports = r#"[{"portName":"COM1","vendorId":4660,"productId":22136},{"portName":"COM3","vendorId":5845,"productId":10753},{"portName":"COM4","vendorId":5845,"productId":10753}]"#
+        assert qjs_serial_choose(h, ports) == "COM3"
+        assert qjs_serial_choose(h, "[]") == ""
+        assert qjs_serial_choose(h, "{}") == ""
+        assert qjs_error_text(h).contains("not an array")
+    }
+}
+
+test "serial choose normalizes ProductId hex-string and number arrays" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src_h = read_exact_bytes(FIX_TURZX_HEX)
+        let hh = Qjs.new_host()
+        assert hh != 0
+        defer Qjs.free_host(hh)
+        assert qjs_load_module_bytes(hh, FIX_TURZX_HEX, src_h.view_of()) == 0
+        let ports_h = r#"[{"portName":"COM1","vendorId":6790,"productId":19529},{"portName":"COM2","vendorId":6790,"productId":19531},{"portName":"COM3","vendorId":6790,"productId":19530}]"#
+        assert qjs_serial_choose(hh, ports_h) == "COM2"
+
+        let src_n = read_exact_bytes(FIX_TURZX_NUM)
+        let hn = Qjs.new_host()
+        assert hn != 0
+        defer Qjs.free_host(hn)
+        assert qjs_load_module_bytes(hn, FIX_TURZX_NUM, src_n.view_of()) == 0
+        let ports_n = r#"[{"portName":"COM1","vendorId":6790,"productId":19529},{"portName":"COM2","vendorId":6790,"productId":19530}]"#
+        assert qjs_serial_choose(hn, ports_n) == "COM2"
+    }
+}
+
+test "serial choose falls back to the first port when unmatched or unfiltered" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes(FIX_NOLLIE)
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, FIX_NOLLIE, src.view_of()) == 0
+        let other = r#"[{"portName":"COM1","vendorId":4660,"productId":22136},{"portName":"COM2","vendorId":4660,"productId":22136}]"#
+        assert qjs_serial_choose(h, other) == "COM1"
+
+        let src_p = read_exact_bytes(FIX_NO_EXPORTS)
+        let hp = Qjs.new_host()
+        assert hp != 0
+        defer Qjs.free_host(hp)
+        assert qjs_load_module_bytes(hp, FIX_NO_EXPORTS, src_p.view_of()) == 0
+        assert qjs_serial_choose(hp, other) == "COM1"
+    }
+}
+
+test "serial connect and getDeviceInfo auto-pick the plugin VID/PID port" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes(FIX_NOLLIE)
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, FIX_NOLLIE, src.view_of()) == 0
+        let ports = r#"[{"portName":"COM1","vendorId":4660,"productId":22136,"product":"Other"},{"portName":"COM3","vendorId":5845,"productId":10753,"product":"Nollie1","manufacturer":"Nollie"}]"#
+        assert qjs_serial_set_ports_json(h, ports) == 0
+        let out = qjs_call_json(h, "ConnectProbe")
+        let txt = std.json.decode<str>(out)?
+        let p = std.json.decode<SerialProbeOut>(txt)?
+        assert !p.ok && !p.connected
+        assert p.info_port == "COM3"
+        assert p.info_vid == 5845 && p.info_pid == 10753
+        assert p.info_product == "Nollie1"
+        let st = std.json.decode<SerialStateSnap>(qjs_serial_state_json(h))?
+        assert st.picked == "COM3" && st.requested == "COM3"
+        assert !st.connected && st.port == "" && st.override
+    }
+}
+
+test "serial explicit portName connect is honored and no-arg getDeviceInfo picks matched" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes(FIX_NOLLIE)
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, FIX_NOLLIE, src.view_of()) == 0
+        let ports = r#"[{"portName":"COM1","vendorId":4660,"productId":22136,"product":"Other"},{"portName":"COM9","vendorId":5845,"productId":10753,"product":"ExplicitDev"}]"#
+        assert qjs_serial_set_ports_json(h, ports) == 0
+        let out = qjs_call_json(h, "ExplicitProbe")
+        let txt = std.json.decode<str>(out)?
+        let e = std.json.decode<SerialExplicitOut>(txt)?
+        assert !e.ok && !e.connected
+        assert e.port == "COM9" && e.product == "ExplicitDev"
+        assert e.no_arg_port == "COM9"
+        let st = std.json.decode<SerialStateSnap>(qjs_serial_state_json(h))?
+        assert st.requested == "COM9" && st.picked == "" && st.override
+    }
+}
+
+test "serial override rejects invalid json clears with null and handles empty lists" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes(FIX_NO_EXPORTS)
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, FIX_NO_EXPORTS, src.view_of()) == 0
+        assert qjs_serial_set_ports_json(h, "[") < 0i32
+        assert qjs_serial_set_ports_json(h, "{}") < 0i32
+        let s0 = std.json.decode<SerialStateSnap>(qjs_serial_state_json(h))?
+        assert !s0.override
+        assert qjs_serial_set_ports_json(h, "[]") == 0
+        let s1 = std.json.decode<SerialStateSnap>(qjs_serial_state_json(h))?
+        assert s1.override
+        let out = qjs_call_json(h, "ConnectProbe")
+        let txt = std.json.decode<str>(out)?
+        let p = std.json.decode<SerialProbeOut>(txt)?
+        assert !p.ok && !p.connected && p.info_port == ""
+        let s2 = std.json.decode<SerialStateSnap>(qjs_serial_state_json(h))?
+        assert s2.requested == "" && s2.picked == ""
+        assert qjs_serial_set_ports_json(h, "null") == 0
+        let s3 = std.json.decode<SerialStateSnap>(qjs_serial_state_json(h))?
+        assert !s3.override
+    }
+}
+
+test "shipped Nollie1 and Turzx serial plugins expose VID/PID and auto-pick" {
+    provide { Qjs, std.sys.SystemFs } {
+        let sn = read_exact_bytes(FIX_SHIPPED_NOLLIE)
+        assert sn.len() > 0u64
+        let hn = Qjs.new_host()
+        assert hn != 0
+        defer Qjs.free_host(hn)
+        assert qjs_load_module_bytes(hn, FIX_SHIPPED_NOLLIE, sn.view_of()) == 0
+        let pn = r#"[{"portName":"COM1","vendorId":4660,"productId":22136},{"portName":"COM2","vendorId":5845,"productId":10753}]"#
+        assert qjs_serial_choose(hn, pn) == "COM2"
+
+        let st = read_exact_bytes(FIX_SHIPPED_TURZX)
+        assert st.len() > 0u64
+        let ht = Qjs.new_host()
+        assert ht != 0
+        defer Qjs.free_host(ht)
+        assert qjs_load_module_bytes(ht, FIX_SHIPPED_TURZX, st.view_of()) == 0
+        let pt = r#"[{"portName":"COM1","vendorId":6790,"productId":19529},{"portName":"COM2","vendorId":6790,"productId":22306}]"#
+        assert qjs_serial_choose(ht, pt) == "COM2"
+    }
+}
+
+test "serial choose without a loaded plugin reports an error" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let ports = r#"[{"portName":"COM1","vendorId":1,"productId":2}]"#
+        assert qjs_serial_choose(h, ports) == ""
+        assert qjs_error_text(h).contains("no plugin loaded")
+    }
+}
+
+test "missing serial fixture reads as empty bytes" {
+    provide { std.sys.SystemFs } {
+        let src = read_exact_bytes("testdata/serial/does_not_exist.js")
+        assert src.len() == 0u64
+    }
+}

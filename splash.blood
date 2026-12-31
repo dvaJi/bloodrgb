@@ -1,0 +1,19 @@
+/// Animated Win32 GDI splash window shown before the main UI window (`Splash` service).
+namespace bloodrgb
+
+extern service Splash {
+    fn show(ms: i32) -> i32 = "splash_show"
+}
+
+/// Shows the animated splash for `duration_ms` milliseconds (blocks while pumping
+/// messages); false when skipped (duration <= 0, `BLOODRGB_NO_SPLASH` set, or window failed).
+pub fn splash_show(duration_ms: i32) -> bool needs { Splash } {
+    if duration_ms <= 0i32 { return false }
+    Splash.show(duration_ms) == 1i32
+}
+
+/// Whether the splash should be shown (`BLOODRGB_NO_SPLASH` unset or "0").
+pub fn splash_enabled() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOODRGB_NO_SPLASH") ?? ""
+    v.is_empty() || v == "0"
+}

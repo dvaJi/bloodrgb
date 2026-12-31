@@ -1,0 +1,248 @@
+/// Tests for the service registry, udp.send and XMLHttpRequest host shims (WS-J).
+namespace bloodrgb
+
+@derive(std.Json)
+priv struct SvcOut {
+    ok: bool,
+    len1: u32,
+    len2: u32,
+    gone: bool,
+    @std.Json(rename: "hasXhr")
+    has_xhr: bool,
+    @std.Json(rename: "hasUdp")
+    has_udp: bool,
+}
+
+@derive(std.Json)
+priv struct XhrOut {
+    rs: i32,
+    st: i32,
+    len: i32,
+}
+
+@derive(std.Json)
+priv struct HidCapsOut {
+    r: i32,
+    w: i32,
+    f: i32,
+    n: i32,
+    iface: i32,
+    usage: u32,
+    page: u32,
+}
+
+const HIDINFO_SRC: str = r#"export function Name() { return "hidinfo-test"; }
+export function Probe() {
+  const i = device.getHidInfo();
+  const e = device.getHidEndpoints();
+  return JSON.stringify({ r: i.readLength, w: i.writeLength, f: i.featureLength,
+    n: e.length, iface: e.length ? e[0].interface : -1, usage: e.length ? e[0].usage : 0, page: e.length ? e[0].usage_page : 0 });
+}
+"#
+
+@derive(std.Json)
+priv struct BatteryConst {
+    u: i32,
+    d: i32,
+    c: i32,
+    fc: i32,
+    f: i32,
+    wc: i32,
+}
+
+const BATTERY_SRC: str = r#"export function Name() { return "battery-test"; }
+export function Probe() {
+  battery.setBatteryLevel(87);
+  battery.setBatteryState(2);
+  return JSON.stringify({ u: battery.unknown, d: battery.draining, c: battery.charging, fc: battery.fullCharging, f: battery.full, wc: battery.wirelessCharging });
+}
+"#
+
+@derive(std.Json)
+priv struct HostApiOut {
+    @std.Json(rename: "hasFlush")
+    has_flush: bool,
+    @std.Json(rename: "mbLen")
+    mb_len: u32,
+}
+
+const HOSTAPI_SRC: str = r#"export function Name() { return "hostapi-test"; }
+export function Probe() {
+  device.flush();
+  const mb = device.getMotherboardName();
+  return JSON.stringify({ hasFlush: typeof device.flush === 'function', mbLen: String(mb).length });
+}
+"#
+
+@derive(std.Json)
+priv struct RelOut {
+    v: i32,
+    t: str,
+}
+
+@derive(std.Json)
+priv struct SysModOut {
+    model: str,
+    @std.Json(rename: "mbMfr")
+    mb_mfr: str,
+    @std.Json(rename: "biosVer")
+    bios_ver: str,
+    @std.Json(rename: "ramCount")
+    ram_count: u32,
+    @std.Json(rename: "firstPart")
+    first_part: str,
+}
+
+const SYSMOD_SRC: str = r#"import systeminfo from "@SignalRGB/systeminfo";
+export function Name() { return "sysmod-test"; }
+export function Probe() {
+  const mb = systeminfo.GetMotherboardInfo();
+  const bios = systeminfo.GetBiosInfo();
+  const ram = systeminfo.GetRamInfo();
+  return JSON.stringify({ model: mb.model, mbMfr: mb.manufacturer, biosVer: bios.version, ramCount: ram.length, firstPart: ram.length ? ram[0].partNumber : "" });
+}
+"#
+
+const SVC_PLUGIN_SRC: str = r#"export function Name() { return "svc-test"; }
+export function RunAll() {
+  const c = { id: "abc", name: "ctl1" };
+  service.addController(c);
+  service.saveSetting("abc", "ip", "10.0.0.9");
+  const ok = service.hasController("abc") && service.getController("abc") === c && service.getSetting("abc", "ip") === "10.0.0.9";
+  const len1 = service.controllers.length;
+  service.removeController(c);
+  const len2 = service.controllers.length;
+  service.removeSetting("abc", "ip");
+  const gone = !service.hasController("abc") && service.getSetting("abc", "ip") === undefined;
+  udp.send("127.0.0.1", 9, [1, 2, 3]);
+  return JSON.stringify({ ok, len1, len2, gone, hasXhr: typeof XMLHttpRequest === 'function', hasUdp: typeof udp.send === 'function' });
+}
+export function HttpProbe() {
+  let out = { rs: -1, st: -1, len: -1 };
+  const xhr = new XMLHttpRequest();
+  xhr.open("GET", "http://127.0.0.1:1/", true);
+  xhr.onreadystatechange = function () { out.rs = xhr.readyState; out.st = xhr.status; out.len = String(xhr.responseText).length; };
+  xhr.send();
+  return JSON.stringify(out);
+}
+"#
+
+test "service registry, udp and XMLHttpRequest shims exist and behave" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "test://svc", SVC_PLUGIN_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "RunAll")
+        let out_text = std.json.decode<str>(out)?
+        let r = std.json.decode<SvcOut>(out_text)?
+        assert r.ok
+        assert r.len1 == 1u32 && r.len2 == 0u32
+        assert r.gone
+        assert r.has_xhr && r.has_udp
+        let probe = qjs_call_json(h, "HttpProbe")
+        let probe_text = std.json.decode<str>(probe)?
+        let x = std.json.decode<XhrOut>(probe_text)?
+        assert x.rs == 4
+        assert x.st == 0
+        assert x.len == 0
+    }
+}
+
+test "getHidInfo and getHidEndpoints report real caps when bound" {
+    provide { Qjs, Hid } {
+        let devs = list_devices()
+        match devs.get_cloned(0) {
+            .Some(d) => {
+                let h = Qjs.new_host()
+                assert h != 0
+                defer Qjs.free_host(h)
+                let rc = qjs_load_module(h, "test://hidinfo", HIDINFO_SRC)
+                assert rc == 0
+                let sim = qjs_call_json(h, "Probe")
+                let sim_text = std.json.decode<str>(sim)?
+                let s = std.json.decode<HidCapsOut>(sim_text)?
+                assert s.r == 64 && s.w == 64 && s.f == 64 && s.n == 0
+                let bound = qjs_bind(h, d.path.clone(), d.vendor_id.to_i32(), d.product_id.to_i32())
+                if bound == 0 {
+                    let out = qjs_call_json(h, "Probe")
+                    let out_text = std.json.decode<str>(out)?
+                    let c = std.json.decode<HidCapsOut>(out_text)?
+                    assert c.n == 1
+                    assert c.r > 0 && c.w >= 0
+                    assert c.iface >= 0
+                    assert c.page == d.usage_page || c.page > 0u32
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+test "battery reports from plugins are recorded on the host" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert Qjs.battery_level(h) == -1
+        assert Qjs.battery_state(h) == -1
+        let rc = qjs_load_module(h, "test://battery", BATTERY_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        let txt = std.json.decode<str>(out)?
+        let b = std.json.decode<BatteryConst>(txt)?
+        assert b.u == 0 && b.d == 1 && b.c == 2 && b.fc == 3 && b.f == 4 && b.wc == 5
+        assert Qjs.battery_level(h) == 87
+        assert Qjs.battery_state(h) == 2
+    }
+}
+
+test "device.flush and getMotherboardName work in the JS host" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "test://hostapi", HOSTAPI_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        let txt = std.json.decode<str>(out)?
+        let o = std.json.decode<HostApiOut>(txt)?
+        assert o.has_flush
+        assert o.mb_len > 0u32
+    }
+}
+
+test "relative ./x.js imports resolve from disk" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes("testdata/relmod/main.js")
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module_bytes(h, "testdata/relmod/main.js", src.view_of())
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        let txt = std.json.decode<str>(out)?
+        let o = std.json.decode<RelOut>(txt)?
+        assert o.v == 42
+        assert o.t == "rel"
+    }
+}
+
+test "@SignalRGB/systeminfo reports real SMBIOS and system values" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "test://sysmod", SYSMOD_SRC)
+        assert rc == 0
+        let out = qjs_call_json(h, "Probe")
+        let txt = std.json.decode<str>(out)?
+        let o = std.json.decode<SysModOut>(txt)?
+        assert o.model.len() > 0u64
+        assert o.mb_mfr.len() > 0u64
+        assert o.bios_ver.len() > 0u64
+        assert o.ram_count >= 1u32
+        assert o.first_part.len() > 0u64
+    }
+}

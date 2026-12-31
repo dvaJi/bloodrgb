@@ -1,0 +1,24 @@
+/// Tests for the tray icon backend.
+namespace bloodrgb
+
+test "tray hooks start, set tip, poll and stop cleanly" {
+    provide { Tray } {
+        let ok = tray_start()
+        assert tray_start() == ok
+        if ok {
+            let _ = tray_set_tip("bloodrgb test")
+            assert tray_poll_event() == TRAY_EVENT_NONE
+            let _ = tray_set_tip("")
+        }
+        tray_stop()
+        tray_stop()
+        assert tray_poll_event() == TRAY_EVENT_NONE
+    }
+}
+
+test "tray stop is a safe no-op when never started" {
+    provide { Tray } {
+        tray_stop()
+        assert tray_poll_event() == TRAY_EVENT_NONE
+    }
+}

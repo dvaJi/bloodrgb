@@ -1,0 +1,280 @@
+/// NVIDIA GPU identity and NVAPI I2C transport bindings backed by
+/// `vendor/nvbus_win.c` (`nvbus_*`). SignalRGB GPU plugins (ASUS / EVGA /
+/// Colorful Ampere-Lovelace) only scan NVIDIA GPU I2C buses: they check
+/// `bus.IsNvidiaBus()`, match `bus.Vendor()/SubVendor()/Product()/SubDevice()`
+/// against their GPU tables, then drive the RGB controller through block
+/// reads/writes on that address-bound bus. This module provides the GPU
+/// enumeration (`NvAPI_EnumPhysicalGPUs`, `NvAPI_GPU_GetFullName`,
+/// `NvAPI_GPU_GetPCIIdentifiers`, `NvAPI_GPU_GetBusId`) and the NVAPI I2C
+/// transport: the GPU communication port goes through the private
+/// `NvAPI_I2CReadEx` (0x4d7b0709) / `NvAPI_I2CWriteEx` (0x283ac65a) functions
+/// (the same ones used by third-party NVIDIA I2C tooling such as Precision X1) and DDC EDID goes
+/// through the public `NvAPI_I2CRead`/`NvAPI_I2CWrite` with `bIsDDCPort = 1`.
+///
+/// nvapi64.dll is loaded dynamically; when it is missing or initialization
+/// fails every call degrades to `false` / an empty list / a negative status
+/// (local sentinel -9003) instead of trapping.
+///
+/// Status encoding: `>= 0` success (bytes read, or 0 for writes); `< 0` is
+/// either a raw NVAPI status (`-1` NVAPI_ERROR, `-5` NVAPI_INVALID_ARGUMENT,
+/// `-9` NVAPI_INCOMPATIBLE_STRUCT_VERSION, `-104` NVAPI_NOT_SUPPORTED, ...) or
+/// a local sentinel outside the NVAPI range: `-9001` bad argument, `-9002`
+/// GPU index out of range, `-9003` nvapi64.dll unavailable.
+namespace bloodrgb
+
+extern service NvBus {
+    fn available() -> i32 = "nvbus_available"
+    fn gpu_count() -> i32 = "nvbus_gpu_count"
+    fn list_json(mut out: [u8]) -> i32 = "nvbus_list_json"
+    fn i2c_read(gpu: i32, addr: i32, reg: [u8], mut out: [u8]) -> i32 = "nvbus_i2c_read"
+    fn i2c_write(gpu: i32, addr: i32, reg: [u8], data: [u8]) -> i32 = "nvbus_i2c_write"
+    fn i2c_read_ex(gpu: i32, addr: i32, is_ddc: i32, display_mask: i32, reg: [u8], mut out: [u8]) -> i32 = "nvbus_i2c_read_ex"
+    fn i2c_write_ex(gpu: i32, addr: i32, is_ddc: i32, display_mask: i32, reg: [u8], data: [u8]) -> i32 = "nvbus_i2c_write_ex"
+    fn i2c_read_gpu(gpu: i32, addr: i32, reg: [u8], mut out: [u8], port_id: i32, port_set: i32, speed_khz: i32) -> i32 = "nvbus_i2c_read_gpu"
+    fn i2c_write_gpu(gpu: i32, addr: i32, reg: [u8], data: [u8], port_id: i32, port_set: i32, speed_khz: i32) -> i32 = "nvbus_i2c_write_gpu"
+    fn connected_outputs(gpu: i32) -> i32 = "nvbus_connected_outputs"
+    fn selftest_json(mut out: [u8]) -> i32 = "nvbus_selftest_json"
+    fn status_text(status: i32, mut out: [u8]) -> i32 = "nvbus_status_text"
+}
+
+/// One physical NVIDIA GPU as enumerated by NVAPI. The PCI ids decode
+/// `NvAPI_GPU_GetPCIIdentifiers` output (verified live on an RTX 5080 whose
+/// PNP id is `VEN_10DE&DEV_2C02&SUBSYS_F3381569`):
+/// `vendorId = pDeviceId & 0xFFFF` (0x10DE = 4318),
+/// `deviceId = pDeviceId >> 16` (0x2C02 = 11266),
+/// `subVendorId = pSubSystemId & 0xFFFF` (0x1569 = 5481),
+/// `subDeviceId = pSubSystemId >> 16` (0xF338 = 62264).
+/// `busId` is `NvAPI_GPU_GetBusId` (0 when unavailable).
+@derive(std.Json)
+pub struct NvGpu {
+    index: i32 = 0,
+    name: str = "",
+    @std.Json(rename: "vendorId") vendor_id: i32 = 0,
+    @std.Json(rename: "deviceId") device_id: i32 = 0,
+    @std.Json(rename: "subVendorId") sub_vendor_id: i32 = 0,
+    @std.Json(rename: "subDeviceId") sub_device_id: i32 = 0,
+    @std.Json(rename: "busId") bus_id: i32 = 0,
+}
+
+/// Live NVAPI diagnostic snapshot (GPU 0) returned by `nvbus_selftest()`.
+/// `i2c_read_status` probes the default non-DDC transport (`bIsDDCPort = 0`,
+/// address 0x50, register 0x43, 1 byte); `i2c_read_ddc_status` probes a DDC
+/// EDID read (`bIsDDCPort = 1`, address 0x50, register 0x00, 8 bytes,
+/// displayMask = lowest connected output bit of GPU 0, because the live
+/// driver rejects a combined connected-outputs mask with NVAPI_ERROR). Both
+/// use the same return encoding as `nvbus_read`/`nvbus_write`.
+@derive(std.Json)
+pub struct NvBusStatus {
+    available: bool = false,
+    @std.Json(rename: "dllLoaded") dll_loaded: bool = false,
+    @std.Json(rename: "queryInterface") query_interface: bool = false,
+    @std.Json(rename: "initStatus") init_status: i32 = 0,
+    @std.Json(rename: "gpuCount") gpu_count: i32 = 0,
+    name: str = "",
+    @std.Json(rename: "vendorId") vendor_id: i32 = 0,
+    @std.Json(rename: "deviceId") device_id: i32 = 0,
+    @std.Json(rename: "subVendorId") sub_vendor_id: i32 = 0,
+    @std.Json(rename: "subDeviceId") sub_device_id: i32 = 0,
+    @std.Json(rename: "revisionId") revision_id: i32 = 0,
+    @std.Json(rename: "extDeviceId") ext_device_id: i32 = 0,
+    @std.Json(rename: "busId") bus_id: i32 = 0,
+    @std.Json(rename: "connectedOutputs") connected_outputs: i32 = 0,
+    @std.Json(rename: "i2cReadStatus") i2c_read_status: i32 = 0,
+    @std.Json(rename: "i2cReadDdcStatus") i2c_read_ddc_status: i32 = 0,
+}
+
+/// True when nvapi64.dll loaded, `nvapi_QueryInterface` resolved the NVAPI
+/// entry points and `NvAPI_Initialize` returned NVAPI_OK (status cached after
+/// the first call).
+pub fn nvbus_available() -> bool needs { NvBus } {
+    NvBus.available() == 1
+}
+
+/// Number of physical NVIDIA GPUs from `NvAPI_EnumPhysicalGPUs`; 0 when
+/// nvapi64.dll is missing or initialization failed.
+pub fn nvbus_gpu_count() -> i32 needs { NvBus } {
+    NvBus.gpu_count()
+}
+
+/// Decodes a JSON GPU array payload (the `nvbus_list_json` contract) into
+/// `NvGpu` entries. Malformed, non-array or empty payloads yield `[]`.
+pub fn nvbus_parse_gpus(s: str) -> Vec<NvGpu> {
+    if s.is_empty() { return [] }
+    std.json.decode<Vec<NvGpu>>(s) ?? []
+}
+
+/// Enumerates physical NVIDIA GPUs via the 64 KiB JSON buffer. Returns an
+/// empty vector when nvapi64.dll is unavailable or the payload does not decode.
+pub fn nvbus_gpus() -> Vec<NvGpu> needs { NvBus } {
+    let buf = Vec.zeroed_u8(65536)
+    let n = NvBus.list_json(mut buf)
+    if n <= 0 { return [] }
+    let len = n.to_u64()
+    if len > buf.len() { return [] }
+    let s = std.text.from_utf8_slice(buf.slice(0, len)) ?? ""
+    nvbus_parse_gpus(s)
+}
+
+/// Reads `len` bytes from 7-bit I2C address `addr` on GPU `gpu` (0-based
+/// `nvbus_gpus` index) through the private `NvAPI_I2CReadEx` GPU communication
+/// port transport with the default GPU bus port (`portId = 1`,
+/// `bIsPortIdSet = 1`, `bIsDDCPort = 0`, i2cSpeedKhz default). `reg` is the
+/// register address, 0..=4 bytes; pass an empty slice for no register phase.
+/// Returns `.None` on invalid arguments (`gpu` outside 0..=63, `addr` outside
+/// 0..=127, `reg` longer than 4 bytes, `len` outside 1..=4096) or on any
+/// negative NVAPI status (e.g. -1 NVAPI_ERROR when no device ACKs). Use
+/// `nvbus_read_gpu` to override port/speed; DDC reads go through
+/// `nvbus_read_ex` with a connected display mask.
+pub fn nvbus_read(gpu: i32, addr: i32, reg: [u8], len: i32) -> Option<Vec<u8>> needs { NvBus } {
+    if gpu < 0 || gpu > 63 { return .None }
+    if addr < 0 || addr > 127 { return .None }
+    if reg.len() > 4u64 { return .None }
+    if len <= 0 || len > 4096 { return .None }
+    let out = Vec.zeroed_u8(len.to_u64())
+    let n = NvBus.i2c_read(gpu, addr, reg, mut out)
+    if n < 0 { return .None }
+    let got = n.to_u64()
+    if got > out.len() { return .None }
+    .Some(out.slice(0, got))
+}
+
+/// Writes `data` to 7-bit I2C address `addr` on GPU `gpu` through the private
+/// `NvAPI_I2CWriteEx` GPU communication port transport with SignalRGB's default
+/// port (`portId = 1`, `bIsPortIdSet = 1`). `reg` is the register address
+/// (0..=4 bytes; empty for no register phase). Returns 0 on NVAPI_OK, or a
+/// negative status: local -9001/-9002 on invalid arguments or a raw NVAPI
+/// status (e.g. -1 when no device ACKs; zero-length writes are rejected by the
+/// live Ex driver with -5 NVAPI_INVALID_ARGUMENT).
+pub fn nvbus_write(gpu: i32, addr: i32, reg: [u8], data: [u8]) -> i32 needs { NvBus } {
+    if gpu < 0 || gpu > 63 { return -9002i32 }
+    if addr < 0 || addr > 127 { return -9001i32 }
+    if reg.len() > 4u64 { return -9001i32 }
+    if data.len() > 4096u64 { return -9001i32 }
+    NvBus.i2c_write(gpu, addr, reg, data)
+}
+
+/// Reads `len` bytes with an explicit `bIsDDCPort` flag and `display_mask`.
+/// DDC reads (`is_ddc = true`) require `display_mask` to be one connected
+/// output bit of `gpu` (see `nvbus_connected_outputs`); any other mask fails
+/// with NVAPI_ERROR (-1). Non-DDC (`is_ddc = false`) reaches the GPU
+/// communication port through `NvAPI_I2CReadEx` with portId 1/bIsPortIdSet 1.
+pub fn nvbus_read_ex(
+    gpu: i32,
+    addr: i32,
+    is_ddc: bool,
+    display_mask: i32,
+    reg: [u8],
+    len: i32,
+) -> Option<Vec<u8>> needs { NvBus } {
+    if gpu < 0 || gpu > 63 { return .None }
+    if addr < 0 || addr > 127 { return .None }
+    if reg.len() > 4u64 { return .None }
+    if len <= 0 || len > 4096 { return .None }
+    let ddc: i32 = if is_ddc { 1i32 } else { 0i32 }
+    let out = Vec.zeroed_u8(len.to_u64())
+    let n = NvBus.i2c_read_ex(gpu, addr, ddc, display_mask, reg, mut out)
+    if n < 0 { return .None }
+    let got = n.to_u64()
+    if got > out.len() { return .None }
+    .Some(out.slice(0, got))
+}
+
+/// Writes `data` with an explicit `bIsDDCPort` flag and `display_mask`
+/// (see `nvbus_read_ex`). Returns 0 on NVAPI_OK, negative otherwise.
+pub fn nvbus_write_ex(
+    gpu: i32,
+    addr: i32,
+    is_ddc: bool,
+    display_mask: i32,
+    reg: [u8],
+    data: [u8],
+) -> i32 needs { NvBus } {
+    if gpu < 0 || gpu > 63 { return -9002i32 }
+    if addr < 0 || addr > 127 { return -9001i32 }
+    if reg.len() > 4u64 { return -9001i32 }
+    if data.len() > 4096u64 { return -9001i32 }
+    let ddc: i32 = if is_ddc { 1i32 } else { 0i32 }
+    NvBus.i2c_write_ex(gpu, addr, ddc, display_mask, reg, data)
+}
+
+/// Reads `len` bytes on GPU `gpu` from 7-bit address `addr` through
+/// `NvAPI_I2CReadEx` with explicit port controls: `port_id` 0..=255, `port_set`
+/// nonzero sets `bIsPortIdSet`, `speed_khz` is the NV_I2C_SPEED enum 0..=6
+/// (0 = default). Returns `.None` on invalid arguments or a negative status.
+pub fn nvbus_read_gpu(
+    gpu: i32,
+    addr: i32,
+    reg: [u8],
+    len: i32,
+    port_id: i32,
+    port_set: i32,
+    speed_khz: i32,
+) -> Option<Vec<u8>> needs { NvBus } {
+    if gpu < 0 || gpu > 63 { return .None }
+    if addr < 0 || addr > 127 { return .None }
+    if reg.len() > 4u64 { return .None }
+    if len <= 0 || len > 4096 { return .None }
+    if port_id < 0 || port_id > 255 { return .None }
+    if speed_khz < 0 || speed_khz > 6 { return .None }
+    let out = Vec.zeroed_u8(len.to_u64())
+    let n = NvBus.i2c_read_gpu(gpu, addr, reg, mut out, port_id, port_set, speed_khz)
+    if n < 0 { return .None }
+    let got = n.to_u64()
+    if got > out.len() { return .None }
+    .Some(out.slice(0, got))
+}
+
+/// Writes `data` on GPU `gpu` to 7-bit address `addr` through
+/// `NvAPI_I2CWriteEx` with explicit port controls (see `nvbus_read_gpu`).
+/// Returns 0 on success or a negative status / local sentinel.
+pub fn nvbus_write_gpu(
+    gpu: i32,
+    addr: i32,
+    reg: [u8],
+    data: [u8],
+    port_id: i32,
+    port_set: i32,
+    speed_khz: i32,
+) -> i32 needs { NvBus } {
+    if gpu < 0 || gpu > 63 { return -9002i32 }
+    if addr < 0 || addr > 127 { return -9001i32 }
+    if reg.len() > 4u64 { return -9001i32 }
+    if data.len() > 4096u64 { return -9001i32 }
+    if port_id < 0 || port_id > 255 { return -9001i32 }
+    if speed_khz < 0 || speed_khz > 6 { return -9001i32 }
+    NvBus.i2c_write_gpu(gpu, addr, reg, data, port_id, port_set, speed_khz)
+}
+
+/// `NvAPI_GPU_GetConnectedOutputs` bitmask for GPU `gpu` (>= 0, e.g. 0x900
+/// when outputs 0x100 and 0x800 are connected) or a negative status
+/// (-9002/-9003 or raw NVAPI status).
+pub fn nvbus_connected_outputs(gpu: i32) -> i32 needs { NvBus } {
+    if gpu < 0 || gpu > 63 { return -9002i32 }
+    NvBus.connected_outputs(gpu)
+}
+
+/// Runs the backend self-test (GPU 0 identity + one non-DDC read probe + one
+/// DDC EDID read probe) and decodes the diagnostic JSON. Returns default
+/// fields when the backend produces nothing. Never traps.
+pub fn nvbus_selftest() -> NvBusStatus needs { NvBus } {
+    let buf = Vec.zeroed_u8(4096)
+    let n = NvBus.selftest_json(mut buf)
+    if n <= 0 { return NvBusStatus {} }
+    let len = n.to_u64()
+    if len > buf.len() { return NvBusStatus {} }
+    let s = std.text.from_utf8_slice(buf.slice(0, len)) ?? ""
+    if s.is_empty() { return NvBusStatus {} }
+    std.json.decode<NvBusStatus>(s) ?? NvBusStatus {}
+}
+
+/// Human-readable text for a status returned by the I2C functions: NVAPI
+/// status names via `NvAPI_GetErrorMessage`, the local sentinel descriptions,
+/// or `"NVAPI status"` when unavailable. Empty string on encoder failure.
+pub fn nvbus_status_text(status: i32) -> str needs { NvBus } {
+    let buf = Vec.zeroed_u8(256)
+    let n = NvBus.status_text(status, mut buf)
+    if n <= 0 { return "" }
+    let len = n.to_u64()
+    if len > buf.len() { return "" }
+    std.text.from_utf8_slice(buf.slice(0, len)) ?? ""
+}

@@ -1,0 +1,187 @@
+/// Tests for network service plugins (WLED, SRGBmods-WLC): DiscoveryService
+/// forced-IP probes, service shim extensions, XmlHttp global shim and UDP
+/// per-controller rendering.
+namespace bloodrgb
+
+@derive(std.Json)
+priv struct ShimOut {
+    replaced: bool,
+    announced: bool,
+    ann_len: u32,
+    after_suppress: bool,
+    stays_out: bool,
+    re_added: bool,
+    linked: bool,
+    png_type: str,
+}
+
+@derive(std.Json)
+priv struct XmlOut {
+    threw: bool,
+    get_called: bool,
+    get_rs: i32,
+    get_status: i32,
+    get_text_len: i32,
+    get_resp_len: i32,
+    sync_called: bool,
+    sync_rs: i32,
+    post_called: bool,
+    post_rs: i32,
+    post_status: i32,
+}
+
+const SYN_NET_PATH: str = "testdata/services/syn_net.js"
+const WLED_PLUGIN_PATH: str = "testdata/services/WLED.js"
+const WLC_PLUGIN_PATH: str = "testdata/services/SRGBmods-WLC.js"
+
+const WLED_TEST_CTRL: str = r#"{"id":"wled-test","name":"WLED Test","ip":"127.0.0.1","port":80,"streamingPort":9,"mac":"AA:BB","hostname":"wled-test","deviceledcount":16,"defaultOn":true,"defaultBri":128}"#
+const WLC_TEST_CTRL: str = r#"{"id":"wlc-test","name":"WLC Test","ip":"127.0.0.1","port":80,"streamingPort":9,"mac":"CC:DD","hostname":"wlc-test","deviceledcount":16,"arch":"ESP32","defaultOn":true,"defaultBri":128}"#
+const SYN_TEST_CTRL: str = r#"{"id":"syn-1","name":"SynWLED","ip":"127.0.0.1","port":80,"streamingPort":9,"mac":"AA","hostname":"syn","deviceledcount":8,"defaultOn":true,"defaultBri":128}"#
+
+test "ServiceController JSON round-trips camelCase and skips unknown keys" {
+    let src: str = r#"{"id":"x","name":"N","ip":"1.2.3.4","port":80,"streamingPort":9,"mac":"M","hostname":"h","deviceledcount":12,"arch":"ESP32","defaultOn":false,"defaultBri":200,"extra":"ignored","nested":{"a":1}}"#
+    let c = std.json.decode<ServiceController>(src)?
+    assert c.id == "x" && c.name == "N" && c.ip == "1.2.3.4"
+    assert c.port == 80 && c.streaming_port == 9
+    assert c.mac == "M" && c.hostname == "h" && c.deviceledcount == 12 && c.arch == "ESP32"
+    assert !c.default_on && c.default_bri == 200
+    assert controller_ledcount(src) == 12
+    let enc = std.json.encode<ServiceController>(c)
+    assert enc.contains("\"streamingPort\":9")
+    assert enc.contains("\"defaultOn\":false")
+    let c2 = std.json.decode<ServiceController>(enc)?
+    assert c2.id == c.id && c2.streaming_port == c.streaming_port
+    assert c2.default_on == c.default_on && c2.default_bri == c.default_bri
+    let empty = std.json.decode<Vec<ServiceController>>("[]") ?? []
+    assert empty.len() == 0u64
+    let bad = std.json.decode<Vec<ServiceController>>("not json") ?? []
+    assert bad.len() == 0u64
+    assert controller_ledcount("garbage") == 0
+    let dflt = std.json.decode<ServiceController>(r#"{"id":"only"}"#)?
+    assert dflt.streaming_port == 0 && dflt.default_on && dflt.default_bri == 128
+}
+
+test "synthetic service plugin discovery registers one controller" {
+    provide { Qjs, std.sys.SystemFs } {
+        let cs = discover_service_controllers(SYN_NET_PATH, "127.0.0.1")
+        assert cs.len() == 1u64
+        let c = cs.get_cloned(0) ?? ServiceController {}
+        assert c.id == "syn-1" && c.name == "SynWLED"
+        assert c.ip == "127.0.0.1" && c.port == 80 && c.streaming_port == 9
+        assert c.mac == "AA" && c.hostname == "syn" && c.deviceledcount == 8
+        assert c.default_on && c.default_bri == 128
+        let none = discover_service_controllers(SYN_NET_PATH, "")
+        assert none.len() == 0u64
+    }
+}
+
+test "service shim update/announce/suppress/png behave" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes(SYN_NET_PATH)
+        assert src.len() > 0u64
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module_bytes(h, SYN_NET_PATH, src.view_of())
+        assert rc == 0
+        let out = qjs_call_json(h, "ShimProbe")
+        let txt = std.json.decode<str>(out)?
+        let s = std.json.decode<ShimOut>(txt)?
+        assert s.replaced && s.announced && s.ann_len == 1u32
+        assert s.after_suppress && s.stays_out && s.re_added && s.linked
+        assert s.png_type == "string"
+    }
+}
+
+test "XmlHttp global shim invokes callbacks offline" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes(SYN_NET_PATH)
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module_bytes(h, SYN_NET_PATH, src.view_of())
+        assert rc == 0
+        let out = qjs_call_json(h, "XmlProbe")
+        let txt = std.json.decode<str>(out)?
+        let x = std.json.decode<XmlOut>(txt)?
+        assert !x.threw
+        assert x.get_called && x.get_rs == 4 && x.get_status == 0
+        assert x.get_text_len == 0 && x.get_resp_len == 0
+        assert x.sync_called && x.sync_rs == 4
+        assert x.post_called && x.post_rs == 4 && x.post_status == 0
+    }
+}
+
+test "shipped WLED forced discovery offline is graceful" {
+    provide { Qjs, std.sys.SystemFs } {
+        let src = read_exact_bytes(WLED_PLUGIN_PATH)
+        assert src.len() > 0u64
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module_bytes(h, WLED_PLUGIN_PATH, src.view_of())
+        assert rc == 0
+        let _ = qjs_defaults(h)
+        assert qjs_service_setup(h) == 1
+        assert qjs_service_force_discover(h, "127.0.0.1") == 0
+        assert qjs_error_text(h) == ""
+        let cj = qjs_service_controllers_json(h)
+        assert cj == "[]"
+        let cs = std.json.decode<Vec<ServiceController>>(cj) ?? []
+        assert cs.len() == 0u64
+        let wrapped = discover_service_controllers(WLED_PLUGIN_PATH, "127.0.0.1")
+        assert wrapped.len() == 0u64
+    }
+}
+
+test "shipped WLED renders solid over UDP for one frame" {
+    provide { Qjs, std.sys.SystemFs, std.sys.Clock.Live } {
+        let effect = parse_effect("solid:#ff0000")
+        let (sends, frames) = run_network_plugin(WLED_PLUGIN_PATH, WLED_TEST_CTRL, effect, 1u32, 1000u32)
+        assert frames == 1u64
+        assert sends >= 1u64
+    }
+}
+
+test "shipped WLED gradient renders every frame over UDP" {
+    provide { Qjs, std.sys.SystemFs, std.sys.Clock.Live } {
+        let effect = parse_effect("gradient:#ff0000:#0000ff")
+        let (sends, frames) = run_network_plugin(WLED_PLUGIN_PATH, WLED_TEST_CTRL, effect, 2u32, 1000u32)
+        assert frames == 2u64
+        assert sends >= 2u64
+    }
+}
+
+test "shipped SRGBmods-WLC discovery and run work offline" {
+    provide { Qjs, std.sys.SystemFs, std.sys.Clock.Live } {
+        let cs = discover_service_controllers(WLC_PLUGIN_PATH, "127.0.0.1")
+        assert cs.len() == 0u64
+        let effect = parse_effect("solid:#ff0000")
+        let (sends, frames) = run_network_plugin(WLC_PLUGIN_PATH, WLC_TEST_CTRL, effect, 1u32, 1000u32)
+        assert frames == 1u64
+        assert sends >= 1u64
+    }
+}
+
+test "synthetic plugin run sends one UDP datagram per frame" {
+    provide { Qjs, std.sys.SystemFs, std.sys.Clock.Live } {
+        let effect = parse_effect("gradient:#ff0000:#0000ff")
+        let (sends, frames) = run_network_plugin(SYN_NET_PATH, SYN_TEST_CTRL, effect, 2u32, 1000u32)
+        assert frames == 2u64
+        assert sends == 2u64
+    }
+}
+
+test "missing plugin and invalid controller JSON return empty results" {
+    provide { Qjs, std.sys.SystemFs, std.sys.Clock.Live } {
+        let missing = discover_service_controllers("testdata/services/does_not_exist.js", "127.0.0.1")
+        assert missing.len() == 0u64
+        let effect = parse_effect("solid:#ff0000")
+        let (s1, f1) = run_network_plugin("testdata/services/does_not_exist.js", WLED_TEST_CTRL, effect, 2u32, 1000u32)
+        assert s1 == 0u64 && f1 == 0u64
+        let (s2, f2) = run_network_plugin(WLED_PLUGIN_PATH, "{not valid json", effect, 2u32, 1000u32)
+        assert s2 == 0u64 && f2 == 0u64
+        let (s3, f3) = run_network_plugin(WLED_PLUGIN_PATH, r#"{"id":"only"}"#, effect, 1u32, 1000u32)
+        assert f3 == 1u64 && s3 == 0u64
+    }
+}

@@ -1,0 +1,1031 @@
+/// Tests for the event-driven Macroscripts Input API (onApplication / onKey).
+/// Fixtures are SignalRGB Input scripts copied under
+/// testdata/macroscripts/inputs/events (kept out of the direct inputs scan so the
+/// legacy 2-input sample assertions in macros_tests/macro_runtime_tests/
+/// macro_daemon_tests stay unchanged). Deterministic: no test depends on real
+/// typed keys; OS key probes are only range-checked.
+namespace bloodrgb
+
+fn me_events_dir() -> str {
+    "testdata/macroscripts/inputs/events"
+}
+
+fn me_key(k: str, vk: i32) -> KeyEvent {
+    KeyEvent { key: k.clone(), vk, shift: false, released: false }
+}
+
+fn me_key_released(k: str, vk: i32) -> KeyEvent {
+    KeyEvent { key: k.clone(), vk, shift: false, released: true }
+}
+
+test "macro events app event JSON builders emit shipped shapes and escape names" {
+    assert effect_changed_json("Rainbow") == r#"{"EventType":"Effect Changed","Data":{"EffectName":"Rainbow"}}"#
+    assert layout_changed_json("Desk") == r#"{"EventType":"Layout Changed","Data":{"LayoutName":"Desk"}}"#
+    assert lcd_profile_changed_json("Work") == r#"{"EventType":"LCD Profile Changed","Data":{"ProfileName":"Work"}}"#
+    assert audio_capture_json(true) == r#"{"EventType":"Audio Capture","Data":{"active":true}}"#
+    assert audio_capture_json(false) == r#"{"EventType":"Audio Capture","Data":{"active":false}}"#
+    assert process_started_json("notepad.exe") == r#"{"EventType":"Process Started","data":{"exeName":"notepad.exe"}}"#
+    assert process_ended_json("notepad.exe") == r#"{"EventType":"Process Ended","data":{"exeName":"notepad.exe"}}"#
+    assert foreground_app_changed_json("notepad.exe", "Untitled - Notepad") == r#"{"EventType":"Foreground App Changed","data":{"exe":"notepad.exe","title":"Untitled - Notepad"}}"#
+    assert system_idle_time_json(400i64) == r#"{"Sender":"SignalRGB","SenderType":"Input","EventType":"System Idle Time","data":{"idleTime":400}}"#
+    assert session_lock_json(true) == r#"{"Sender":"SignalRGB","SenderType":"Input","EventType":"Session Lock","data":{"locked":true}}"#
+    assert session_lock_json(false) == r#"{"Sender":"SignalRGB","SenderType":"Input","EventType":"Session Lock","data":{"locked":false}}"#
+    assert system_logoff_json() == r#"{"Sender":"SignalRGB","SenderType":"System","EventType":"System Logoff"}"#
+    assert system_resume_json() == r#"{"Sender":"SignalRGB","SenderType":"System","EventType":"System Resume"}"#
+    // Shipped System Sleep.js checks the literal typo "System ReSuspendsume".
+    assert system_sleep_json() == r#"{"Sender":"SignalRGB","SenderType":"System","EventType":"System ReSuspendsume"}"#
+
+    // Names are JSON-escaped through std.json.encode, not concatenated.
+    let esc = effect_changed_json("A\"B\\C\nD")
+    assert esc == r#"{"EventType":"Effect Changed","Data":{"EffectName":"A\"B\\C\nD"}}"#
+    let lcd_esc = lcd_profile_changed_json("x\"y")
+    assert lcd_esc == r#"{"EventType":"LCD Profile Changed","Data":{"ProfileName":"x\"y"}}"#
+
+    // InputEvent -> application JSON mapping used by coordinator wiring.
+    let fx = InputEvent { kind: .EffectChanged, name: "Rainbow" }
+    assert input_event_to_application_json(fx) == effect_changed_json("Rainbow")
+    let lay = InputEvent { kind: .LayoutChanged, name: "Desk" }
+    assert input_event_to_application_json(lay) == layout_changed_json("Desk")
+    let started = InputEvent { kind: .AppStarted, name: "notepad.exe" }
+    assert input_event_to_application_json(started) == process_started_json("notepad.exe")
+    let audio = InputEvent { kind: .AudioChanged, active: true }
+    assert input_event_to_application_json(audio) == audio_capture_json(true)
+    let locked = InputEvent { kind: .SessionLock }
+    assert input_event_to_application_json(locked) == session_lock_json(true)
+    let idle = InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 }
+    assert input_event_to_application_json(idle) == system_idle_time_json(400i64)
+    let suspend = InputEvent { kind: .SystemSuspend }
+    assert input_event_to_application_json(suspend) == system_sleep_json()
+    let keydown = InputEvent { kind: .KeyDown, key: 65i32 }
+    assert input_event_to_application_json(keydown) == ""
+}
+
+test "macro events classification and resolve_input_path" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let inputs = list_inputs(dir)
+        assert inputs.len() == 19u64
+        // The legacy polling sample dir still sees exactly its 2 scripts.
+        assert list_inputs("testdata/macroscripts/inputs").len() == 2u64
+
+        let effect = resolve_input_path("Effect Applied", dir)
+        assert effect.ends_with("Effect Applied.js")
+        assert (std.sys.Fs.exists(effect.clone()) ?? false)
+        let by_file = resolve_input_path("Effect Applied.js", dir)
+        assert by_file.ends_with("Effect Applied.js")
+        let by_case = resolve_input_path("effect applied.js", dir)
+        assert by_case.ends_with("Effect Applied.js")
+        let by_path = resolve_input_path(std.path.join(dir, "Word Typed.js"), dir)
+        assert by_path.ends_with("Word Typed.js")
+        assert resolve_input_path("No Such Input", dir) == ""
+        assert resolve_input_path("", dir) == ""
+        assert resolve_input_path("Effect Applied", "testdata/no_such_input_dir") == ""
+
+        // onApplication/onKey classification from source text.
+        assert is_event_driven_input(std.path.join(dir, "Effect Applied.js"))
+        assert is_event_driven_input(std.path.join(dir, "Word Typed.js"))
+        assert is_event_driven_input(std.path.join(dir, "Application Started.js"))
+        assert is_event_driven_input(std.path.join(dir, "Audio Playing.js"))
+        // Mouse and LCD scripts use onMouse / onLcdInput (not wired here).
+        assert is_event_driven_input(std.path.join(dir, "Mouse Clicked.js"))
+        assert is_event_driven_input(std.path.join(dir, "LCD Button Pressed.js"))
+        assert is_event_driven_input(std.path.join(dir, "LCD Dial Turned.js"))
+        assert !is_event_driven_input(std.path.join(dir, "No Such Script.js"))
+        assert input_has_handler(std.path.join(dir, "Word Typed.js"), "onKey")
+        assert !input_has_handler(std.path.join(dir, "Word Typed.js"), "onApplication")
+        assert input_has_handler(std.path.join(dir, "LCD Dial Turned.js"), "onLcdInput")
+        assert !input_has_handler(std.path.join(dir, "Word Typed.js"), "")
+    }
+}
+
+test "macro events Effect Applied default and option overrides" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let path = resolve_input_path("Effect Applied", dir)
+        assert path.len() > 0u64
+        let _ = reset_input_sessions()
+
+        let ok = input_application_event(path.clone(), effect_changed_json("Rainbow"))
+        assert ok.fired && ok.error.is_empty()
+        let miss = input_application_event(path.clone(), effect_changed_json("Wave"))
+        assert !miss.fired && miss.error.is_empty()
+        let wrong_type = input_application_event(path.clone(), layout_changed_json("Rainbow"))
+        assert !wrong_type.fired && wrong_type.error.is_empty()
+
+        let any = input_application_event_opts(path.clone(), r#"{"TriggerOnAny":true}"#, effect_changed_json("Anything"))
+        assert any.fired && any.error.is_empty()
+        let any_type = input_application_event_opts(path.clone(), r#"{"TriggerOnAny":true}"#, layout_changed_json("Anything"))
+        assert !any_type.fired
+
+        let target = input_application_event_opts(path.clone(), r#"{"TargetEffect":"Wave"}"#, effect_changed_json("Wave"))
+        assert target.fired
+        let target_miss = input_application_event_opts(path.clone(), r#"{"TargetEffect":"Wave"}"#, effect_changed_json("Rainbow"))
+        assert !target_miss.fired
+
+        // onKey-only script: no onApplication -> fired false, no error.
+        let key_only = resolve_input_path("Key Pressed", dir)
+        let none = input_application_event(key_only, effect_changed_json("Rainbow"))
+        assert !none.fired && none.error.is_empty()
+
+        // Missing file reports an error instead of firing.
+        let bad = input_application_event("testdata/macroscripts/inputs/events/No Such.js", effect_changed_json("Rainbow"))
+        assert !bad.fired && !bad.error.is_empty()
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events Layout and LCD Profile Applied defaults and overrides" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let layout = resolve_input_path("Layout Applied", dir)
+        let _ = reset_input_sessions()
+        // Default TargetLayout "" with TriggerOnAny false only matches an empty name.
+        let empty = input_application_event(layout.clone(), layout_changed_json(""))
+        assert empty.fired
+        let desk = input_application_event(layout.clone(), layout_changed_json("Desk"))
+        assert !desk.fired
+        let any = input_application_event_opts(layout.clone(), r#"{"TriggerOnAny":true}"#, layout_changed_json("Desk"))
+        assert any.fired
+        let target = input_application_event_opts(layout.clone(), r#"{"TargetLayout":"Desk"}"#, layout_changed_json("Desk"))
+        assert target.fired
+        let target_miss = input_application_event_opts(layout.clone(), r#"{"TargetLayout":"Desk"}"#, layout_changed_json("Work"))
+        assert !target_miss.fired
+
+        let lcd = resolve_input_path("LCD Profile Applied", dir)
+        let _ = reset_input_sessions()
+        let empty2 = input_application_event(lcd.clone(), lcd_profile_changed_json(""))
+        assert empty2.fired
+        let work = input_application_event(lcd.clone(), lcd_profile_changed_json("Work"))
+        assert !work.fired
+        let any2 = input_application_event_opts(lcd.clone(), r#"{"TriggerOnAny":true}"#, lcd_profile_changed_json("Work"))
+        assert any2.fired
+        let target2 = input_application_event_opts(lcd.clone(), r#"{"TargetProfile":"Work"}"#, lcd_profile_changed_json("Work"))
+        assert target2.fired
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events shipped application handlers fire with constructed events" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let _ = reset_input_sessions()
+
+        // Application Started / Ended: default TargetEXE notepad.exe.
+        let app_started = resolve_input_path("Application Started", dir)
+        let s1 = input_application_event(app_started.clone(), process_started_json("notepad.exe"))
+        assert s1.fired
+        let s2 = input_application_event(app_started.clone(), process_started_json("chrome.exe"))
+        assert !s2.fired
+        let app_ended = resolve_input_path("Application Ended", dir)
+        let e1 = input_application_event(app_ended.clone(), process_ended_json("notepad.exe"))
+        assert e1.fired
+        let e2 = input_application_event(app_ended.clone(), process_ended_json("chrome.exe"))
+        assert !e2.fired
+
+        // Screen Saver Started / Ended: process name ends in .scr.
+        let ss_start = resolve_input_path("Screen Saver Started", dir)
+        let ss1 = input_application_event(ss_start.clone(), process_started_json("Bubbles.scr"))
+        assert ss1.fired
+        let ss2 = input_application_event(ss_start, process_started_json("notepad.exe"))
+        assert !ss2.fired
+        let ss_end = resolve_input_path("Screen Saver Ended", dir)
+        let sse = input_application_event(ss_end.clone(), process_ended_json("Bubbles.scr"))
+        assert sse.fired
+        let sse2 = input_application_event(ss_end, process_ended_json("notepad.exe"))
+        assert !sse2.fired
+
+        // Foreground App Match: default AppName "League of Legends", MatchTarget Exe Name.
+        let fg = resolve_input_path("Foreground App Match", dir)
+        let fg1 = input_application_event(fg.clone(), foreground_app_changed_json("League of Legends.exe", ""))
+        assert fg1.fired
+        let fg2 = input_application_event(fg.clone(), foreground_app_changed_json("notepad.exe", "Notepad"))
+        assert !fg2.fired
+        let fg_title = input_application_event_opts(fg.clone(), r#"{"AppName":"Notepad","MatchTarget":"Window Title"}"#, foreground_app_changed_json("notepad.exe", "Untitled - Notepad"))
+        assert fg_title.fired
+
+        // System Idle: default IdleMinutes 5 (idleTime > 300), TriggerOnReturn false.
+        let idle = resolve_input_path("System Idle", dir)
+        let _ = reset_input_sessions()
+        let idle1 = input_application_event(idle.clone(), system_idle_time_json(400i64))
+        assert idle1.fired
+        let idle2 = input_application_event(idle.clone(), system_idle_time_json(10i64))
+        assert !idle2.fired
+        // TriggerOnReturn true: entering idle no fire, returning fires.
+        let idle_ret = input_application_event_opts(idle.clone(), r#"{"TriggerOnReturn":true}"#, system_idle_time_json(400i64))
+        assert !idle_ret.fired
+        let idle_ret2 = input_application_event_opts(idle.clone(), r#"{"TriggerOnReturn":true}"#, system_idle_time_json(10i64))
+        assert idle_ret2.fired
+
+        // System Lock: default TriggerOn "Lock".
+        let lock = resolve_input_path("System Lock", dir)
+        let lock1 = input_application_event(lock.clone(), session_lock_json(true))
+        assert lock1.fired
+        let lock2 = input_application_event(lock.clone(), session_lock_json(false))
+        assert !lock2.fired
+        let unlock = input_application_event_opts(lock.clone(), r#"{"TriggerOn":"Unlock"}"#, session_lock_json(false))
+        assert unlock.fired
+        let unlock2 = input_application_event_opts(lock.clone(), r#"{"TriggerOn":"Unlock"}"#, session_lock_json(true))
+        assert !unlock2.fired
+
+        // System Logoff / Resume / Sleep.
+        let logoff = resolve_input_path("System Logoff", dir)
+        let l1 = input_application_event(logoff.clone(), system_logoff_json())
+        assert l1.fired
+        let l2 = input_application_event(logoff, system_resume_json())
+        assert !l2.fired
+        let resume = resolve_input_path("System Resume", dir)
+        let r1 = input_application_event(resume.clone(), system_resume_json())
+        assert r1.fired
+        let r2 = input_application_event(resume, system_logoff_json())
+        assert !r2.fired
+        let sleep = resolve_input_path("System Sleep", dir)
+        let sl1 = input_application_event(sleep.clone(), system_sleep_json())
+        assert sl1.fired
+        let sl2 = input_application_event(sleep, system_event_json("System Suspend"))
+        assert !sl2.fired
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events Audio Playing uses Audio Capture active flag" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let audio = resolve_input_path("Audio Playing", dir)
+        let _ = reset_input_sessions()
+        let started = input_application_event(audio.clone(), audio_capture_json(true))
+        assert started.fired && started.error.is_empty()
+        let stopped = input_application_event(audio.clone(), audio_capture_json(false))
+        assert !stopped.fired
+        let wrong = input_application_event(audio.clone(), effect_changed_json("Rainbow"))
+        assert !wrong.fired
+        let stop_opt = input_application_event_opts(audio.clone(), r#"{"TriggerOnStarted":false}"#, audio_capture_json(false))
+        assert stop_opt.fired
+        let start_opt = input_application_event_opts(audio.clone(), r#"{"TriggerOnStarted":false}"#, audio_capture_json(true))
+        assert !start_opt.fired
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events vk key names and Win32 probes sanity" {
+    provide { Macro, std.sys.SystemFs } {
+        assert vk_key_name(32i32, false) == "Space"
+        assert vk_key_name(8i32, false) == "Back Space"
+        assert vk_key_name(65i32, false) == "A"
+        assert vk_key_name(65i32, true) == "A"
+        assert vk_key_name(49i32, false) == "1"
+        assert vk_key_name(49i32, true) == "!"
+        assert vk_key_name(48i32, true) == ")"
+        assert vk_key_name(57i32, true) == "("
+        assert vk_key_name(186i32, false) == ";"
+        assert vk_key_name(186i32, true) == ":"
+        assert vk_key_name(222i32, false) == "'"
+        assert vk_key_name(222i32, true) == "\""
+        assert vk_key_name(160i32, false) == "Left Shift"
+        assert vk_key_name(13i32, false) == "Enter"
+        assert vk_key_name(9i32, false) == "Tab"
+        assert vk_key_name(27i32, false) == "Escape"
+        assert vk_key_name(0i32, false) == ""
+        assert vk_key_name(255i32, false) == ""
+        assert vk_key_name(1000i32, false) == ""
+
+        // Pure table agrees with the C helper on the shared samples.
+        assert vk_name_pure(32i32, false) == "Space"
+        assert vk_name_pure(8i32, false) == "Back Space"
+        assert vk_name_pure(65i32, false) == "A"
+        assert vk_name_pure(49i32, true) == "!"
+        assert vk_name_pure(186i32, true) == ":"
+        assert vk_name_pure(160i32, false) == "Left Shift"
+        assert vk_name_pure(0i32, false) == ""
+
+        let keys = pressed_keys()
+        for k in keys {
+            assert k >= 8i32 && k <= 254i32
+            assert k != 16i32 && k != 17i32 && k != 18i32
+        }
+        let title = window_title()
+        assert title.len() < 4096u64
+        assert !send_key("__definitely_not_a_key__")
+        assert !send_key("")
+        // One live poll is safe to call and always produces valid KeyEvents.
+        let ks = KeyStream {}
+        let evs = key_stream_step(mut ks)
+        for e in evs {
+            assert !e.key.is_empty()
+            assert e.vk >= 8i32
+        }
+        assert ks.prev.len() == ks.down.len()
+        let n = reset_input_sessions()
+        assert n >= 0i32
+    }
+}
+
+test "macro events key_events_diff names down/up edges and shift" {
+    let evs = key_events_diff([82i32, 71i32], [71i32, 66i32], false)
+    assert evs.len() == 2u64
+    assert evs[0].key == "B" && evs[0].vk == 66i32 && !evs[0].shift && !evs[0].released
+    assert evs[1].key == "R" && evs[1].vk == 82i32 && !evs[1].shift && evs[1].released
+
+    let shifted = key_events_diff([65i32], [49i32], true)
+    assert shifted.len() == 2u64
+    assert shifted[0].key == "!" && shifted[0].shift && !shifted[0].released
+    assert shifted[1].key == "A" && shifted[1].shift && shifted[1].released
+
+    // Shift VK down in `now` auto-sets the shift flag.
+    let auto = key_events_diff([], [160i32, 65i32], false)
+    assert auto.len() == 2u64
+    assert auto[0].key == "Left Shift" && auto[0].shift && !auto[0].released
+    assert auto[1].key == "A" && auto[1].shift && !auto[1].released
+
+    let special = key_events_diff([], [32i32, 8i32, 186i32], false)
+    assert special.len() == 3u64
+    assert special[0].key == "Space"
+    assert special[1].key == "Back Space"
+    assert special[2].key == ";"
+
+    // Unknown VKs are skipped; equal snapshots produce no events.
+    let none = key_events_diff([], [0i32, 7i32, 100i32, 255i32], false)
+    assert none.len() == 0u64
+    assert key_events_diff([], [], false).len() == 0u64
+    assert key_events_diff([65i32], [65i32], false).len() == 0u64
+}
+
+test "macro events Word Typed fires after R G B sequence and ignores releases" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let path = resolve_input_path("Word Typed", dir)
+        let _ = reset_input_sessions()
+        let r = input_key_event(path.clone(), key_event_json(me_key("R", 82i32)))
+        assert !r.fired && !r.consumed && r.error.is_empty()
+        let g = input_key_event(path.clone(), key_event_json(me_key("G", 71i32)))
+        assert !g.fired && g.error.is_empty()
+        let b = input_key_event(path.clone(), key_event_json(me_key("B", 66i32)))
+        assert b.fired && !b.consumed && b.error.is_empty() && b.sent.len() == 0u64
+        // Match resets presses: B alone no longer fires.
+        let again = input_key_event(path.clone(), key_event_json(me_key("B", 66i32)))
+        assert !again.fired
+
+        // Released events do not feed the word history.
+        let _ = reset_input_sessions()
+        let rel_r = input_key_event(path.clone(), key_event_json(me_key_released("R", 82i32)))
+        assert !rel_r.fired
+        let _ = input_key_event(path.clone(), key_event_json(me_key("R", 82i32)))
+        let _ = input_key_event(path.clone(), key_event_json(me_key("G", 71i32)))
+        let rel_b = input_key_event(path.clone(), key_event_json(me_key_released("B", 66i32)))
+        assert !rel_b.fired
+        let b_down = input_key_event(path.clone(), key_event_json(me_key("B", 66i32)))
+        assert b_down.fired
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events Word Typed options Space Back Space wrong sequence and DeleteWord" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let path = resolve_input_path("Word Typed", dir)
+
+        // TargetWord "A B": Space maps to " ".
+        let _ = reset_input_sessions()
+        let opts_space = r#"{"TargetWord":"A B"}"#
+        let _ = input_key_event_opts(path.clone(), opts_space, key_event_json(me_key("A", 65i32)))
+        let sp = input_key_event_opts(path.clone(), opts_space, key_event_json(me_key("Space", 32i32)))
+        assert !sp.fired
+        let b = input_key_event_opts(path.clone(), opts_space, key_event_json(me_key("B", 66i32)))
+        assert b.fired
+
+        // TargetWord "AB": Back Space pops the wrong key.
+        let _ = reset_input_sessions()
+        let opts_ab = r#"{"TargetWord":"AB"}"#
+        let _ = input_key_event_opts(path.clone(), opts_ab, key_event_json(me_key("A", 65i32)))
+        let _ = input_key_event_opts(path.clone(), opts_ab, key_event_json(me_key("X", 88i32)))
+        let bs = input_key_event_opts(path.clone(), opts_ab, key_event_json(me_key("Back Space", 8i32)))
+        assert !bs.fired
+        let ab = input_key_event_opts(path.clone(), opts_ab, key_event_json(me_key("B", 66i32)))
+        assert ab.fired
+
+        // Wrong sequence never fires.
+        let _ = reset_input_sessions()
+        let _ = input_key_event(path.clone(), key_event_json(me_key("R", 82i32)))
+        let _ = input_key_event(path.clone(), key_event_json(me_key("G", 71i32)))
+        let x = input_key_event(path.clone(), key_event_json(me_key("X", 88i32)))
+        assert !x.fired
+
+        // DeleteWord true: keys.press("Back Space") x3 recorded, consumed = true. This is
+        // the C evaluation only (no SendInput injection in tests).
+        let _ = reset_input_sessions()
+        let opts_del = r#"{"TargetWord":"RGB","DeleteWord":true}"#
+        let _ = input_key_event_opts(path.clone(), opts_del, key_event_json(me_key("R", 82i32)))
+        let _ = input_key_event_opts(path.clone(), opts_del, key_event_json(me_key("G", 71i32)))
+        let fin = input_key_event_opts(path.clone(), opts_del, key_event_json(me_key("B", 66i32)))
+        assert fin.fired && fin.consumed && fin.error.is_empty()
+        assert fin.sent.len() == 3u64
+        for name in fin.sent {
+            assert name == "Back Space"
+        }
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events Key Pressed onKey shape and eatOrig consumption" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let path = resolve_input_path("Key Pressed", dir)
+        let _ = reset_input_sessions()
+        let opts_a = r#"{"targetKeyCombo":"A"}"#
+        let down = input_key_event_opts(path.clone(), opts_a, key_event_json(me_key("A", 65i32)))
+        assert down.fired && !down.consumed && down.error.is_empty()
+        let up = input_key_event_opts(path.clone(), opts_a, key_event_json(me_key_released("A", 65i32)))
+        assert !up.fired
+
+        let opts_rel = r#"{"targetKeyCombo":"A","TriggerOnRelease":true}"#
+        let up2 = input_key_event_opts(path.clone(), opts_rel, key_event_json(me_key_released("A", 65i32)))
+        assert up2.fired
+        let down2 = input_key_event_opts(path.clone(), opts_rel, key_event_json(me_key("A", 65i32)))
+        assert !down2.fired
+
+        let opts_eat = r#"{"targetKeyCombo":"A","eatOrig":true}"#
+        let eat = input_key_event_opts(path.clone(), opts_eat, key_event_json(me_key("A", 65i32)))
+        assert eat.fired && eat.consumed
+
+        let key_json = key_event_json(me_key("A", 65i32))
+        assert key_json.contains("\"keyString\":\"A\"")
+        assert key_json.contains("\"key\":\"A\"")
+        assert key_json.contains("\"released\":false")
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events fire_application_event runs bound action on matching event" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let action = "testdata/macroscripts/actions/Activate Next Effect.js"
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Effect Applied", action: action.clone() },
+        ] }
+        let _ = reset_input_sessions()
+        let st = ActionState { effect: "rainbow" }
+        let routes = fire_application_event(bindings, dir, effect_changed_json("Rainbow"), mut st)
+        assert routes.len() == 1u64
+        assert st.effect == "wave"
+        assert st.last_route.contains("NextEffect")
+
+        // Non-matching effect name: no routes, state untouched.
+        let st2 = ActionState { effect: "rainbow" }
+        let miss = fire_application_event(bindings, dir, effect_changed_json("Aurora"), mut st2)
+        assert miss.len() == 0u64
+        assert st2.effect == "rainbow"
+        assert st2.last_route == ""
+
+        // Wrong event type: no routes.
+        let st3 = ActionState { effect: "rainbow" }
+        let wrong = fire_application_event(bindings, dir, layout_changed_json("Rainbow"), mut st3)
+        assert wrong.len() == 0u64
+        assert st3.effect == "rainbow"
+
+        // Empty action and disabled binding are skipped.
+        let empty_action = MacroBindings { bindings: [
+            MacroBinding { input: "Effect Applied", action: "" },
+        ] }
+        let st4 = ActionState { effect: "rainbow" }
+        let none4 = fire_application_event(empty_action, dir, effect_changed_json("Rainbow"), mut st4)
+        assert none4.len() == 0u64 && st4.effect == "rainbow"
+        let disabled = MacroBindings { bindings: [
+            MacroBinding { input: "Effect Applied", action: action.clone(), enabled: false },
+        ] }
+        let st5 = ActionState { effect: "rainbow" }
+        let none5 = fire_application_event(disabled, dir, effect_changed_json("Rainbow"), mut st5)
+        assert none5.len() == 0u64 && st5.effect == "rainbow"
+
+        // Unknown input is skipped silently.
+        let unknown = MacroBindings { bindings: [
+            MacroBinding { input: "No Such Input", action: action.clone() },
+        ] }
+        let st6 = ActionState { effect: "rainbow" }
+        let none6 = fire_application_event(unknown, dir, effect_changed_json("Rainbow"), mut st6)
+        assert none6.len() == 0u64 && st6.effect == "rainbow"
+
+        // Two bindings sharing the same action on one event run it once.
+        let doubled = MacroBindings { bindings: [
+            MacroBinding { input: "Effect Applied", action: action.clone() },
+            MacroBinding { input: "Effect Applied.js", action: action.clone() },
+        ] }
+        let st7 = ActionState { effect: "rainbow" }
+        let once = fire_application_event(doubled, dir, effect_changed_json("Rainbow"), mut st7)
+        assert once.len() == 1u64
+        assert st7.effect == "wave"
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events fire_key_events runs Word Typed action on typed RGB" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let action = "testdata/macroscripts/actions/Activate Next Effect.js"
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Word Typed", action: action.clone() },
+        ] }
+        let events: Vec<KeyEvent> = [me_key("R", 82i32), me_key("G", 71i32), me_key("B", 66i32)]
+
+        let _ = reset_input_sessions()
+        let st = ActionState { effect: "rainbow" }
+        let routes = fire_key_events(bindings, dir, events.clone(), mut st)
+        assert routes.len() == 1u64
+        assert st.effect == "wave"
+        assert st.last_route.contains("NextEffect")
+
+        // Wrong sequence fires nothing.
+        let _ = reset_input_sessions()
+        let wrong: Vec<KeyEvent> = [me_key("R", 82i32), me_key("G", 71i32), me_key("X", 88i32)]
+        let st2 = ActionState { effect: "wave" }
+        let none = fire_key_events(bindings, dir, wrong, mut st2)
+        assert none.len() == 0u64
+        assert st2.effect == "wave"
+        assert st2.last_route == ""
+
+        // Empty action and disabled bindings are skipped.
+        let _ = reset_input_sessions()
+        let empty_action = MacroBindings { bindings: [
+            MacroBinding { input: "Word Typed", action: "" },
+        ] }
+        let st3 = ActionState { effect: "rainbow" }
+        let none3 = fire_key_events(empty_action, dir, events.clone(), mut st3)
+        assert none3.len() == 0u64 && st3.effect == "rainbow"
+        let disabled = MacroBindings { bindings: [
+            MacroBinding { input: "Word Typed", action: action.clone(), enabled: false },
+        ] }
+        let st4 = ActionState { effect: "rainbow" }
+        let none4 = fire_key_events(disabled, dir, events.clone(), mut st4)
+        assert none4.len() == 0u64 && st4.effect == "rainbow"
+
+        // Helper agrees with the route count.
+        let _ = reset_input_sessions()
+        let st5 = ActionState { effect: "rainbow" }
+        assert word_typed_binding_fires(bindings, dir, events.clone(), mut st5)
+        assert st5.effect == "wave"
+        let _ = reset_input_sessions()
+        let st6 = ActionState { effect: "rainbow" }
+        let wrong2: Vec<KeyEvent> = [me_key("R", 82i32)]
+        assert !word_typed_binding_fires(bindings, dir, wrong2, mut st6)
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events mouse and LCD event JSON builders emit shipped shapes" {
+    let l0 = r#"{"EventType":"Mouse","Sender":"System","SenderType":"System","data":{"button":"Left Click","buttonCode":513,"name":"Left Click","released":false,"wheelDelta":0,"shif":false,"control":false,"alt":false,"win":false}}"#
+    assert mouse_clicked_json("Left Click", 513, false) == l0
+    assert mouse_clicked_json("Left Click", 514, true) == r#"{"EventType":"Mouse","Sender":"System","SenderType":"System","data":{"button":"Left Click","buttonCode":514,"name":"Left Click","released":true,"wheelDelta":0,"shif":false,"control":false,"alt":false,"win":false}}"#
+    assert mouse_clicked_json("Middle Click", 519, false) == r#"{"EventType":"Mouse","Sender":"System","SenderType":"System","data":{"button":"Middle Click","buttonCode":519,"name":"Middle Click","released":false,"wheelDelta":0,"shif":false,"control":false,"alt":false,"win":false}}"#
+    assert mouse_button_name(523, 1) == "Mouse Button 4" && mouse_button_name(524, 2) == "Mouse Button 5"
+    assert mouse_button_name(513, 0) == "Left Click" && mouse_button_name(0, 0) == "U"
+    assert mouse_clicked_json("Mouse Button 4", 523, false).contains("\"buttonCode\":523")
+
+    assert lcd_button_json("key", "Stream Deck", true, "0") == r#"{"EventType":"LcdInput","data":{"control":"key","device":"Stream Deck","pressed":true,"screen":0}}"#
+    assert lcd_button_json("key", "", false, "2") == r#"{"EventType":"LcdInput","data":{"control":"key","device":"","pressed":false,"screen":2}}"#
+    // `screen` arrives as text (CLI shape) and is emitted as a JSON number so the
+    // script's strict `Number(this.ScreenIndex) === data.screen` can match.
+    assert lcd_button_json("key", "Deck", true, " 12 ") == r#"{"EventType":"LcdInput","data":{"control":"key","device":"Deck","pressed":true,"screen":12}}"#
+    assert lcd_button_json("key", "Deck", true, "not-a-number") == r#"{"EventType":"LcdInput","data":{"control":"key","device":"Deck","pressed":true,"screen":0}}"#
+    assert lcd_dial_json("dial", "Stream Deck +", 1i32, 0i32) == r#"{"EventType":"LcdInput","data":{"control":"dial","device":"Stream Deck +","ticks":1,"index":0}}"#
+    assert lcd_dial_json("dial", "Deck", -2i32, 3i32) == r#"{"EventType":"LcdInput","data":{"control":"dial","device":"Deck","ticks":-2,"index":3}}"#
+
+    // Device strings are JSON-escaped through std.json.encode, not concatenated.
+    let esc = lcd_button_json("key", "A\"B\\C\nD", true, "0")
+    assert esc == r#"{"EventType":"LcdInput","data":{"control":"key","device":"A\"B\\C\nD","pressed":true,"screen":0}}"#
+    assert mouse_clicked_json("Left Click", 514, true).contains("\"released\":true")
+}
+
+test "macro events Mouse Clicked defaults and option overrides" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let path = resolve_input_path("Mouse Clicked", dir)
+        assert path.ends_with("Mouse Clicked.js")
+        let _ = reset_input_sessions()
+
+        // Shipped defaults: TargetButton "None", TargetState false, eatOrig false.
+        // A display-name button never equals the string "None", so a default session never fires.
+        let none = input_mouse_event(path.clone(), mouse_clicked_json("Left Click", 513, false))
+        assert !none.fired && none.error.is_empty()
+        let none_rel = input_mouse_event(path.clone(), mouse_clicked_json("Left Click", 514, true))
+        assert !none_rel.fired && none_rel.error.is_empty()
+
+        // Option override: recorded display name "Left Click" (left down), TargetState false.
+        let opts_left = r#"{"TargetButton":"Left Click"}"#
+        let left = input_mouse_event_opts(path.clone(), opts_left, mouse_clicked_json("Left Click", 513, false))
+        assert left.fired && left.error.is_empty()
+        let left_rel = input_mouse_event_opts(path.clone(), opts_left, mouse_clicked_json("Left Click", 514, true))
+        assert !left_rel.fired && left_rel.error.is_empty()
+        let right = input_mouse_event_opts(path.clone(), opts_left, mouse_clicked_json("Right Click", 516, false))
+        assert !right.fired && right.error.is_empty()
+        // EventType must be "Mouse": an LCD payload never fires Mouse Clicked.
+        let wrong_type = input_mouse_event_opts(path.clone(), opts_left, lcd_button_json("key", "Deck", true, "0"))
+        assert !wrong_type.fired && wrong_type.error.is_empty()
+
+        // Trigger on release: TargetState true matches released:true only.
+        let opts_rel = r#"{"TargetButton":"Right Click","TargetState":true}"#
+        let rel = input_mouse_event_opts(path.clone(), opts_rel, mouse_clicked_json("Right Click", 517, true))
+        assert rel.fired
+        let down = input_mouse_event_opts(path.clone(), opts_rel, mouse_clicked_json("Right Click", 516, false))
+        assert !down.fired
+        let rel_wrong = input_mouse_event_opts(path.clone(), opts_rel, mouse_clicked_json("Left Click", 514, true))
+        assert !rel_wrong.fired
+
+        // X1/X2 recorded display names: Mouse Button 4/5 match only their own events.
+        let opts_x1 = r#"{"TargetButton":"Mouse Button 4"}"#
+        let x1_hit = input_mouse_event_opts(path.clone(), opts_x1, mouse_clicked_json("Mouse Button 4", 523, false))
+        assert x1_hit.fired
+        let x1_miss = input_mouse_event_opts(path.clone(), opts_x1, mouse_clicked_json("Mouse Button 5", 523, false))
+        assert !x1_miss.fired
+
+        // Missing handler: LCD script has no onMouse -> fired false, no error.
+        let lcd_path = resolve_input_path("LCD Button Pressed", dir)
+        let no_handler = input_mouse_event(lcd_path, mouse_clicked_json("Left Click", 513, false))
+        assert !no_handler.fired && no_handler.error.is_empty()
+        // Missing file reports an error instead of firing.
+        let bad = input_mouse_event("testdata/macroscripts/inputs/events/No Such.js", mouse_clicked_json("Left Click", 513, false))
+        assert !bad.fired && !bad.error.is_empty()
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events LCD Button Pressed defaults and option overrides" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let path = resolve_input_path("LCD Button Pressed", dir)
+        assert path.ends_with("LCD Button Pressed.js")
+        let _ = reset_input_sessions()
+
+        // Defaults: TargetDevice "" (any LCD), ScreenIndex 0, TriggerOnRelease false.
+        let press = input_lcd_event(path.clone(), lcd_button_json("key", "Stream Deck", true, "0"))
+        assert press.fired && press.error.is_empty()
+        let release = input_lcd_event(path.clone(), lcd_button_json("key", "Stream Deck", false, "0"))
+        assert !release.fired && release.error.is_empty()
+        let wrong_screen = input_lcd_event(path.clone(), lcd_button_json("key", "Stream Deck", true, "1"))
+        assert !wrong_screen.fired
+        let wrong_control = input_lcd_event(path.clone(), lcd_button_json("dial", "Stream Deck", true, "0"))
+        assert !wrong_control.fired
+
+        // TargetDevice filters by exact device name.
+        let opts_dev = r#"{"TargetDevice":"Deck A"}"#
+        let dev_hit = input_lcd_event_opts(path.clone(), opts_dev, lcd_button_json("key", "Deck A", true, "0"))
+        assert dev_hit.fired
+        let dev_miss = input_lcd_event_opts(path.clone(), opts_dev, lcd_button_json("key", "Deck B", true, "0"))
+        assert !dev_miss.fired
+
+        // ScreenIndex override compares numerically against data.screen.
+        let opts_screen = r#"{"ScreenIndex":2}"#
+        let screen_hit = input_lcd_event_opts(path.clone(), opts_screen, lcd_button_json("key", "", true, "2"))
+        assert screen_hit.fired
+        let screen_miss = input_lcd_event_opts(path.clone(), opts_screen, lcd_button_json("key", "", true, "0"))
+        assert !screen_miss.fired
+
+        // TriggerOnRelease true flips the edge.
+        let opts_rel = r#"{"TriggerOnRelease":true}"#
+        let rel_hit = input_lcd_event_opts(path.clone(), opts_rel, lcd_button_json("key", "", false, "0"))
+        assert rel_hit.fired
+        let rel_miss = input_lcd_event_opts(path.clone(), opts_rel, lcd_button_json("key", "", true, "0"))
+        assert !rel_miss.fired
+
+        // Missing handler: Mouse Clicked has no onLcdInput -> fired false, no error.
+        let mouse_path = resolve_input_path("Mouse Clicked", dir)
+        let no_handler = input_lcd_event(mouse_path, lcd_button_json("key", "", true, "0"))
+        assert !no_handler.fired && no_handler.error.is_empty()
+        let bad = input_lcd_event("testdata/macroscripts/inputs/events/No Such.js", lcd_button_json("key", "", true, "0"))
+        assert !bad.fired && !bad.error.is_empty()
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events LCD Dial Turned ticks index direction and device" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let path = resolve_input_path("LCD Dial Turned", dir)
+        assert path.ends_with("LCD Dial Turned.js")
+        let _ = reset_input_sessions()
+
+        // Defaults: TargetDevice "" (any), DialIndex 0, Direction "Any".
+        let cw = input_lcd_event(path.clone(), lcd_dial_json("dial", "Stream Deck +", 1i32, 0i32))
+        assert cw.fired && cw.error.is_empty()
+        let ccw = input_lcd_event(path.clone(), lcd_dial_json("dial", "Stream Deck +", -1i32, 0i32))
+        assert ccw.fired
+        let zero = input_lcd_event(path.clone(), lcd_dial_json("dial", "Stream Deck +", 0i32, 0i32))
+        assert !zero.fired
+        let wrong_index = input_lcd_event(path.clone(), lcd_dial_json("dial", "Stream Deck +", 1i32, 1i32))
+        assert !wrong_index.fired
+        let wrong_control = input_lcd_event(path.clone(), lcd_dial_json("key", "Stream Deck +", 1i32, 0i32))
+        assert !wrong_control.fired
+
+        // DialIndex override.
+        let opts_index = r#"{"DialIndex":1}"#
+        let idx_hit = input_lcd_event_opts(path.clone(), opts_index, lcd_dial_json("dial", "", -2i32, 1i32))
+        assert idx_hit.fired
+        let idx_miss = input_lcd_event_opts(path.clone(), opts_index, lcd_dial_json("dial", "", 2i32, 0i32))
+        assert !idx_miss.fired
+
+        // Direction override: Clockwise only positive ticks, Counter-clockwise only negative.
+        let opts_cw = r#"{"Direction":"Clockwise"}"#
+        let cw_hit = input_lcd_event_opts(path.clone(), opts_cw, lcd_dial_json("dial", "", 1i32, 0i32))
+        let cw_miss = input_lcd_event_opts(path.clone(), opts_cw, lcd_dial_json("dial", "", -1i32, 0i32))
+        assert cw_hit.fired && !cw_miss.fired
+        let opts_ccw = r#"{"Direction":"Counter-clockwise"}"#
+        let ccw_hit = input_lcd_event_opts(path.clone(), opts_ccw, lcd_dial_json("dial", "", -1i32, 0i32))
+        let ccw_miss = input_lcd_event_opts(path.clone(), opts_ccw, lcd_dial_json("dial", "", 1i32, 0i32))
+        assert ccw_hit.fired && !ccw_miss.fired
+
+        // TargetDevice override.
+        let opts_dev = r#"{"TargetDevice":"Deck +"}"#
+        let dev_hit = input_lcd_event_opts(path.clone(), opts_dev, lcd_dial_json("dial", "Deck +", 3i32, 0i32))
+        let dev_miss = input_lcd_event_opts(path.clone(), opts_dev, lcd_dial_json("dial", "Other", 3i32, 0i32))
+        assert dev_hit.fired && !dev_miss.fired
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events fire_lcd_events runs bound action on LCD button and dial events" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let action = "testdata/macroscripts/actions/Activate Next Effect.js"
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "LCD Button Pressed", action: action.clone() },
+            MacroBinding { input: "LCD Dial Turned", action: action.clone() },
+        ] }
+        let _ = reset_input_sessions()
+        let st = ActionState { effect: "rainbow" }
+        let btn_events: Vec<str> = [lcd_button_json("key", "Stream Deck", true, "0")]
+        let routes = fire_lcd_events(bindings, dir, btn_events, mut st)
+        assert routes.len() == 1u64
+        assert st.effect == "wave"
+        assert st.last_route.contains("NextEffect")
+
+        // Non-matching button event (release / wrong screen) and dial ticks 0: no routes.
+        let _ = reset_input_sessions()
+        let st2 = ActionState { effect: "rainbow" }
+        let miss_events: Vec<str> = [
+            lcd_button_json("key", "Stream Deck", false, "0"),
+            lcd_button_json("key", "Stream Deck", true, "1"),
+            lcd_dial_json("dial", "Deck", 0i32, 0i32),
+        ]
+        let none2 = fire_lcd_events(bindings, dir, miss_events, mut st2)
+        assert none2.len() == 0u64
+        assert st2.effect == "rainbow"
+        assert st2.last_route == ""
+
+        // Dial binding fires on ticks 1 index 0 and runs the action.
+        let _ = reset_input_sessions()
+        let st3 = ActionState { effect: "rainbow" }
+        let dial_events: Vec<str> = [lcd_dial_json("dial", "Deck", 1i32, 0i32)]
+        let dial_routes = fire_lcd_events(bindings, dir, dial_events, mut st3)
+        assert dial_routes.len() == 1u64
+        assert st3.effect == "wave"
+
+        // Disabled binding and empty action are skipped.
+        let disabled = MacroBindings { bindings: [
+            MacroBinding { input: "LCD Button Pressed", action: action.clone(), enabled: false },
+        ] }
+        let st4 = ActionState { effect: "rainbow" }
+        let btn4: Vec<str> = [lcd_button_json("key", "Deck", true, "0")]
+        let none4 = fire_lcd_events(disabled, dir, btn4.clone(), mut st4)
+        assert none4.len() == 0u64 && st4.effect == "rainbow"
+        let empty_action = MacroBindings { bindings: [
+            MacroBinding { input: "LCD Button Pressed", action: "" },
+        ] }
+        let st5 = ActionState { effect: "rainbow" }
+        let none5 = fire_lcd_events(empty_action, dir, btn4.clone(), mut st5)
+        assert none5.len() == 0u64 && st5.effect == "rainbow"
+
+        // Event with only a mouse-handler binding (Mouse Clicked has no onLcdInput) is skipped.
+        let mouse_only = MacroBindings { bindings: [
+            MacroBinding { input: "Mouse Clicked", action: action.clone() },
+        ] }
+        let st6 = ActionState { effect: "rainbow" }
+        let none6 = fire_lcd_events(mouse_only, dir, btn4.clone(), mut st6)
+        assert none6.len() == 0u64 && st6.effect == "rainbow"
+
+        // Two bindings sharing the same action on one event run it once.
+        let _ = reset_input_sessions()
+        let doubled = MacroBindings { bindings: [
+            MacroBinding { input: "LCD Button Pressed", action: action.clone() },
+            MacroBinding { input: "LCD Button Pressed.js", action: action.clone() },
+        ] }
+        let st7 = ActionState { effect: "rainbow" }
+        let once = fire_lcd_events(doubled, dir, btn4.clone(), mut st7)
+        assert once.len() == 1u64
+        assert st7.effect == "wave"
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events fire_mouse_events runs bound action on configured Mouse Clicked" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let action = "testdata/macroscripts/actions/Activate Next Effect.js"
+        // The shipped Mouse Clicked defaults TargetButton to "None" (unconfigured).
+        // MacroBinding carries no option values yet, so copy the shipped script into a
+        // temp inputs dir with TargetButton defaulted to 513 (left down) to exercise the
+        // full binding -> onMouse -> block.trigger -> Action pipeline. See
+        // "macro events fire_mouse_events stock Mouse Clicked needs a matching TargetButton"
+        // for the stock-default behavior.
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "wsr_mouse")?
+        defer std.test.TempDir.close_quiet(move t)
+        let src = std.sys.Fs.read_text(std.path.join(dir, "Mouse Clicked.js")) ?? ""
+        assert src.contains("default: \"None\"")
+        let configured = src.replace("default: \"None\"", "default: \"Left Click\"")
+        let tdir = std.test.TempDir.path(t)
+        let tpath = std.test.TempDir.join(t, "Mouse Clicked.js")?
+        std.sys.write_text(tpath, configured) ?? ()
+        assert resolve_input_path("Mouse Clicked", tdir).ends_with("Mouse Clicked.js")
+
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Mouse Clicked", action: action.clone() },
+        ] }
+        let press3: Vec<str> = [mouse_clicked_json("Left Click", 513, false)]
+        let _ = reset_input_sessions()
+        let st = ActionState { effect: "rainbow" }
+        let routes = fire_mouse_events(bindings, tdir.clone(), press3.clone(), mut st)
+        assert routes.len() == 1u64
+        assert st.effect == "wave"
+        assert st.last_route.contains("NextEffect")
+
+        // Non-matching events: release (TargetState false), other button, wrong type.
+        let _ = reset_input_sessions()
+        let st2 = ActionState { effect: "rainbow" }
+        let miss_events: Vec<str> = [
+            mouse_clicked_json("Left Click", 514, true),
+            mouse_clicked_json("Right Click", 516, false),
+            lcd_button_json("key", "Deck", true, "0"),
+        ]
+        let none2 = fire_mouse_events(bindings, tdir.clone(), miss_events, mut st2)
+        assert none2.len() == 0u64
+        assert st2.effect == "rainbow"
+        assert st2.last_route == ""
+
+        // Disabled binding skipped.
+        let disabled = MacroBindings { bindings: [
+            MacroBinding { input: "Mouse Clicked", action: action.clone(), enabled: false },
+        ] }
+        let st3 = ActionState { effect: "rainbow" }
+        let none3 = fire_mouse_events(disabled, tdir.clone(), press3.clone(), mut st3)
+        assert none3.len() == 0u64 && st3.effect == "rainbow"
+
+        // Empty action skipped.
+        let empty_action = MacroBindings { bindings: [
+            MacroBinding { input: "Mouse Clicked", action: "" },
+        ] }
+        let st4 = ActionState { effect: "rainbow" }
+        let none4 = fire_mouse_events(empty_action, tdir.clone(), press3.clone(), mut st4)
+        assert none4.len() == 0u64 && st4.effect == "rainbow"
+
+        // Unknown input skipped silently.
+        let unknown = MacroBindings { bindings: [
+            MacroBinding { input: "No Such Input", action: action.clone() },
+        ] }
+        let st5 = ActionState { effect: "rainbow" }
+        let none5 = fire_mouse_events(unknown, tdir.clone(), press3.clone(), mut st5)
+        assert none5.len() == 0u64 && st5.effect == "rainbow"
+
+        // Two bindings sharing the action on one event run it once (dedupe).
+        let _ = reset_input_sessions()
+        let doubled = MacroBindings { bindings: [
+            MacroBinding { input: "Mouse Clicked", action: action.clone() },
+            MacroBinding { input: "Mouse Clicked.js", action: action.clone() },
+        ] }
+        let st6 = ActionState { effect: "rainbow" }
+        let once = fire_mouse_events(doubled, tdir.clone(), press3.clone(), mut st6)
+        assert once.len() == 1u64
+        assert st6.effect == "wave"
+
+        // Dedupe is per event: two simultaneous matching events run the action twice.
+        let _ = reset_input_sessions()
+        let st7 = ActionState { effect: "rainbow" }
+        let two_events: Vec<str> = [
+            mouse_clicked_json("Left Click", 513, false),
+            mouse_clicked_json("Left Click", 513, false),
+        ]
+        let twice = fire_mouse_events(bindings, tdir.clone(), two_events, mut st7)
+        assert twice.len() == 2u64
+        assert st7.effect == "breathing:#ff0000"
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events fire_mouse_events stock Mouse Clicked needs a matching TargetButton" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let action = "testdata/macroscripts/actions/Activate Next Effect.js"
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Mouse Clicked", action: action.clone() },
+        ] }
+        let _ = reset_input_sessions()
+        // Shipped default TargetButton "None" matches no display-name mouse button.
+        let numeric_events: Vec<str> = [mouse_clicked_json("Left Click", 513, false), mouse_clicked_json("Right Click", 516, false)]
+        let st = ActionState { effect: "rainbow" }
+        let none = fire_mouse_events(bindings, dir, numeric_events, mut st)
+        assert none.len() == 0u64
+        assert st.effect == "rainbow"
+
+        // A raw event whose button equals the script's default option "None" fires.
+        let _ = reset_input_sessions()
+        let st2 = ActionState { effect: "rainbow" }
+        let raw: Vec<str> = [r#"{"EventType":"Mouse","data":{"button":"None","released":false}}"#]
+        let routes = fire_mouse_events(bindings, dir, raw, mut st2)
+        assert routes.len() == 1u64
+        assert st2.effect == "wave"
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events mouse and LCD input sessions persist per file and options" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = me_events_dir()
+        let mouse = resolve_input_path("Mouse Clicked", dir)
+        let _ = reset_input_sessions()
+        let opts = r#"{"TargetButton":"Left Click"}"#
+        let first = input_mouse_event_opts(mouse.clone(), opts, mouse_clicked_json("Left Click", 513, false))
+        let second = input_mouse_event_opts(mouse.clone(), opts, mouse_clicked_json("Left Click", 513, false))
+        assert first.fired && first.error.is_empty()
+        assert second.fired && second.error.is_empty()
+        // Two calls with the same (file, opts) reuse one cached Input() session.
+        assert reset_input_sessions() == 1i32
+
+        // A different option override opens a second session; stock defaults a third.
+        let a = input_mouse_event_opts(mouse.clone(), r#"{"TargetButton":"Right Click"}"#, mouse_clicked_json("Right Click", 516, false))
+        let b = input_mouse_event_opts(mouse.clone(), opts, mouse_clicked_json("Left Click", 513, false))
+        let c = input_mouse_event(mouse.clone(), mouse_clicked_json("Left Click", 513, false))
+        assert a.fired && b.fired && !c.fired
+        assert reset_input_sessions() == 3i32
+
+        // LCD sessions share the same cache; reset clears every handler kind.
+        let lcd = resolve_input_path("LCD Button Pressed", dir)
+        let l1 = input_lcd_event(lcd.clone(), lcd_button_json("key", "Deck", true, "0"))
+        let l2 = input_lcd_event(lcd.clone(), lcd_button_json("key", "Deck", false, "0"))
+        assert l1.fired && l2.error.is_empty()
+        assert reset_input_sessions() == 1i32
+        let _ = reset_input_sessions()
+    }
+}
+
+test "macro events binding options drive Mouse Clicked and LCD overrides" {
+    provide { Macro, std.sys.SystemFs } {
+    let opts = "{\"TargetButton\":\"Left Click\"}"
+    let b = MacroBindings { bindings: [MacroBinding { input: "Mouse Clicked", action: "testdata/macroscripts/actions/Activate Next Effect.js", options: opts.clone() }] }
+    let back = std.json.decode<MacroBindings>(std.json.encode<MacroBindings>(b))?
+    assert back.bindings.len() == 1u64
+    assert back.bindings[0].options == opts
+    let st = ActionState {}
+    let evs: Vec<str> = []
+    evs.push(mouse_clicked_json("Left Click", 513, false))
+    let routes = fire_mouse_events(back, "testdata/macroscripts/inputs/events", evs, mut st)
+    assert routes.len() > 0u64
+    assert st.effect == "wave"
+    let st2 = ActionState {}
+    let evs2: Vec<str> = []
+    evs2.push(mouse_clicked_json("Left Click", 514, true))
+    let r2 = fire_mouse_events(back, "testdata/macroscripts/inputs/events", evs2, mut st2)
+    assert r2.len() == 0u64
+    let opts2 = "{\"ScreenIndex\":1}"
+    let b2 = MacroBindings { bindings: [MacroBinding { input: "LCD Button Pressed", action: "testdata/macroscripts/actions/Activate Next Effect.js", options: opts2.clone() }] }
+    let st3 = ActionState {}
+    let evs3: Vec<str> = []
+    evs3.push(lcd_button_json("key".clone(), "Stream Deck".clone(), true, "0".clone()))
+    assert fire_lcd_events(b2.clone(), "testdata/macroscripts/inputs/events", evs3, mut st3).len() == 0u64
+    let st4 = ActionState {}
+    let evs4: Vec<str> = []
+    evs4.push(lcd_button_json("key".clone(), "Stream Deck".clone(), true, "1".clone()))
+    assert fire_lcd_events(b2, "testdata/macroscripts/inputs/events", evs4, mut st4).len() > 0u64
+    assert st4.effect == "wave"
+    }
+}
+
+test "mouse events map polled MouseDown/MouseUp to SignalRGB mousecodes" {
+    assert mouse_code_for_poll(0, false) == 513 && mouse_code_for_poll(0, true) == 514
+    assert mouse_code_for_poll(1, false) == 516 && mouse_code_for_poll(1, true) == 517
+    assert mouse_code_for_poll(2, false) == 519 && mouse_code_for_poll(2, true) == 520
+    assert mouse_code_for_poll(3, false) == 523 && mouse_code_for_poll(3, true) == 524
+    assert mouse_code_for_poll(4, false) == 523 && mouse_code_for_poll(4, true) == 524
+    assert input_event_to_mouse_json(InputEvent { kind: .MouseDown, button: 0 }) == mouse_clicked_json("Left Click", 513, false)
+    assert input_event_to_mouse_json(InputEvent { kind: .MouseUp, button: 2 }) == mouse_clicked_json("Middle Click", 520, true)
+    assert input_event_to_mouse_json(InputEvent { kind: .KeyDown, key: 65 }) == ""
+    assert input_event_to_mouse_json(InputEvent { kind: .MouseDown, button: 3 }) == mouse_clicked_json("Mouse Button 4", 523, false)
+    assert input_event_to_mouse_json(InputEvent { kind: .MouseDown, button: 4 }) == mouse_clicked_json("Mouse Button 5", 523, false)
+    assert input_event_to_mouse_json(InputEvent { kind: .MouseDown, button: 5 }) == ""
+    assert mouse_json_from_spec("513", false) == mouse_clicked_json("Left Click", 513, false)
+    assert mouse_json_from_spec("Left Click", false) == mouse_clicked_json("Left Click", 513, false)
+    assert mouse_json_from_spec("3", false) == mouse_clicked_json("Mouse Button 4", 523, false)
+    assert mouse_json_from_spec("Mouse Button 5", true) == mouse_clicked_json("Mouse Button 5", 524, true)
+    assert mouse_json_from_spec("bogus", false) == ""
+    assert (mouse_button_code("Mouse Button 4") ?? -1i32) == 3i32
+    assert (mouse_button_code("Mouse Button 5") ?? -1i32) == 4i32
+    assert (mouse_button_code("513") ?? -1i32) == 0i32
+    assert (mouse_button_code("None") ?? -1i32) == -1i32
+    provide { Macro, std.sys.SystemFs } {
+        let b = MacroBindings { bindings: [MacroBinding { input: "Mouse Clicked", action: "testdata/macroscripts/actions/Activate Next Effect.js", options: "{\"TargetButton\":\"Left Click\"}".clone() }] }
+        let st = ActionState {}
+        let evs: Vec<str> = []
+        evs.push(input_event_to_mouse_json(InputEvent { kind: .MouseDown, button: 0 }))
+        assert fire_mouse_events(b, "testdata/macroscripts/inputs/events", evs, mut st).len() > 0u64
+        assert st.effect == "wave"
+        let bx = MacroBindings { bindings: [MacroBinding { input: "Mouse Clicked", action: "testdata/macroscripts/actions/Activate Next Effect.js", options: "{\"TargetButton\":\"Mouse Button 4\"}".clone() }] }
+        let stx = ActionState {}
+        let evx: Vec<str> = [input_event_to_mouse_json(InputEvent { kind: .MouseDown, button: 3 })]
+        assert fire_mouse_events(bx, "testdata/macroscripts/inputs/events", evx, mut stx).len() > 0u64
+    }
+}

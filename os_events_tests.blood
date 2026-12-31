@@ -1,0 +1,430 @@
+/// Tests for the OS-level event probes (vendor/os_events_win.c + os_events.blood):
+/// the WASAPI peak-meter audio probe with its 1 s host-side debounce, the
+/// wall-vs-unbiased clock resume heuristic, and the Audio Playing / System
+/// Resume firing helpers.
+/// Deterministic: live probes are only range-checked (tolerant of machines with
+/// no audio endpoint); transitions are driven through the pure step functions
+/// with synthetic clocks; the fixture firing test uses the shipped scripts under
+/// testdata/macroscripts/inputs/events and testdata/macroscripts/actions.
+namespace bloodrgb
+
+fn oe_events_dir() -> str {
+    "testdata/macroscripts/inputs/events"
+}
+
+test "os events audio_playing_raw stays inside -1..1 and backend is callable" {
+    provide { OsEvents } {
+        let raw = audio_playing_raw()
+        assert raw >= -1i32
+        assert raw <= 1i32
+        let direct = OsEvents.audio_playing()
+        assert direct >= -1i32
+        assert direct <= 1i32
+        // A second read is just as safe (tolerates no audio endpoint).
+        let again = audio_playing_raw()
+        assert again >= -1i32 && again <= 1i32
+    }
+}
+
+test "os events audio_debounce_step commits after full window and ignores unknown" {
+    let d = AudioDebounce {}
+    assert !d.active && !d.pending && d.since_ms == 0u64
+
+    // raw 1 at t=0: only starts the pending window.
+    assert audio_debounce_step(mut d, 1i32, 0u64, 1000u64) == -1i32
+    assert d.pending && d.since_ms == 0u64 && !d.active
+    // still 1 before the threshold: still nothing.
+    assert audio_debounce_step(mut d, 1i32, 999u64, 1000u64) == -1i32
+    assert d.pending && !d.active
+    // still 1 at t=1000 (exactly since + debounce): transitions to active -> 1.
+    assert audio_debounce_step(mut d, 1i32, 1000u64, 1000u64) == 1i32
+    assert d.active && !d.pending && d.since_ms == 0u64
+
+    // raw 0 at t=1001: only starts the pending window for the stop.
+    assert audio_debounce_step(mut d, 0i32, 1001u64, 1000u64) == -1i32
+    assert d.pending && d.active
+    // still 0 at t=2000: one ms short of the threshold -> nothing.
+    assert audio_debounce_step(mut d, 0i32, 2000u64, 1000u64) == -1i32
+    assert d.pending && d.active
+    // 0 at t=2001: transitions to inactive -> 0.
+    assert audio_debounce_step(mut d, 0i32, 2001u64, 1000u64) == 0i32
+    assert !d.active && !d.pending && d.since_ms == 0u64
+
+    // raw 1 at t=3000 starts a pending window; raw -1 must neither fire nor
+    // disturb the pending window's start time.
+    assert audio_debounce_step(mut d, 1i32, 3000u64, 1000u64) == -1i32
+    assert d.pending && d.since_ms == 3000u64 && !d.active
+    assert audio_debounce_step(mut d, -1i32, 3500u64, 1000u64) == -1i32
+    assert d.pending && d.since_ms == 3000u64 && !d.active
+    assert audio_debounce_step(mut d, -1i32, 9000u64, 1000u64) == -1i32
+    assert d.pending && d.since_ms == 3000u64 && !d.active
+    // Commanded state settles: 1 at t=4000 (>= 3000 + 1000) fires active.
+    assert audio_debounce_step(mut d, 1i32, 4000u64, 1000u64) == 1i32
+    assert d.active
+
+    // Unknown values never transition from the active state either.
+    assert audio_debounce_step(mut d, -1i32, 5000u64, 1000u64) == -1i32
+    assert audio_debounce_step(mut d, -1i32, 9500u64, 1000u64) == -1i32
+    assert d.active
+    // Out-of-contract raw values are treated as unknown too.
+    assert audio_debounce_step(mut d, 2i32, 9600u64, 1000u64) == -1i32
+    assert audio_debounce_step(mut d, -7i32, 9700u64, 1000u64) == -1i32
+    assert d.active && !d.pending
+}
+
+test "os events audio debounce flicker cancel backwards clock and custom window" {
+    // Flicker shorter than the debounce window emits nothing and cancels pending.
+    let f = AudioDebounce {}
+    assert audio_debounce_step(mut f, 1i32, 0u64, 1000u64) == -1i32
+    assert audio_debounce_step(mut f, 1i32, 1000u64, 1000u64) == 1i32
+    assert f.active
+    assert audio_debounce_step(mut f, 0i32, 2000u64, 1000u64) == -1i32
+    assert f.pending
+    assert audio_debounce_step(mut f, 1i32, 2500u64, 1000u64) == -1i32
+    assert f.active && !f.pending && f.since_ms == 0u64
+    // A full 0 window afterwards does commit to inactive.
+    assert audio_debounce_step(mut f, 0i32, 3000u64, 1000u64) == -1i32
+    assert audio_debounce_step(mut f, 0i32, 3999u64, 1000u64) == -1i32
+    assert audio_debounce_step(mut f, 0i32, 4000u64, 1000u64) == 0i32
+    assert !f.active && !f.pending
+
+    // Rapid 1 -> 0 before the threshold cancels the pending start; a later 1
+    // restarts a fresh window from its own first sample.
+    let r = AudioDebounce {}
+    assert audio_debounce_step(mut r, 1i32, 100u64, 1000u64) == -1i32
+    assert r.pending && r.since_ms == 100u64
+    assert audio_debounce_step(mut r, 0i32, 500u64, 1000u64) == -1i32
+    assert !r.pending && !r.active && r.since_ms == 0u64
+    assert audio_debounce_step(mut r, 1i32, 600u64, 1000u64) == -1i32
+    assert r.pending && r.since_ms == 600u64
+    assert audio_debounce_step(mut r, 1i32, 1599u64, 1000u64) == -1i32
+    assert audio_debounce_step(mut r, 1i32, 1600u64, 1000u64) == 1i32
+    assert r.active
+
+    // A clock that steps backwards restarts the window instead of firing early.
+    let b = AudioDebounce {}
+    assert audio_debounce_step(mut b, 1i32, 5000u64, 1000u64) == -1i32
+    assert b.pending && b.since_ms == 5000u64
+    assert audio_debounce_step(mut b, 1i32, 4000u64, 1000u64) == -1i32
+    assert b.pending && b.since_ms == 4000u64 && !b.active
+    assert audio_debounce_step(mut b, 1i32, 4999u64, 1000u64) == -1i32
+    assert audio_debounce_step(mut b, 1i32, 5000u64, 1000u64) == 1i32
+    assert b.active
+
+    // The window length is parameterized (250 ms here, not the 1000 ms default).
+    let c = AudioDebounce {}
+    assert audio_debounce_step(mut c, 1i32, 100u64, 250u64) == -1i32
+    assert audio_debounce_step(mut c, 1i32, 349u64, 250u64) == -1i32
+    assert audio_debounce_step(mut c, 1i32, 350u64, 250u64) == 1i32
+    assert c.active
+}
+
+test "os events constants and default states" {
+    assert AUDIO_DEBOUNCE_MS == 1000u64
+    assert RESUME_JUMP_MS == 5000u64
+    let d = AudioDebounce {}
+    assert !d.active
+    assert d.since_ms == 0u64
+    assert !d.pending
+    let pt = PowerTracker {}
+    assert pt.last_wall_ms == 0u64
+    assert pt.last_unbiased_ms == 0u64
+    assert !pt.primed
+}
+
+test "os events power_step_pure primes detects resume once and resets" {
+    let pt = PowerTracker {}
+    assert !pt.primed
+
+    // First call primes even with large values: never emits.
+    assert power_step_pure(mut pt, 100000u64, 40000u64, 5000u64) == 0i32
+    assert pt.primed
+    assert pt.last_wall_ms == 100000u64 && pt.last_unbiased_ms == 40000u64
+
+    // Normal tick: wall and unbiased advance together -> 0.
+    assert power_step_pure(mut pt, 101000u64, 41000u64, 5000u64) == 0i32
+    // Skew where unbiased advances faster than wall is never a resume.
+    assert power_step_pure(mut pt, 101800u64, 42000u64, 5000u64) == 0i32
+    // Skew equal to the threshold is not > threshold: still 0.
+    assert power_step_pure(mut pt, 107800u64, 43000u64, 5000u64) == 0i32
+
+    // Injected resume jump: wall +60000 while unbiased +1000 -> diff 59000 > 5000.
+    assert power_step_pure(mut pt, 167800u64, 44000u64, 5000u64) == 1i32
+    assert pt.last_wall_ms == 167800u64 && pt.last_unbiased_ms == 44000u64
+
+    // Baseline advanced to the jumped sample: the next normal tick is quiet.
+    assert power_step_pure(mut pt, 167810u64, 44010u64, 5000u64) == 0i32
+    assert pt.last_wall_ms == 167810u64 && pt.last_unbiased_ms == 44010u64
+
+    // primed = false re-arms the priming behavior: the next sample emits 0.
+    pt.primed = false
+    assert power_step_pure(mut pt, 500000u64, 100000u64, 5000u64) == 0i32
+    assert pt.primed && pt.last_wall_ms == 500000u64 && pt.last_unbiased_ms == 100000u64
+
+    // Backwards readings clamp to a zero delta and are never a jump.
+    assert power_step_pure(mut pt, 499000u64, 99000u64, 5000u64) == 0i32
+    assert pt.last_wall_ms == 499000u64 && pt.last_unbiased_ms == 99000u64
+
+    // A smaller custom threshold still requires strictly more than it.
+    let pt2 = PowerTracker {}
+    assert power_step_pure(mut pt2, 1000u64, 1000u64, 100u64) == 0i32
+    assert power_step_pure(mut pt2, 1100u64, 1000u64, 100u64) == 0i32
+    assert power_step_pure(mut pt2, 1301u64, 1000u64, 100u64) == 1i32
+}
+
+test "os events wall and unbiased probes are callable u64 values" {
+    provide { OsEvents } {
+        let w: u64 = wall_ms()
+        let u: u64 = unbiased_ms()
+        assert w > 0u64
+        assert u > 0u64
+        // Unbiased excludes suspended time, so it normally trails wall; allow a
+        // small slack because the two probes are not sampled at the same instant.
+        assert u <= w + 250u64
+        // Reads are monotonic.
+        let w2: u64 = wall_ms()
+        let u2: u64 = unbiased_ms()
+        assert w2 >= w
+        assert u2 >= u
+        // The direct service calls stay in the same positive range.
+        let dw: u64 = OsEvents.wall_ms()
+        let du: u64 = OsEvents.unbiased_ms()
+        assert dw > 0u64 && du > 0u64
+    }
+}
+
+test "os events power_step primes then stays quiet live" {
+    provide { OsEvents } {
+        let pt = PowerTracker {}
+        assert power_step(mut pt) == 0i32
+        assert pt.primed
+        assert pt.last_wall_ms > 0u64
+        assert pt.last_unbiased_ms > 0u64
+        // Immediate second tick: deltas are a few ms at most, far below 5000.
+        assert power_step(mut pt) == 0i32
+        assert pt.primed
+        assert pt.last_wall_ms > 0u64
+        assert pt.last_unbiased_ms > 0u64
+    }
+}
+
+test "os events audio_step first live samples never transition immediately" {
+    provide { OsEvents } {
+        let d = AudioDebounce {}
+        // First sample: raw 1 starts a pending window at t=0 (elapsed 0 < 1000),
+        // raw 0 matches the silent default, raw -1 is ignored -> always -1.
+        assert audio_step(mut d, 0u64) == -1i32
+        assert !d.active
+        // A second immediate sample (still far below the window) emits nothing.
+        assert audio_step(mut d, 10u64) == -1i32
+        assert !d.active
+    }
+}
+
+test "os events fire_audio_event and fire_resume_event drive Audio Playing and System Resume" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = oe_events_dir()
+        let action = "testdata/macroscripts/actions/Activate Next Effect.js"
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "Audio Playing", action: action.clone() },
+            MacroBinding { input: "System Resume", action: action.clone() },
+        ] }
+        let _ = reset_input_sessions()
+
+        // Audio Playing default TriggerOnStarted "true": active=true fires and
+        // runs Activate Next Effect (rainbow -> wave).
+        let st = ActionState { effect: "rainbow" }
+        let routes = fire_audio_event(bindings, dir, true, mut st)
+        assert routes.len() == 1u64
+        assert st.effect == "wave"
+        assert st.last_route.contains("NextEffect")
+
+        // active=false does not fire the default "Trigger on Audio Started" option.
+        let st2 = ActionState { effect: "rainbow" }
+        let off = fire_audio_event(bindings, dir, false, mut st2)
+        assert off.len() == 0u64
+        assert st2.effect == "rainbow"
+        assert st2.last_route == ""
+
+        // System Resume: the resume JSON fires the System Resume binding and the
+        // shared Activate Next Effect action cycles wave -> breathing:#ff0000.
+        let st3 = ActionState { effect: "wave" }
+        let resumed = fire_resume_event(bindings, dir, mut st3)
+        assert resumed.len() == 1u64
+        assert st3.effect == "breathing:#ff0000"
+        assert st3.last_route.contains("NextEffect")
+
+        // A disabled binding never fires on resume.
+        let disabled = MacroBindings { bindings: [
+            MacroBinding { input: "System Resume", action: action.clone(), enabled: false },
+        ] }
+        let st4 = ActionState { effect: "wave" }
+        let none = fire_resume_event(disabled, dir, mut st4)
+        assert none.len() == 0u64
+        assert st4.effect == "wave"
+        let _ = reset_input_sessions()
+    }
+}
+
+// ------------------------------------------------------------------ OS notification hook tests (WS-Y)
+
+/// Drains the hook event ring (at most 64 pops; the ring holds 32 events).
+fn oe_drain_hooks() needs { OsEvents } {
+    let i: u64 = 0
+    while i < 64u64 {
+        if os_hook_event() is .None { return }
+        i += 1u64
+    }
+}
+
+/// Polls `os_hook_event()` until `want` arrives or ~1.2 s elapse (120 rounds:
+/// 10 ms sleep only while the queue is empty). Non-matching events are skipped.
+fn oe_wait_hook(want: OsHookEvent) -> bool needs { OsEvents, std.sys.Clock } {
+    let i: u64 = 0
+    while i < 120u64 {
+        let ev = os_hook_event()
+        if ev == want { return true }
+        if ev is .None { std.time.sleep(std.time.millis(10i64)) }
+        i += 1u64
+    }
+    false
+}
+
+test "os hook hooks_start starts idempotently and hooks_running reports it" {
+    provide { OsEvents } {
+        assert hooks_start()
+        // Second start is idempotent and still reports success.
+        assert hooks_start()
+        assert hooks_running()
+        // The raw C export agrees with the wrapper.
+        assert OsEvents.hooks_running() == 1i32
+        assert OsEvents.hooks_start() == 1i32
+    }
+}
+
+test "os hook posted events round-trip suspend resume lock unlock logoff" {
+    provide { OsEvents, std.sys.Clock.Live } {
+        assert hooks_start()
+        oe_drain_hooks()
+        assert hook_test_post(1i32)
+        assert oe_wait_hook(.Suspend)
+        oe_drain_hooks()
+        assert hook_test_post(2i32)
+        assert oe_wait_hook(.Resume)
+        oe_drain_hooks()
+        assert hook_test_post(3i32)
+        assert oe_wait_hook(.Lock)
+        oe_drain_hooks()
+        assert hook_test_post(4i32)
+        assert oe_wait_hook(.Unlock)
+        oe_drain_hooks()
+        assert hook_test_post(5i32)
+        assert oe_wait_hook(.Logoff)
+        oe_drain_hooks()
+        // The queue is empty after draining.
+        assert os_hook_event() is .None
+    }
+}
+
+test "os hook poll on empty queue is none and invalid test posts are rejected" {
+    provide { OsEvents } {
+        assert hooks_start()
+        oe_drain_hooks()
+        assert os_hook_event() is .None
+        assert os_hook_event() is .None
+        // Invalid codes are refused and queue nothing.
+        assert !hook_test_post(0i32)
+        assert !hook_test_post(-1i32)
+        assert !hook_test_post(6i32)
+        assert !hook_test_post(99i32)
+        assert OsEvents.hooks_test_post(0i32) == 0i32
+        assert OsEvents.hooks_test_post(7i32) == 0i32
+        assert os_hook_event() is .None
+        // The direct C poll agrees with the wrapper on an empty queue.
+        assert OsEvents.poll_event() == 0i32
+    }
+}
+
+test "os hook fire_os_hook_event drives System Sleep Resume Lock Logoff scripts" {
+    provide { Macro, std.sys.SystemFs } {
+        let dir = oe_events_dir()
+        let action = "testdata/macroscripts/actions/Activate Next Effect.js"
+        let bindings = MacroBindings { bindings: [
+            MacroBinding { input: "System Sleep", action: action.clone() },
+            MacroBinding { input: "System Resume", action: action.clone() },
+            MacroBinding { input: "System Lock", action: action.clone() },
+            MacroBinding { input: "System Logoff", action: action.clone() },
+        ] }
+        let _ = reset_input_sessions()
+
+        // Suspend -> System Sleep JSON (shipped typo "System ReSuspendsume"):
+        // rainbow -> wave.
+        let st = ActionState { effect: "rainbow" }
+        let r1 = fire_os_hook_event(bindings.clone(), dir, .Suspend, mut st)
+        assert r1.len() == 1u64
+        assert st.effect == "wave"
+        assert st.last_route.contains("NextEffect")
+
+        // Resume -> System Resume JSON: wave -> breathing:#ff0000.
+        let r2 = fire_os_hook_event(bindings.clone(), dir, .Resume, mut st)
+        assert r2.len() == 1u64
+        assert st.effect == "breathing:#ff0000"
+
+        // Lock -> Session Lock locked=true (default TriggerOn "Lock"):
+        // breathing:#ff0000 -> gradient:#ff0000:#0000ff.
+        let r3 = fire_os_hook_event(bindings.clone(), dir, .Lock, mut st)
+        assert r3.len() == 1u64
+        assert st.effect == "gradient:#ff0000:#0000ff"
+
+        // Logoff -> System Logoff JSON: gradient... -> rainbow.
+        let r4 = fire_os_hook_event(bindings.clone(), dir, .Logoff, mut st)
+        assert r4.len() == 1u64
+        assert st.effect == "rainbow"
+
+        // Unlock -> Session Lock locked=false: the default Lock binding ignores it.
+        let st_off = ActionState { effect: "rainbow" }
+        let off = fire_os_hook_event(bindings.clone(), dir, .Unlock, mut st_off)
+        assert off.len() == 0u64
+        assert st_off.effect == "rainbow"
+
+        // Unlock with TriggerOn "Unlock" fires.
+        let unlock_bindings = MacroBindings { bindings: [
+            MacroBinding { input: "System Lock", action: action.clone(), options: r#"{"TriggerOn":"Unlock"}"# },
+        ] }
+        let _ = reset_input_sessions()
+        let st_on = ActionState { effect: "rainbow" }
+        let un = fire_os_hook_event(unlock_bindings, dir, .Unlock, mut st_on)
+        assert un.len() == 1u64
+        assert st_on.effect == "wave"
+
+        // None runs nothing and leaves state untouched.
+        let _ = reset_input_sessions()
+        let st_none = ActionState { effect: "wave" }
+        let none = fire_os_hook_event(bindings, dir, .None, mut st_none)
+        assert none.len() == 0u64
+        assert st_none.effect == "wave"
+        assert st_none.last_route == ""
+        let _ = reset_input_sessions()
+    }
+}
+
+test "os hook hooks_stop ends the thread and hooks_start restarts it" {
+    provide { OsEvents, std.sys.Clock.Live } {
+        assert hooks_start()
+        assert hooks_running()
+        oe_drain_hooks()
+        assert hooks_stop()
+        assert !hooks_running()
+        // While stopped, test posts are refused and the queue stays empty.
+        assert !hook_test_post(1i32)
+        assert os_hook_event() is .None
+        // Restart is idempotent and the posted messages flow again.
+        assert hooks_start()
+        assert hooks_running()
+        oe_drain_hooks()
+        assert hook_test_post(3i32)
+        assert oe_wait_hook(.Lock)
+        oe_drain_hooks()
+        assert os_hook_event() is .None
+    }
+}

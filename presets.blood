@@ -1,0 +1,127 @@
+/// Named effect presets and an effect history ring, persisted as presets.json.
+namespace bloodrgb
+
+@derive(std.Json)
+pub struct EffectPreset {
+    name: str,
+    effect: str,
+}
+
+@derive(std.Json)
+pub struct PresetStore {
+    presets: Vec<EffectPreset> = [],
+    history: Vec<str> = [],
+    history_pos: u64 = 0,
+}
+
+pub const HISTORY_MAX: u64 = 32u64
+
+pub fn empty_preset_store() -> PresetStore {
+    PresetStore { presets: [], history: [], history_pos: 0 }
+}
+
+pub fn load_presets_at(path: str) -> PresetStore needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) ?? ""
+    if txt.is_empty() { return empty_preset_store() }
+    try { std.json.decode<PresetStore>(txt)? } catch { e => empty_preset_store() }
+}
+
+pub fn save_presets_at(path: str, s: PresetStore) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) ?? () }
+    let json = std.json.encode<PresetStore>(s)
+    std.sys.write_text(path, json) ?? ()
+}
+
+/// Saves `name` -> `effect`, replacing an existing preset with the same name.
+pub fn upsert_preset(mut s: PresetStore, name: str, effect: str) {
+    let replaced = false
+    let i: u64 = 0
+    while i < s.presets.len() {
+        if s.presets[i].name == name {
+            s.presets.set(i, EffectPreset { name: name.clone(), effect: effect.clone() }) ?? ()
+            replaced = true
+        }
+        i += 1u64
+    }
+    if !replaced {
+        s.presets.push(EffectPreset { name: name.clone(), effect: effect.clone() })
+    }
+}
+
+/// The stored effect for preset `name`, or None when absent.
+pub fn find_preset(s: PresetStore, name: str) -> Option<str> {
+    for p in s.presets {
+        if p.name == name { return .Some(p.effect.clone()) }
+    }
+    .None
+}
+
+/// Removes preset `name`; returns true when one was removed.
+pub fn remove_preset(mut s: PresetStore, name: str) -> bool {
+    let before = s.presets.len()
+    let kept: Vec<EffectPreset> = []
+    for p in s.presets {
+        if p.name != name { kept.push(p.clone()) }
+    }
+    s.presets = kept
+    s.presets.len() < before
+}
+
+pub fn preset_count(s: PresetStore) -> u64 {
+    s.presets.len()
+}
+
+/// Records `effect` in the history ring: drops the redo tail (entries after
+/// `history_pos`), ignores consecutive duplicates, appends and caps at
+/// `HISTORY_MAX`, leaving `history_pos` on the newest entry.
+pub fn history_push(mut s: PresetStore, effect: str) {
+    let kept: Vec<str> = []
+    let upto: u64 = if s.history.len() == 0u64 { 0u64 } else { s.history_pos + 1u64 }
+    let i: u64 = 0
+    while i < upto && i < s.history.len() {
+        kept.push(s.history[i].clone())
+        i += 1u64
+    }
+    if kept.len() > 0u64 && kept[kept.len() - 1u64] == effect {
+        s.history = kept
+        s.history_pos = s.history.len() - 1u64
+        return
+    }
+    kept.push(effect.clone())
+    let start: u64 = if kept.len() > HISTORY_MAX { kept.len() - HISTORY_MAX } else { 0u64 }
+    let capped: Vec<str> = []
+    let j: u64 = start
+    while j < kept.len() {
+        capped.push(kept[j].clone())
+        j += 1u64
+    }
+    s.history = capped
+    s.history_pos = s.history.len() - 1u64
+}
+
+/// Steps one entry back in history; None at the oldest entry or when empty.
+pub fn history_prev(mut s: PresetStore) -> Option<str> {
+    if s.history.len() == 0u64 || s.history_pos == 0u64 { return .None }
+    s.history_pos -= 1u64
+    .Some(s.history[s.history_pos].clone())
+}
+
+/// Steps one entry forward in history; None at the newest entry or when empty.
+pub fn history_next(mut s: PresetStore) -> Option<str> {
+    if s.history.len() == 0u64 { return .None }
+    if s.history_pos + 1u64 >= s.history.len() { return .None }
+    s.history_pos += 1u64
+    .Some(s.history[s.history_pos].clone())
+}
+
+/// The entry at the current history position, or None when empty.
+pub fn history_current(s: PresetStore) -> Option<str> {
+    if s.history.len() == 0u64 { return .None }
+    let pos: u64 = if s.history_pos >= s.history.len() { s.history.len() - 1u64 } else { s.history_pos }
+    .Some(s.history[pos].clone())
+}
+
+pub fn history_len(s: PresetStore) -> u64 {
+    s.history.len()
+}

@@ -1,0 +1,1706 @@
+/// bloodrgb - a SignalRGB alternative in Blood.
+/// Supports SignalRGB JS plugins (signalrgb/signal-plugins and others, via QuickJS)
+/// and its own native Blood plugin system (.dll cdylib plugins).
+namespace bloodrgb
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn say_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say_line("bloodrgb 0.1.0 - SignalRGB alternative in Blood")?
+    say_line("")?
+    say_line("usage:")?
+    say_line("  bloodrgb devices")?
+    say_line("  bloodrgb usb-devices")?
+    say_line("  bloodrgb tray [SECONDS]")?
+    say_line("  bloodrgb html-effect FILE")?
+    say_line("  bloodrgb service-discover PATH [IP]  (no IP = mDNS browse)")?
+    say_line("  bloodrgb mdns-browse SERVICE [TIMEOUT_MS]")?
+    say_line("  bloodrgb nvbus-devices")?
+    say_line("  bloodrgb bus | bus-read ADDR REG | bus-quick ADDR")?
+    say_line("  bloodrgb service-run PATH CONTROLLER_JSON [--effect SPEC] [--frames N] [--fps N]")?
+    say_line("  bloodrgb dl-devices")?
+    say_line("  bloodrgb dl-run [--frames N] [--effect SPEC]")?
+    say_line("  bloodrgb dl-set ID R G B")?
+    say_line("  bloodrgb dl-enable ID 0|1")?
+    say_line("  bloodrgb plugins [--dir DIR]...")?
+    say_line("  bloodrgb scan [--dir DIR]...")?
+    say_line("  bloodrgb smbus-scan [--dir DIR]...")?
+    say_line("  bloodrgb smbus-run PATH ADDRESS [--effect SPEC] [--frames N] [--fps N] [--sim]")?
+    say_line("  bloodrgb gpu-bus-scan [--dir DIR]...")?
+    say_line("  bloodrgb gpu-bus-run PATH GPU ADDRESS [--effect SPEC] [--frames N] [--fps N] [--sim]")?
+    say_line("  bloodrgb mcp [--port N]")?
+    say_line("  bloodrgb mcp-config [PORT]")?
+    say_line("  bloodrgb mcp-install [PORT] [PATH]")?
+    say_line("  bloodrgb inspect PATH")?
+    say_line("  bloodrgb sysinfo")?
+    say_line("  bloodrgb sysinfo-json")?
+    say_line("  bloodrgb sensors")?
+    say_line("  bloodrgb powerplan")?
+    say_line("  bloodrgb screens")?
+    say_line("  bloodrgb audio")?
+    say_line("  bloodrgb components [DIR]")?
+    say_line("  bloodrgb presets [list | save NAME SPEC | apply NAME | remove NAME]")?
+    say_line("  bloodrgb lcd-profiles [list | save NAME FACE [DEVICE] | apply NAME | remove NAME]")?
+    say_line("  bloodrgb playlist-tick FILE SECONDS")?
+    say_line("  bloodrgb playlist-run FILE [INTERVAL_SEC] [STEPS]")?
+    say_line("  bloodrgb run-all [--effect SPEC] [--frames N] [--fps N] [--dir DIR]... [--sim]")?
+    say_line("  bloodrgb serial")?
+    say_line("  bloodrgb serial-devices")?
+    say_line("  bloodrgb processes [FILTER]")?
+    say_line("  bloodrgb running NAME")?
+    say_line("  bloodrgb bus")?
+    say_line("  bloodrgb set-effect SPEC")?
+    say_line("  bloodrgb macros [DIR]")?
+    say_line("  bloodrgb macro-run FILE")?
+    say_line("  bloodrgb macro-apply FILE")?
+    say_line("  bloodrgb macro-bind INPUT ACTION [OPTIONS_JSON]")?
+    say_line("  bloodrgb macro-unbind INPUT")?
+    say_line("  bloodrgb macro-bindings")?
+    say_line("  bloodrgb macro-daemon [TICKS] [INTERVAL_MS] [INPUTS_DIR]  (TICKS 0 = run until Ctrl+C)")?
+    say_line("  bloodrgb macro-event TYPE NAME [INPUTS_DIR]")?
+    say_line("  bloodrgb macro-event-json TYPE NAME")?
+    say_line("  bloodrgb macro-key KEYNAME [INPUTS_DIR]")?
+    say_line("  bloodrgb macro-keys KEYS [INPUTS_DIR]")?
+    say_line("  bloodrgb macro-pressed")?
+    say_line("  bloodrgb macro-title")?
+    say_line("  bloodrgb macro-mouse BUTTON RELEASED [INPUTS_DIR]")?
+    say_line("  bloodrgb macro-lcd-button CONTROL DEVICE PRESSED SCREEN [INPUTS_DIR]")?
+    say_line("  bloodrgb macro-lcd-dial CONTROL DEVICE TICKS INDEX [INPUTS_DIR]")?
+    say_line("  bloodrgb audio-probe")?
+    say_line("  bloodrgb audio-watch [TICKS] [INTERVAL_MS] [INPUTS_DIR]")?
+    say_line("  bloodrgb power-probe")?
+    say_line("  bloodrgb power-watch [TICKS] [INTERVAL_MS] [INPUTS_DIR]")?
+    say_line("  bloodrgb input-state")?
+    say_line("  bloodrgb input-poll")?
+    say_line("  bloodrgb ui [--dir DIR]...")?
+    say_line("  bloodrgb run --plugin NAME [--effect SPEC] [--frames N] [--fps N] [--dir DIR]... [--sim] [--kill-conflicts] [--address N]")?
+}
+
+fn join_u32(xs: Vec<u32>) -> str {
+    let s: str = ""
+    for x in xs {
+        if !s.is_empty() { s.push(",") }
+        std.text.push_u64(mut s, x.to_u64())
+    }
+    s
+}
+
+fn push_dirs(args: Vec<str>, mut dirs: Vec<str>) {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        if a == "--dir" || a == "-d" {
+            let v = args.get_cloned(i + 1) ?? ""
+            if !v.is_empty() { dirs.push(v) }
+            i += 2
+        } else if a.starts_with("--") {
+            i += 1
+        } else {
+            dirs.push(a)
+            i += 1
+        }
+    }
+}
+
+fn effect_display_name(spec: str) -> str {
+    let e = parse_effect(spec)
+    match e.kind {
+        .Solid => "Solid Color",
+        .Rainbow => "Rainbow",
+        .Wave => "Side To Side",
+        .Breathing => "Breathing",
+        .Gradient => "Neon Shift",
+        .Ambience => "Screen Ambience",
+        .Audio => "Audio Reactive",
+    }
+}
+
+fn macro_event_json_for(kind: str, name: str) -> str needs { Macro } {
+    if kind == "effect" {
+        effect_changed_json(effect_display_name(name))
+    } else if kind == "effect-name" {
+        effect_changed_json(name)
+    } else if kind == "layout" {
+        layout_changed_json(name)
+    } else if kind == "lcd" {
+        lcd_profile_changed_json(name)
+    } else if kind == "audio-on" {
+        audio_capture_json(true)
+    } else if kind == "audio-off" {
+        audio_capture_json(false)
+    } else if kind == "app-start" {
+        process_started_json(name)
+    } else if kind == "app-end" {
+        process_ended_json(name)
+    } else if kind == "foreground" {
+        foreground_app_changed_json(name, window_title())
+    } else if kind == "idle-seconds" {
+        system_idle_time_json((std.num.parse_u64(name) ?? 0u64).to_i64())
+    } else if kind == "lock" {
+        session_lock_json(true)
+    } else if kind == "unlock" {
+        session_lock_json(false)
+    } else if kind == "logoff" {
+        system_logoff_json()
+    } else if kind == "resume" {
+        system_resume_json()
+    } else if kind == "sleep" {
+        system_sleep_json()
+    } else {
+        ""
+    }
+}
+
+fn fire_effect_event(effect_name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Macro } fails { std.sys.IoError } {
+    let b = load_bindings_at(bindings_path())
+    if binding_count(b) == 0u64 { return }
+    let st = ActionState {}
+    let routes = fire_application_event(b, "Macroscripts/Inputs", effect_changed_json(effect_name.clone()), mut st)
+    if routes.len() > 0u64 {
+        say_line("macro event effect: ${routes.len()} routes effect=${st.effect}")?
+        let cfg_path = std.path.join(config_dir(), "settings.json")
+        let _ = persist_effect_if_changed(cfg_path, st, effect_name)
+    }
+}
+
+fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker, Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, WinRtLights, Mdns, NvBus } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        print_usage()?
+        return
+    }
+    let cmd = args.get_cloned(0) ?? ""
+    if cmd == "version" {
+        say_line("bloodrgb 0.1.0 (Blood, SignalRGB plugin compatible)")?
+    } else if cmd == "devices" {
+        let devs = list_devices()
+        say_line("HID devices: ${devs.len()}")?
+        for d in devs {
+            say_line("  ${d.vendor_id}:${d.product_id} iface=${d.interface} usage_page=${d.usage_page} usage=${d.usage} ${d.product}")?
+        }
+    } else if cmd == "tray" {
+        let secs = std.num.parse_u64(args.get_cloned(1) ?? "") ?? 3u64
+        if tray_start() {
+            say_line("tray: started")?
+            let _ = tray_set_tip("bloodrgb")
+        } else {
+            say_line("tray: could not start")?
+        }
+        let waited: u64 = 0
+        while waited < secs {
+            let ev = tray_poll_event()
+            if ev == TRAY_EVENT_SHOW { say_line("tray event: show")? }
+            else if ev == TRAY_EVENT_EXIT { say_line("tray event: exit")? }
+            std.time.sleep(std.time.millis(100i64))
+            waited += 1u64
+        }
+        tray_stop()
+        say_line("tray: stopped")?
+    } else if cmd == "html-effect" {
+        let file = args.get_cloned(1) ?? ""
+        if file.is_empty() {
+            print_usage()?
+            return
+        }
+        let txt = std.sys.Fs.read_text(file) ?? ""
+        let eff = parse_html_effect(txt)
+        say_line("title: ${eff.title}")?
+        say_line("publisher: ${eff.publisher}")?
+        say_line("canvas: ${eff.width}x${eff.height} props: ${eff.props.len()}")?
+        for p in eff.props {
+            say_line("  ${p.property} (${p.kind}) default=${p.default}")?
+        }
+        let h = html_effect_open(eff)
+        if h == 0 {
+            say_line("html effect: could not open")?
+        } else {
+            let c = html_effect_frame(h, 64, 36)
+            let lit: u64 = 0
+            let i: u64 = 0
+            while i < c.rgb.len() {
+                if c.rgb[i] > 0u8 { lit += 1u64 }
+                i += 1u64
+            }
+            say_line("frame 64x36: ${lit} non-black bytes")?
+            let err = html_effect_error(h)
+            if !err.is_empty() { say_line("error: ${err}")? }
+            HtmlFx.free(h)
+        }
+    } else if cmd == "service-discover" {
+        let p = args.get_cloned(1) ?? ""
+        let ip = args.get_cloned(2) ?? ""
+        if p.is_empty() {
+            print_usage()?
+            return
+        }
+        let cs = if ip.is_empty() { discover_network_mdns(p, 600i32) } else { discover_service_controllers(p, ip) }
+        say_line("controllers: ${cs.len()}")?
+        for c in cs {
+            say_line("  ${c.id} ${c.name} ip=${c.ip} port=${c.port} udp=${c.streaming_port} mac=${c.mac} leds=${c.deviceledcount} arch=${c.arch}")?
+        }
+    } else if cmd == "service-run" {
+        let p = args.get_cloned(1) ?? ""
+        let ctrl = args.get_cloned(2) ?? ""
+        if p.is_empty() || ctrl.is_empty() {
+            print_usage()?
+            return
+        }
+        let effect_spec: str = "solid:#ff0000"
+        let frames_n: u32 = 1u32
+        let fps_n: u32 = 1000u32
+        let ai: u64 = 3u64
+        while ai < args.len() {
+            let a = args.get_cloned(ai) ?? ""
+            if a == "--effect" {
+                effect_spec = args.get_cloned(ai + 1u64) ?? effect_spec
+                ai += 2u64
+            } else if a == "--frames" {
+                frames_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 1u64).to_u32()
+                ai += 2u64
+            } else if a == "--fps" {
+                fps_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 1000u64).to_u32()
+                ai += 2u64
+            } else {
+                ai += 1u64
+            }
+        }
+        let (sends, frames) = run_network_plugin(p, ctrl, parse_effect(effect_spec), frames_n, fps_n)
+        say_line("udp sends=${sends} frames=${frames}")?
+    } else if cmd == "dl-devices" {
+        let devs = wdl_devices()
+        say_line("lamp arrays: ${devs.len()}")?
+        for d in devs {
+            say_line("  ${d.id} | ${d.name} | leds=${d.led_count} kind=${d.kind} enabled=${d.enabled}")?
+        }
+    } else if cmd == "dl-run" {
+        let effect_spec: str = "solid:#ff0000"
+        let frames_n: u64 = 1u64
+        let ai: u64 = 1u64
+        while ai < args.len() {
+            let a = args.get_cloned(ai) ?? ""
+            if a == "--effect" {
+                effect_spec = args.get_cloned(ai + 1u64) ?? effect_spec
+                ai += 2u64
+            } else if a == "--frames" {
+                frames_n = std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 1u64
+                ai += 2u64
+            } else {
+                ai += 1u64
+            }
+        }
+        let devs = wdl_devices()
+        let e = parse_effect(effect_spec)
+        let fi: u64 = 0u64
+        let wrote: u64 = 0u64
+        while fi < frames_n {
+            for d in devs {
+                let n: i32 = if d.led_count > 1024u32 { 1024i32 } else if d.led_count > 0u32 { d.led_count.to_i32() } else { 1i32 }
+                let canvas = make_canvas(e, n, 1, fi.to_u32())
+                let rc = wdl_set_canvas(d.id.clone(), canvas)
+                if rc < 0i32 {
+                    say_line("  ${d.name}: write failed rc=${rc}")?
+                } else {
+                    wrote += 1u64
+                }
+            }
+            fi += 1u64
+        }
+        say_line("dl: wrote ${wrote} lamp-array frame(s) over ${devs.len()} device(s), effect=${effect_spec}")?
+    } else if cmd == "dl-set" {
+        let id = args.get_cloned(1) ?? ""
+        if id.is_empty() {
+            print_usage()?
+            return
+        }
+        let r = ((std.num.parse_u64(args.get_cloned(2) ?? "0") ?? 0u64) % 256u64).to_u8()
+        let g = ((std.num.parse_u64(args.get_cloned(3) ?? "0") ?? 0u64) % 256u64).to_u8()
+        let b = ((std.num.parse_u64(args.get_cloned(4) ?? "0") ?? 0u64) % 256u64).to_u8()
+        let rc = wdl_set_color(id, r, g, b)
+        say_line("dl-set rc=${rc}")?
+    } else if cmd == "dl-enable" {
+        let id = args.get_cloned(1) ?? ""
+        if id.is_empty() {
+            print_usage()?
+            return
+        }
+        let en = (std.num.parse_u64(args.get_cloned(2) ?? "1") ?? 1u64) != 0u64
+        let ok = wdl_set_enabled(id, en)
+        say_line("dl-enable ok=${ok}")?
+    } else if cmd == "mdns-browse" {
+        let service = args.get_cloned(1) ?? ""
+        if service.is_empty() {
+            print_usage()?
+            return
+        }
+        let timeout_ms: i32 = (std.num.parse_u64(args.get_cloned(2) ?? "200") ?? 200u64).to_i32()
+        let res = mdns_browse(service, timeout_ms)
+        say_line("mdns: records=${res.records.len()} services=${res.services.len()}")?
+        for s in res.services {
+            say_line("  ${s.instance} service=${s.service} host=${s.host} port=${s.port} ip=${s.ip} txt=${s.txt.len()}")?
+        }
+    } else if cmd == "nvbus-devices" {
+        let gpus = nvbus_gpus()
+        say_line("nvidia gpus: ${gpus.len()}")?
+        for g in gpus {
+            say_line("  [${g.index}] ${g.name} vendor=${g.vendor_id} device=${g.device_id} sub=${g.sub_vendor_id}:${g.sub_device_id} bus=${g.bus_id}")?
+        }
+        let st = nvbus_selftest()
+        say_line("selftest: available=${st.available} init=${st.init_status} gpuCount=${st.gpu_count} i2cRead=${st.i2c_read_status} i2cDdc=${st.i2c_read_ddc_status}")?
+    } else if cmd == "usb-devices" {
+        let us = usb_list()
+        say_line("usb devices: ${us.len()}")?
+        for u in us {
+            say_line("  ${u.vendor_id}:${u.product_id} winusb=${u.winusb} ${u.product} | ${u.path}")?
+        }
+    } else if cmd == "plugins" {
+        let dirs: Vec<str> = []
+        push_dirs(args, mut dirs)
+        if dirs.len() == 0 { dirs.push("plugins") }
+        let entries: Vec<PluginEntry> = []
+        let cache_path = std.path.join(config_dir(), "plugins.cache.json")
+        load_plugins_cached(dirs, cache_path, mut entries)
+        say_line("plugins: ${entries.len()}")?
+        for e in entries {
+            let kind: str = if e.native { "native" } else { "js" }
+            let smbus_tag: str = if is_gpu_plugin(e.info.clone()) { " gpu-smbus" } else if is_smbus_plugin(e.info.clone()) { " smbus" } else { "" }
+            say_line("  [$kind] ${e.info.name} vids=${e.info.vendor_ids.len()} pids=${e.info.product_ids.len()} leds=${e.info.led_names.len()} params=${e.info.param_count} io=${e.info.io_type}${smbus_tag} | ${e.path}")?
+        }
+    } else if cmd == "scan" {
+        let dirs: Vec<str> = []
+        push_dirs(args, mut dirs)
+        if dirs.len() == 0 { dirs.push("plugins") }
+        let entries: Vec<PluginEntry> = []
+        let cache_path = std.path.join(config_dir(), "plugins.cache.json")
+        load_plugins_cached(dirs, cache_path, mut entries)
+        let devs = list_devices()
+        let matches: u64 = 0
+        let smbus_avail = bus_available()
+        let smbus_plugins: u64 = 0
+        for e in entries {
+            for d in devs {
+                if info_matches_device(e.info.clone(), d) {
+                    matches += 1
+                    say_line("  match: ${e.info.name} <-> ${d.product} (${d.vendor_id}:${d.product_id})")?
+                }
+            }
+            if is_smbus_plugin(e.info.clone()) {
+                smbus_plugins += 1
+                if is_gpu_plugin(e.info.clone()) {
+                    if nvbus_available() {
+                        let bindings = plugin_scan_gpu_bindings(e.path.clone())
+                        for b in bindings {
+                            matches += 1
+                            say_line("  match: ${e.info.name} <-> GPU${b.gpu} ${smbus_addr_hex(b.address)}")?
+                        }
+                    }
+                } else if smbus_avail {
+                    let addrs = plugin_scan_addresses(e.path.clone())
+                    for a in addrs {
+                        matches += 1
+                        say_line("  match: ${e.info.name} <-> SMBus ${smbus_addr_hex(a)}")?
+                    }
+                }
+            }
+        }
+        if smbus_plugins > 0u64 && !smbus_avail {
+            say_line("smbus: unavailable (PawnIO)")?
+        }
+        say_line("devices=${devs.len()} plugins=${entries.len()} matches=${matches}")?
+    } else if cmd == "smbus-scan" {
+        let dirs: Vec<str> = []
+        push_dirs(args, mut dirs)
+        if dirs.len() == 0 { dirs.push("plugins") }
+        let entries: Vec<PluginEntry> = []
+        let cache_path = std.path.join(config_dir(), "plugins.cache.json")
+        load_plugins_cached(dirs, cache_path, mut entries)
+        let avail = bus_available()
+        let smbus_n: u64 = 0
+        let addr_n: u64 = 0
+        say_line("smbus: ${smbus_identity_label()}")?
+        for e in entries {
+            if is_smbus_plugin(e.info.clone()) && !is_gpu_plugin(e.info.clone()) {
+                smbus_n += 1
+                let addrs = if avail { plugin_scan_addresses(e.path.clone()) } else { [] }
+                if addrs.len() == 0 {
+                    say_line("  ${e.info.name}: none")?
+                } else {
+                    addr_n += addrs.len()
+                    say_line("  ${e.info.name}: ${smbus_addrs_csv(addrs)}")?
+                }
+            }
+        }
+        if smbus_n > 0u64 && !avail {
+            say_line("smbus: unavailable (PawnIO)")?
+        }
+        say_line("smbus plugins=${smbus_n} addresses=${addr_n}")?
+    } else if cmd == "smbus-run" {
+        let p = args.get_cloned(1) ?? ""
+        let a_txt = args.get_cloned(2) ?? ""
+        let effect_spec: str = "rainbow"
+        let frames: u32 = 30u32
+        let fps: u32 = 30u32
+        let sim = false
+        let i: u64 = 3
+        while i < args.len() {
+            let a = args.get_cloned(i) ?? ""
+            if a == "--effect" || a == "-e" {
+                effect_spec = args.get_cloned(i + 1) ?? ""
+                i += 2
+            } else if a == "--frames" {
+                frames = (std.num.parse_u64(args.get_cloned(i + 1) ?? "") ?? 30u64).to_u32()
+                i += 2
+            } else if a == "--fps" {
+                fps = (std.num.parse_u64(args.get_cloned(i + 1) ?? "") ?? 30u64).to_u32()
+                i += 2
+            } else if a == "--sim" {
+                sim = true
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        if p.is_empty() || a_txt.is_empty() {
+            print_usage()?
+            return
+        }
+        let addr = parse_smbus_address(a_txt)
+        if addr < 0 {
+            say_line("invalid SMBus address: ${a_txt}")?
+            return
+        }
+        if !sim && !bus_available() {
+            say_line("smbus unavailable: PawnIO not installed/modules missing (use --sim to render without hardware)")?
+            return
+        }
+        let effect = parse_effect(effect_spec)
+        let rendered = run_js_smbus(p, addr, effect, frames, fps, sim)
+        say_line("smbus-run: ${p} address=${smbus_addr_hex(addr)} effect=${effect_spec} frames=${rendered} sim=${sim}")?
+    } else if cmd == "gpu-bus-scan" {
+        let dirs: Vec<str> = []
+        push_dirs(args, mut dirs)
+        if dirs.len() == 0 { dirs.push("plugins") }
+        let entries: Vec<PluginEntry> = []
+        let cache_path = std.path.join(config_dir(), "plugins.cache.json")
+        load_plugins_cached(dirs, cache_path, mut entries)
+        let avail = nvbus_available()
+        let gpus = nvbus_gpus()
+        say_line("nvidia: available=${avail} gpus=${gpus.len()}")?
+        for g in gpus {
+            say_line("  [${g.index}] ${g.name} vendor=${g.vendor_id} device=${g.device_id} sub=${g.sub_vendor_id}:${g.sub_device_id} bus=${g.bus_id}")?
+        }
+        let gpu_n: u64 = 0
+        let addr_n: u64 = 0
+        for e in entries {
+            if is_gpu_plugin(e.info.clone()) {
+                gpu_n += 1
+                let bindings = if avail { plugin_scan_gpu_bindings(e.path.clone()) } else { [] }
+                if bindings.len() == 0 {
+                    say_line("  ${e.info.name}: none")?
+                } else {
+                    for b in bindings {
+                        addr_n += 1
+                        say_line("  ${e.info.name}: gpu=${b.gpu} ${smbus_addr_hex(b.address)}")?
+                    }
+                }
+            }
+        }
+        if gpu_n > 0u64 && !avail {
+            say_line("gpu: unavailable (NVAPI)")?
+        }
+        say_line("gpu plugins=${gpu_n} bindings=${addr_n}")?
+    } else if cmd == "gpu-bus-run" {
+        let p = args.get_cloned(1) ?? ""
+        let gpu_txt = args.get_cloned(2) ?? ""
+        let a_txt = args.get_cloned(3) ?? ""
+        let effect_spec: str = "rainbow"
+        let frames: u32 = 30u32
+        let fps: u32 = 30u32
+        let sim = false
+        let i: u64 = 4
+        while i < args.len() {
+            let a = args.get_cloned(i) ?? ""
+            if a == "--effect" || a == "-e" {
+                effect_spec = args.get_cloned(i + 1) ?? ""
+                i += 2
+            } else if a == "--frames" {
+                frames = (std.num.parse_u64(args.get_cloned(i + 1) ?? "") ?? 30u64).to_u32()
+                i += 2
+            } else if a == "--fps" {
+                fps = (std.num.parse_u64(args.get_cloned(i + 1) ?? "") ?? 30u64).to_u32()
+                i += 2
+            } else if a == "--sim" {
+                sim = true
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        if p.is_empty() || gpu_txt.is_empty() || a_txt.is_empty() {
+            print_usage()?
+            return
+        }
+        let gpu = (std.num.parse_u64(gpu_txt) ?? 999u64).to_i32()
+        let addr = parse_smbus_address(a_txt)
+        if gpu < 0 || gpu >= 64 || addr < 0 {
+            say_line("invalid gpu/address: ${gpu_txt} ${a_txt}")?
+            return
+        }
+        if !sim && !nvbus_available() {
+            say_line("nvidia unavailable: NVAPI not available (use --sim to render without hardware)")?
+            return
+        }
+        let effect = parse_effect(effect_spec)
+        let rendered = run_js_gpubus(p, gpu, addr, effect, frames, fps, sim)
+        say_line("gpu-bus-run: ${p} gpu=${gpu} address=${smbus_addr_hex(addr)} effect=${effect_spec} frames=${rendered} sim=${sim}")?
+    } else if cmd == "sysinfo" {
+        if sys_info() is .Some(si) {
+            say_line("os: ${si.os_version}")?
+            say_line("host: ${si.computer_name} user: ${si.user_name}")?
+            say_line("cpu: ${si.cpu_name}")?
+            say_line("ram_mb: ${si.ram_mb}")?
+        } else {
+            say_line("sysinfo unavailable")?
+        }
+    } else if cmd == "sensors" {
+        let names = gpu_names()
+        say_line("gpus: ${names.len()}")?
+        for n in names {
+            say_line("  $n")?
+        }
+        let temps = temperatures()
+        say_line("temperatures: ${temps.len()}")?
+        for t in temps {
+            say_line("  ${t.name}: ${t.celsius} C")?
+        }
+        let fans = fan_rpms()
+        say_line("fans: ${fans.len()}")?
+        for f in fans {
+            say_line("  ${f.name}: ${f.rpm} rpm")?
+        }
+        match motherboard() {
+            .Some(m) => say_line("motherboard: ${m.manufacturer} ${m.product}")?,
+            .None => say_line("motherboard: unknown")?,
+        }
+    } else if cmd == "sysinfo-json" {
+        say_line(sys_report_json())?
+    } else if cmd == "components" {
+        let dir = args.get_cloned(1) ?? ""
+        let cdir = if dir.is_empty() { "Components" } else { dir }
+        let comps = load_components(cdir)
+        say_line("components: ${comps.len()}")?
+        for c in comps {
+            say_line("  ${c.def.product_name} (${c.def.kind}) leds=${c.def.led_count}")?
+        }
+    } else if cmd == "run-all" {
+        let dirs: Vec<str> = []
+        let effect_spec: str = "rainbow"
+        let frames: u32 = 30u32
+        let fps: u32 = 30u32
+        let sim = false
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args.get_cloned(i) ?? ""
+            if a == "--effect" || a == "-e" {
+                effect_spec = args.get_cloned(i + 1) ?? ""
+                i += 2
+            } else if a == "--frames" {
+                let v = args.get_cloned(i + 1) ?? ""
+                frames = (std.num.parse_u64(v) ?? 30u64).to_u32()
+                i += 2
+            } else if a == "--fps" {
+                let v = args.get_cloned(i + 1) ?? ""
+                fps = (std.num.parse_u64(v) ?? 30u64).to_u32()
+                i += 2
+            } else if a == "--dir" || a == "-d" {
+                let v = args.get_cloned(i + 1) ?? ""
+                if !v.is_empty() { dirs.push(v) }
+                i += 2
+            } else if a == "--sim" {
+                sim = true
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        if dirs.len() == 0 { dirs.push("plugins") }
+        let cfg_path = std.path.join(config_dir(), "settings.json")
+        let settings = load_settings_at(cfg_path)
+        let entries: Vec<PluginEntry> = []
+        let cache_path = std.path.join(config_dir(), "plugins.cache.json")
+        load_plugins_cached(dirs, cache_path, mut entries)
+        let effect = parse_effect(effect_spec)
+        let js_bindings: Vec<DeviceBinding> = []
+        let native_bindings: Vec<DeviceBinding> = []
+        let smbus_entries: Vec<PluginEntry> = []
+        let gpu_entries: Vec<PluginEntry> = []
+        if sim {
+            for e in entries {
+                if is_gpu_plugin(e.info.clone()) {
+                    gpu_entries.push(PluginEntry { path: e.path.clone(), info: e.info.clone(), native: e.native })
+                } else if is_smbus_plugin(e.info.clone()) {
+                    smbus_entries.push(PluginEntry { path: e.path.clone(), info: e.info.clone(), native: e.native })
+                } else {
+                    let b = DeviceBinding { path: e.path.clone(), info: e.info.clone(), native: e.native }
+                    if e.native { native_bindings.push(b) } else { js_bindings.push(b) }
+                }
+            }
+        } else {
+            let devs = list_devices()
+            for e in entries {
+                if is_gpu_plugin(e.info.clone()) {
+                    gpu_entries.push(PluginEntry { path: e.path.clone(), info: e.info.clone(), native: e.native })
+                } else if is_smbus_plugin(e.info.clone()) {
+                    smbus_entries.push(PluginEntry { path: e.path.clone(), info: e.info.clone(), native: e.native })
+                } else {
+                    for d in devs {
+                        if info_matches_device(e.info.clone(), d) {
+                            let b = DeviceBinding {
+                                path: e.path.clone(),
+                                info: e.info.clone(),
+                                native: e.native,
+                                dev_path: d.path.clone(),
+                                vid: d.vendor_id.to_i32(),
+                                pid: d.product_id.to_i32(),
+                                dev_iface: d.interface,
+                                dev_usage: d.usage.to_i32(),
+                                dev_usage_page: d.usage_page.to_i32(),
+                            }
+                            if e.native { native_bindings.push(b) } else { js_bindings.push(b) }
+                        }
+                    }
+                }
+            }
+        }
+        let js_n = js_bindings.len()
+        let native_n = native_bindings.len()
+        let js_writes = run_multi_js(js_bindings, effect, frames, fps, sim, settings.layout)
+        let native_rendered = run_multi_native(native_bindings, effect, frames, fps, settings.layout)
+        let smbus_n = smbus_entries.len()
+        let smbus_avail = bus_available()
+        let smbus_bindings: u64 = 0
+        let smbus_rendered: u64 = 0
+        let smbus_skipped: u64 = 0
+        for e in smbus_entries {
+            if !e.native {
+                let addrs = if smbus_avail { plugin_scan_addresses(e.path.clone()) } else { [] }
+                if sim {
+                    let a: i32 = if addrs.len() > 0 { addrs[0] } else { 0 }
+                    smbus_bindings += 1
+                    smbus_rendered += run_js_smbus(e.path.clone(), a, effect, frames, fps, true)
+                } else if smbus_avail && addrs.len() > 0 {
+                    for a in addrs {
+                        smbus_bindings += 1
+                        smbus_rendered += run_js_smbus(e.path.clone(), a, effect, frames, fps, false)
+                    }
+                } else {
+                    smbus_skipped += 1
+                }
+            }
+        }
+        if smbus_n > 0u64 && !smbus_avail && !sim {
+            say_line("smbus: unavailable (PawnIO)")?
+        } else if smbus_skipped > 0u64 && !sim {
+            say_line("smbus: skipped ${smbus_skipped} plugin(s) (no device address)")?
+        }
+        let gpu_n = gpu_entries.len()
+        let gpu_avail = nvbus_available()
+        let gpu_bindings: u64 = 0
+        let gpu_rendered: u64 = 0
+        let gpu_skipped: u64 = 0
+        for e in gpu_entries {
+            if !e.native {
+                let bindings = if gpu_avail { plugin_scan_gpu_bindings(e.path.clone()) } else { [] }
+                if sim {
+                    let b: GpuBusBinding = if bindings.len() > 0 { bindings[0] } else { GpuBusBinding { gpu: 0, address: 0 } }
+                    gpu_bindings += 1
+                    gpu_rendered += run_js_gpubus(e.path.clone(), b.gpu, b.address, effect, frames, fps, true)
+                } else if gpu_avail && bindings.len() > 0 {
+                    for b in bindings {
+                        gpu_bindings += 1
+                        gpu_rendered += run_js_gpubus(e.path.clone(), b.gpu, b.address, effect, frames, fps, false)
+                    }
+                } else {
+                    gpu_skipped += 1
+                }
+            }
+        }
+        if gpu_n > 0u64 && !gpu_avail && !sim {
+            say_line("gpu: unavailable (NVAPI)")?
+        } else if gpu_skipped > 0u64 && !sim {
+            say_line("gpu: skipped ${gpu_skipped} plugin(s) (no device address)")?
+        }
+        say_line("run-all: js bindings=${js_n} writes=${js_writes} native bindings=${native_n} rendered=${native_rendered} smbus bindings=${smbus_bindings} rendered=${smbus_rendered} gpu bindings=${gpu_bindings} rendered=${gpu_rendered}")?
+    } else if cmd == "presets" {
+        let sub = args.get_cloned(1) ?? ""
+        let ppath = std.path.join(config_dir(), "presets.json")
+        let store = load_presets_at(ppath)
+        if sub.is_empty() || sub == "list" {
+            say_line("presets: ${preset_count(store)}")?
+            for p in store.presets {
+                say_line("  ${p.name} = ${p.effect}")?
+            }
+        } else if sub == "save" {
+            let name = args.get_cloned(2) ?? ""
+            let spec = args.get_cloned(3) ?? ""
+            if name.is_empty() || spec.is_empty() {
+                print_usage()?
+                return
+            }
+            upsert_preset(mut store, name.clone(), spec.clone())
+            save_presets_at(ppath, store)
+            say_line("saved preset ${name} = ${spec}")?
+        } else if sub == "apply" {
+            let name = args.get_cloned(2) ?? ""
+            if name.is_empty() {
+                print_usage()?
+                return
+            }
+            match find_preset(store, name.clone()) {
+                .Some(eff) => {
+                    let cfg_path = std.path.join(config_dir(), "settings.json")
+                    let settings = load_settings_at(cfg_path)
+                    settings.effect = eff.clone()
+                    save_settings_at(cfg_path, settings)
+                    say_line("applied preset ${name}: ${eff}")?
+                    fire_effect_event(effect_display_name(eff.clone()))?
+                }
+                .None => say_line("preset not found: ${name}")?,
+            }
+        } else if sub == "remove" {
+            let name = args.get_cloned(2) ?? ""
+            if name.is_empty() {
+                print_usage()?
+                return
+            }
+            if remove_preset(mut store, name.clone()) {
+                save_presets_at(ppath, store)
+                say_line("removed preset ${name}")?
+            } else {
+                say_line("preset not found: ${name}")?
+            }
+        } else {
+            print_usage()?
+        }
+    } else if cmd == "lcd-profiles" {
+        let sub = args.get_cloned(1) ?? ""
+        let lp = std.path.join(config_dir(), "lcd_profiles.json")
+        let store = load_lcd_profiles_at(lp)
+        if sub.is_empty() || sub == "list" {
+            say_line("lcd profiles: ${lcd_profile_count(store)} active=${store.active}")?
+            for p in store.profiles {
+                say_line("  ${p.name} face=${p.face} device=${p.device} effect=${p.effect} ${p.orientation} ${p.brightness}%")?
+            }
+        } else if sub == "save" {
+            let name = args.get_cloned(2) ?? ""
+            let face = args.get_cloned(3) ?? ""
+            let device = args.get_cloned(4) ?? ""
+            if name.is_empty() || face.is_empty() {
+                print_usage()?
+                return
+            }
+            upsert_lcd_profile(mut store, LcdProfile { name: name.clone(), face: face.clone(), device: device.clone() })
+            save_lcd_profiles_at(lp, store)
+            say_line("saved lcd profile ${name} face=${face}")?
+        } else if sub == "apply" {
+            let name = args.get_cloned(2) ?? ""
+            if name.is_empty() {
+                print_usage()?
+                return
+            }
+            if set_active_lcd_profile(mut store, name.clone()) {
+                save_lcd_profiles_at(lp, store)
+                say_line("applied lcd profile ${name}")?
+            } else {
+                say_line("lcd profile not found: ${name}")?
+            }
+        } else if sub == "remove" {
+            let name = args.get_cloned(2) ?? ""
+            if name.is_empty() {
+                print_usage()?
+                return
+            }
+            if remove_lcd_profile(mut store, name.clone()) {
+                save_lcd_profiles_at(lp, store)
+                say_line("removed lcd profile ${name}")?
+            } else {
+                say_line("lcd profile not found: ${name}")?
+            }
+        } else {
+            print_usage()?
+        }
+    } else if cmd == "playlist-tick" {
+        let file = args.get_cloned(1) ?? ""
+        if file.is_empty() {
+            print_usage()?
+            return
+        }
+        let secs = std.num.parse_u64(args.get_cloned(2) ?? "") ?? 0u64
+        let txt = std.sys.Fs.read_text(file) ?? ""
+        let pl = std.json.decode<Playlist>(txt) ?? Playlist { name: "", items: [] }
+        if pl.items.len() == 0u64 {
+            say_line("playlist empty or unreadable: ${file}")?
+            return
+        }
+        let st = start_playback(pl, false, 0u64)
+        let _ = advance_playback(pl, mut st, secs)
+        match current_playback(pl, st) {
+            .Some(it) => say_line("playlist: pos=${st.pos} elapsed=${st.elapsed} effect=${it.effect}")?,
+            .None => say_line("playlist: empty")?,
+        }
+    } else if cmd == "playlist-run" {
+        let file = args.get_cloned(1) ?? ""
+        if file.is_empty() {
+            print_usage()?
+            return
+        }
+        let interval_s = std.num.parse_u64(args.get_cloned(2) ?? "") ?? 5u64
+        let steps = std.num.parse_u64(args.get_cloned(3) ?? "") ?? 3u64
+        let txt = std.sys.Fs.read_text(file) ?? ""
+        let pl = std.json.decode<Playlist>(txt) ?? Playlist { name: "", items: [] }
+        if pl.items.len() == 0u64 {
+            say_line("playlist empty or unreadable: ${file}")?
+            return
+        }
+        let st = start_playback(pl, false, 0u64)
+        let cfg_path = std.path.join(config_dir(), "settings.json")
+        let cur_effect: str = ""
+        let k: u64 = 0
+        while k < steps {
+            match current_playback(pl, st) {
+                .Some(it) => {
+                    if it.effect != cur_effect {
+                        let settings = load_settings_at(cfg_path)
+                        settings.effect = it.effect.clone()
+                        save_settings_at(cfg_path, settings)
+                        cur_effect = it.effect.clone()
+                        say_line("playlist step ${k}: effect ${it.effect}")?
+                        fire_effect_event(effect_display_name(it.effect.clone()))?
+                    }
+                }
+                .None => {},
+            }
+            let _ = advance_playback(pl, mut st, interval_s)
+            k += 1u64
+        }
+    } else if cmd == "screens" {
+        say_line("screens: ${screen_count()}")?
+    } else if cmd == "audio" {
+        say_line("audio_level: ${audio_level()}")?
+    } else if cmd == "powerplan" {
+        let plan = power_plan()
+        if plan.is_empty() {
+            say_line("power plan: unknown")?
+        } else if power_saver_active() {
+            say_line("power plan: $plan (power saver active)")?
+        } else {
+            say_line("power plan: $plan")?
+        }
+    } else if cmd == "serial" {
+        let ports = serial_list()
+        say_line("serial ports: ${ports.len()}")?
+        for p in ports {
+            say_line("  $p")?
+        }
+    } else if cmd == "serial-devices" {
+        let ports = serial_list()
+        say_line("serial devices: ${ports.len()}")?
+        for p in ports {
+            match serial_port_info(p.clone()) {
+                .Some(info) => say_line("  ${info.port_name} ${info.vendor_id}:${info.product_id} ${info.product} ${info.manufacturer}")?,
+                .None => say_line("  $p")?,
+            }
+        }
+    } else if cmd == "processes" {
+        let filter = args.get_cloned(1) ?? ""
+        let names = process_names()
+        let count: u64 = 0
+        for n in names {
+            if filter.is_empty() || n.contains(filter) {
+                count += 1
+                say_line("  $n")?
+            }
+        }
+        say_line("processes: ${count}")?
+    } else if cmd == "running" {
+        let name = args.get_cloned(1) ?? ""
+        if name.is_empty() {
+            print_usage()?
+            return
+        }
+        if process_running(name) {
+            say_line("$name: running")?
+        } else {
+            say_line("$name: not running")?
+        }
+    } else if cmd == "bus" {
+        let id = bus_identity()
+        match id {
+            .Some(i) => say_line("smbus: available=${i.available} kind=${i.kind} controller=${i.controller} base=${i.base} vendor=${i.vendor} product=${i.product} subvendor=${i.subvendor} subdevice=${i.subdevice} port=${bus_port()} error=${i.error}")?,
+            .None => say_line("smbus: unavailable (error ${bus_last_error()})")?,
+        }
+    } else if cmd == "bus-read" {
+        let a_txt = args.get_cloned(1) ?? ""
+        if a_txt.is_empty() {
+            print_usage()?
+            return
+        }
+        let addr = (std.num.parse_u64(a_txt) ?? 0u64).to_i32()
+        let reg = (std.num.parse_u64(args.get_cloned(2) ?? "0") ?? 0u64).to_i32()
+        let v = bus_read_byte_value(addr, reg)
+        say_line("bus-read addr=${addr} reg=${reg} -> ${v}")?
+    } else if cmd == "bus-quick" {
+        let a_txt = args.get_cloned(1) ?? ""
+        if a_txt.is_empty() {
+            print_usage()?
+            return
+        }
+        let a32 = (std.num.parse_u64(a_txt) ?? 0u64).to_i32()
+        say_line("bus-quick addr=${a32} -> rc=${bus_write_quick(a32)}")?
+    } else if cmd == "set-effect" {
+        let spec = args.get_cloned(1) ?? ""
+        if spec.is_empty() {
+            print_usage()?
+            return
+        }
+        let cfg_path = std.path.join(config_dir(), "settings.json")
+        let settings = load_settings_at(cfg_path)
+        settings.effect = spec.clone()
+        save_settings_at(cfg_path, settings)
+        say_line("saved effect: $spec")?
+        fire_effect_event(effect_display_name(spec.clone()))?
+    } else if cmd == "macros" {
+        let root = args.get_cloned(1) ?? ""
+        if root.is_empty() { root = "Macroscripts" }
+        let action_dir = std.path.join(root, "Actions")
+        let input_dir = std.path.join(root, "Inputs")
+        let actions = list_actions(action_dir)
+        let inputs = list_inputs(input_dir)
+        say_line("actions: ${actions.len()} inputs: ${inputs.len()}")?
+        for a in actions {
+            say_line("  [action] ${a.name} | ${a.description} | ${a.file}")?
+        }
+        for i in inputs {
+            say_line("  [input] ${i.name} | ${i.description} | ${i.file}")?
+        }
+    } else if cmd == "macro-run" {
+        let file = args.get_cloned(1) ?? ""
+        if file.is_empty() {
+            print_usage()?
+            return
+        }
+        let urls = execute_action(file)
+        say_line("urls: ${urls.len()}")?
+        for u in urls {
+            let route = parse_action_url(u)
+            say_line("  $u -> ${std.text.show(route)}")?
+        }
+    } else if cmd == "input-state" {
+        say_line("foreground: ${foreground_process()}")?
+        say_line("idle_ms: ${idle_ms()}")?
+    } else if cmd == "input-poll" {
+        let st = prime_input_state()
+        let evs = input_step(mut st, DEFAULT_IDLE_THRESHOLD_MS)
+        say_line("events: ${evs.len()}")?
+        for ev in evs {
+            say_line("  ${std.text.show(ev)}")?
+        }
+    } else if cmd == "macro-apply" {
+        let file = args.get_cloned(1) ?? ""
+        if file.is_empty() {
+            print_usage()?
+            return
+        }
+        let st = ActionState {}
+        let routes = run_macro_action(file, mut st)
+        say_line("routes: ${routes.len()} effect=${st.effect} brightness=${st.brightness} paused=${st.paused} playlist=${st.playlist}")?
+        for r in routes {
+            say_line("  ${std.text.show(r)}")?
+        }
+    } else if cmd == "macro-bind" {
+        let input = args.get_cloned(1) ?? ""
+        let action = args.get_cloned(2) ?? ""
+        let opts_txt = args.get_cloned(3) ?? ""
+        if input.is_empty() || action.is_empty() {
+            print_usage()?
+            return
+        }
+        let bp = bindings_path()
+        let b = load_bindings_at(bp)
+        if opts_txt.is_empty() {
+            upsert_binding(mut b, input.clone(), action.clone())
+        } else {
+            upsert_binding_opts(mut b, input.clone(), action.clone(), opts_txt.clone())
+        }
+        save_bindings_at(bp, b)
+        say_line("binding saved: ${input} -> ${action} (${binding_count(b)} bindings)")?
+    } else if cmd == "macro-unbind" {
+        let input = args.get_cloned(1) ?? ""
+        if input.is_empty() {
+            print_usage()?
+            return
+        }
+        let bp = bindings_path()
+        let b = load_bindings_at(bp)
+        if remove_binding(mut b, input.clone()) {
+            save_bindings_at(bp, b)
+            say_line("binding removed: ${input}")?
+        } else {
+            say_line("no binding for ${input}")?
+        }
+    } else if cmd == "macro-bindings" {
+        let b = load_bindings_at(bindings_path())
+        say_line("bindings: ${binding_count(b)}")?
+        for x in b.bindings {
+            if x.options.is_empty() {
+                say_line("  ${x.input} -> ${x.action} enabled=${x.enabled}")?
+            } else {
+                say_line("  ${x.input} -> ${x.action} enabled=${x.enabled} opts=${x.options}")?
+            }
+        }
+    } else if cmd == "macro-daemon" {
+        let ticks = std.num.parse_u64(args.get_cloned(1) ?? "") ?? 1u64
+        let iv: i32 = 100i32
+        let iv_txt = args.get_cloned(2) ?? ""
+        if !iv_txt.is_empty() {
+            iv = (std.num.parse_u64(iv_txt) ?? 100u64).to_i32()
+        }
+        let inputs_arg = args.get_cloned(3) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let sp = std.path.join(config_dir(), "settings.json")
+        let d = run_daemon(ticks, iv, bindings_path(), idir, sp)
+        say_line("macro daemon: ticks=${d.ticks} events=${d.events_seen} actions=${d.actions_run} effect=${d.action.effect}")?
+    } else if cmd == "macro-event" {
+        let kind = args.get_cloned(1) ?? ""
+        let name = args.get_cloned(2) ?? ""
+        let inputs_arg = args.get_cloned(3) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let ev_json = macro_event_json_for(kind.clone(), name.clone())
+        if ev_json.is_empty() {
+            say_line("unknown macro event type: ${kind}")?
+            return
+        }
+        let b = load_bindings_at(bindings_path())
+        let st = ActionState {}
+        let routes = fire_application_event(b, idir, ev_json, mut st)
+        say_line("macro event ${kind}: routes=${routes.len()} effect=${st.effect}")?
+        for r in routes {
+            say_line("  ${std.text.show(r)}")?
+        }
+        if routes.len() > 0u64 {
+            let cfg_path = std.path.join(config_dir(), "settings.json")
+            let _ = persist_effect_if_changed(cfg_path, st, "")
+        }
+    } else if cmd == "macro-event-json" {
+        let kind = args.get_cloned(1) ?? ""
+        let name = args.get_cloned(2) ?? ""
+        let ev_json = macro_event_json_for(kind.clone(), name.clone())
+        if ev_json.is_empty() {
+            say_line("unknown macro event type: ${kind}")?
+        } else {
+            say_line(ev_json)?
+        }
+    } else if cmd == "macro-key" {
+        let keyname = args.get_cloned(1) ?? ""
+        if keyname.is_empty() {
+            print_usage()?
+            return
+        }
+        let inputs_arg = args.get_cloned(2) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let kev = KeyEvent { key: keyname.clone(), vk: vk_for_key_name(keyname.clone()) ?? 0i32, shift: false, released: false }
+        let evs: Vec<KeyEvent> = []
+        evs.push(kev)
+        let b = load_bindings_at(bindings_path())
+        let st = ActionState {}
+        let routes = fire_key_events(b, idir, evs, mut st)
+        say_line("macro key ${keyname}: routes=${routes.len()} effect=${st.effect}")?
+        for r in routes {
+            say_line("  ${std.text.show(r)}")?
+        }
+    } else if cmd == "macro-keys" {
+        let seq = args.get_cloned(1) ?? ""
+        if seq.is_empty() {
+            print_usage()?
+            return
+        }
+        let inputs_arg = args.get_cloned(2) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let evs: Vec<KeyEvent> = []
+        let i: u64 = 0
+        while i < seq.len() {
+            let ch: str = seq[i..i + 1u64].clone()
+            evs.push(KeyEvent { key: ch.clone(), vk: vk_for_key_name(ch.clone()) ?? 0i32, shift: false, released: false })
+            i += 1u64
+        }
+        let b = load_bindings_at(bindings_path())
+        let st = ActionState {}
+        let routes = fire_key_events(b, idir, evs, mut st)
+        say_line("macro keys ${seq}: routes=${routes.len()} effect=${st.effect}")?
+        for r in routes {
+            say_line("  ${std.text.show(r)}")?
+        }
+    } else if cmd == "macro-pressed" {
+        let ks = pressed_keys()
+        say_line("pressed: ${ks.len()}")?
+        for v in ks {
+            say_line("  ${v} ${vk_key_name(v, false)}")?
+        }
+    } else if cmd == "macro-title" {
+        say_line("title: ${window_title()}")?
+    } else if cmd == "macro-mouse" {
+        let button_txt = args.get_cloned(1) ?? ""
+        let released_txt = args.get_cloned(2) ?? ""
+        let inputs_arg = args.get_cloned(3) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let released = released_txt == "true" || released_txt == "1"
+        let ev = mouse_json_from_spec(button_txt.clone(), released)
+        if ev.is_empty() {
+            say_line("macro-mouse: unknown button ${button_txt} (use 0..4, 513..524, or a display name)")?
+            return
+        }
+        let evs: Vec<str> = []
+        evs.push(ev)
+        let b = load_bindings_at(bindings_path())
+        let st = ActionState {}
+        let routes = fire_mouse_events(b, idir, evs, mut st)
+        say_line("macro mouse ${button_txt} released=${released}: routes=${routes.len()} effect=${st.effect}")?
+        for r in routes {
+            say_line("  ${std.text.show(r)}")?
+        }
+        if routes.len() > 0u64 {
+            let cfg_path = std.path.join(config_dir(), "settings.json")
+            let _ = persist_effect_if_changed(cfg_path, st, "")
+        }
+    } else if cmd == "macro-lcd-button" {
+        let control = args.get_cloned(1) ?? ""
+        let device = args.get_cloned(2) ?? ""
+        let pressed_txt = args.get_cloned(3) ?? ""
+        let screen = args.get_cloned(4) ?? "0"
+        let inputs_arg = args.get_cloned(5) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let pressed = pressed_txt == "true" || pressed_txt == "1"
+        let evs: Vec<str> = []
+        evs.push(lcd_button_json(control.clone(), device.clone(), pressed, screen.clone()))
+        let b = load_bindings_at(bindings_path())
+        let st = ActionState {}
+        let routes = fire_lcd_events(b, idir, evs, mut st)
+        say_line("macro lcd button ${control} device=${device} pressed=${pressed} screen=${screen}: routes=${routes.len()} effect=${st.effect}")?
+        for r in routes {
+            say_line("  ${std.text.show(r)}")?
+        }
+        if routes.len() > 0u64 {
+            let cfg_path = std.path.join(config_dir(), "settings.json")
+            let _ = persist_effect_if_changed(cfg_path, st, "")
+        }
+    } else if cmd == "macro-lcd-dial" {
+        let control = args.get_cloned(1) ?? ""
+        let device = args.get_cloned(2) ?? ""
+        let ticks_txt = args.get_cloned(3) ?? "0"
+        let index_txt = args.get_cloned(4) ?? "0"
+        let inputs_arg = args.get_cloned(5) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let ticks = (std.num.parse_i64(ticks_txt) ?? 0i64).to_i32()
+        let index = (std.num.parse_i64(index_txt) ?? 0i64).to_i32()
+        let evs: Vec<str> = []
+        evs.push(lcd_dial_json(control.clone(), device.clone(), ticks, index))
+        let b = load_bindings_at(bindings_path())
+        let st = ActionState {}
+        let routes = fire_lcd_events(b, idir, evs, mut st)
+        say_line("macro lcd dial ${control} device=${device} ticks=${ticks} index=${index}: routes=${routes.len()} effect=${st.effect}")?
+        for r in routes {
+            say_line("  ${std.text.show(r)}")?
+        }
+        if routes.len() > 0u64 {
+            let cfg_path = std.path.join(config_dir(), "settings.json")
+            let _ = persist_effect_if_changed(cfg_path, st, "")
+        }
+    } else if cmd == "audio-probe" {
+        say_line("audio raw=${audio_playing_raw()}")?
+    } else if cmd == "power-probe" {
+        let w = wall_ms()
+        let u = unbiased_ms()
+        let gap: u64 = if w > u { w - u } else { 0u64 }
+        say_line("wall_ms=${w} unbiased_ms=${u} gap_ms=${gap}")?
+    } else if cmd == "audio-watch" {
+        let ticks = std.num.parse_u64(args.get_cloned(1) ?? "") ?? 1u64
+        let iv_txt = args.get_cloned(2) ?? ""
+        let iv: i32 = 100i32
+        if !iv_txt.is_empty() {
+            iv = (std.num.parse_u64(iv_txt) ?? 100u64).to_i32()
+        }
+        let inputs_arg = args.get_cloned(3) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let b = load_bindings_at(bindings_path())
+        let (event_bindings, _polls) = partition_bindings(b, idir.clone())
+        let deb = AudioDebounce {}
+        let st = ActionState {}
+        let transitions: u64 = 0
+        let actions: u64 = 0
+        let k: u64 = 0
+        while k < ticks {
+            let tr = audio_step(mut deb, wall_ms())
+            if tr == 1i32 || tr == 0i32 {
+                transitions += 1u64
+                let r = fire_audio_event(event_bindings.clone(), idir.clone(), tr == 1i32, mut st)
+                if r.len() > 0u64 {
+                    actions += 1u64
+                }
+            }
+            if iv > 0i32 && k + 1u64 < ticks {
+                std.time.sleep(std.time.millis(iv.to_i64()))
+            }
+            k += 1u64
+        }
+        say_line("audio watch: ticks=${ticks} transitions=${transitions} actions=${actions} active=${deb.active}")?
+    } else if cmd == "power-watch" {
+        let ticks = std.num.parse_u64(args.get_cloned(1) ?? "") ?? 1u64
+        let iv_txt = args.get_cloned(2) ?? ""
+        let iv: i32 = 100i32
+        if !iv_txt.is_empty() {
+            iv = (std.num.parse_u64(iv_txt) ?? 100u64).to_i32()
+        }
+        let inputs_arg = args.get_cloned(3) ?? ""
+        let idir = if inputs_arg.is_empty() { "Macroscripts/Inputs" } else { inputs_arg }
+        let b = load_bindings_at(bindings_path())
+        let (event_bindings, _polls) = partition_bindings(b, idir.clone())
+        let pt = PowerTracker {}
+        let st = ActionState {}
+        let resumes: u64 = 0
+        let k: u64 = 0
+        while k < ticks {
+            if power_step(mut pt) == 1i32 {
+                resumes += 1u64
+                let _ = fire_resume_event(event_bindings.clone(), idir.clone(), mut st)
+            }
+            if iv > 0i32 && k + 1u64 < ticks {
+                std.time.sleep(std.time.millis(iv.to_i64()))
+            }
+            k += 1u64
+        }
+        say_line("power watch: ticks=${ticks} resumes=${resumes} effect=${st.effect}")?
+    } else if cmd == "ui" {
+        let dirs: Vec<str> = []
+        push_dirs(args, mut dirs)
+        if dirs.len() == 0 { dirs.push("plugins") }
+        let code = ui_main(dirs)
+        if code != 0u8 { say_line("ui: window could not be opened (exit ${code})")? }
+    } else if cmd == "mcp" {
+        let port: u16 = DEFAULT_PORT
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args.get_cloned(i) ?? ""
+            if a == "--port" || a == "-p" {
+                let v = args.get_cloned(i + 1) ?? ""
+                port = std.num.parse_u16(v) ?? DEFAULT_PORT
+                i += 2
+            } else if a.starts_with("--") {
+                i += 1
+            } else {
+                port = std.num.parse_u16(a) ?? DEFAULT_PORT
+                i += 1
+            }
+        }
+        let code = run_mcp(port)
+        if code == 0u8 {
+            say_line("mcp: server stopped")?
+        } else {
+            say_line("mcp: server exited ${code}")?
+        }
+    } else if cmd == "mcp-config" {
+        let port: u16 = DEFAULT_PORT
+        if args.len() >= 2 {
+            let v = args.get_cloned(1) ?? ""
+            port = std.num.parse_u16(v) ?? DEFAULT_PORT
+        }
+        say_line(claude_desktop_config_json(port))?
+    } else if cmd == "mcp-install" {
+        let port: u16 = DEFAULT_PORT
+        let path: str = ""
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args.get_cloned(i) ?? ""
+            if a == "--port" || a == "-p" {
+                let v = args.get_cloned(i + 1) ?? ""
+                port = std.num.parse_u16(v) ?? DEFAULT_PORT
+                i += 2
+            } else if i == 1 {
+                let pv = std.num.parse_u16(a) ?? 0u16
+                if pv > 0u16 {
+                    port = pv
+                } else {
+                    path = a
+                }
+                i += 1
+            } else if path.is_empty() {
+                path = a
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        if path.is_empty() {
+            let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "."
+            path = std.path.join(home, ".claude.json")
+        }
+        let url = server_url(port)
+        if install_mcp_config(path, url) {
+            say_line("mcp config installed: ${path} (${url})")?
+        } else {
+            say_line("mcp config install failed: ${path}")?
+        }
+    } else if cmd == "inspect" {
+        let p = args.get_cloned(1) ?? ""
+        if p.is_empty() {
+            print_usage()?
+            return
+        }
+        let tmp: Vec<PluginEntry> = []
+        let ok = if p.ends_with(".dll") {
+            add_native_plugin(p, mut tmp)
+        } else {
+            add_js_plugin(p, mut tmp)
+        }
+        if !ok || tmp.len() == 0 {
+            say_line("failed to load ${p}")?
+            return
+        }
+        for e in tmp {
+            say_line("name: ${e.info.name}")?
+            say_line("publisher: ${e.info.publisher}")?
+            say_line("vendor_ids: ${join_u32(e.info.vendor_ids)}")?
+            say_line("product_ids: ${join_u32(e.info.product_ids)}")?
+            say_line("io_type: ${e.info.io_type}")?
+            say_line("leds: ${e.info.led_names.len()} params: ${e.info.param_count}")?
+            say_line("flags: validate=${e.info.has_validate} init=${e.info.has_initialize} render=${e.info.has_render} shutdown=${e.info.has_shutdown}")?
+            if is_smbus_plugin(e.info.clone()) {
+                if is_gpu_plugin(e.info.clone()) {
+                    if !nvbus_available() {
+                        say_line("gpu: unavailable (NVAPI)")?
+                    } else {
+                        let bindings = plugin_scan_gpu_bindings(p.clone())
+                        if bindings.len() == 0 {
+                            say_line("scan: none")?
+                        } else {
+                            for b in bindings {
+                                say_line("gpu scan: gpu=${b.gpu} ${smbus_addr_hex(b.address)}")?
+                            }
+                        }
+                    }
+                } else if !bus_available() {
+                    say_line("smbus: unavailable (PawnIO)")?
+                } else {
+                    let addrs = plugin_scan_addresses(p.clone())
+                    if addrs.len() == 0 {
+                        say_line("scan: none")?
+                    } else {
+                        say_line("scan: ${smbus_addrs_csv(addrs)}")?
+                    }
+                }
+            }
+        }
+        if !p.ends_with(".dll") {
+            let conflicts = js_plugin_conflicts(p)
+            if conflicts.len() > 0 {
+                say_line("conflicts: ${conflicts.len()}")?
+                for c in conflicts {
+                    say_line("  $c")?
+                }
+            }
+        }
+    } else if cmd == "run" {
+        let dirs: Vec<str> = []
+        let plugin_name: str = ""
+        let effect_spec: str = "rainbow"
+        let effect_given = false
+        let frames: u32 = 30u32
+        let fps: u32 = 30u32
+        let sim = false
+        let kill_conflicts = false
+        let req_addr: i32 = -1
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args.get_cloned(i) ?? ""
+            if a == "--plugin" || a == "-p" {
+                plugin_name = args.get_cloned(i + 1) ?? ""
+                i += 2
+            } else if a == "--effect" || a == "-e" {
+                effect_spec = args.get_cloned(i + 1) ?? ""
+                effect_given = true
+                i += 2
+            } else if a == "--frames" {
+                let v = args.get_cloned(i + 1) ?? ""
+                frames = (std.num.parse_u64(v) ?? 30u64).to_u32()
+                i += 2
+            } else if a == "--fps" {
+                let v = args.get_cloned(i + 1) ?? ""
+                fps = (std.num.parse_u64(v) ?? 30u64).to_u32()
+                i += 2
+            } else if a == "--address" || a == "-a" {
+                let v = args.get_cloned(i + 1) ?? ""
+                let parsed = parse_smbus_address(v)
+                if parsed >= 0 { req_addr = parsed }
+                i += 2
+            } else if a == "--dir" || a == "-d" {
+                let v = args.get_cloned(i + 1) ?? ""
+                if !v.is_empty() { dirs.push(v) }
+                i += 2
+            } else if a == "--sim" {
+                sim = true
+                i += 1
+            } else if a == "--kill-conflicts" {
+                kill_conflicts = true
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        if plugin_name.is_empty() {
+            print_usage()?
+            return
+        }
+        let cfg_path = std.path.join(config_dir(), "settings.json")
+        let settings = load_settings_at(cfg_path)
+        if !effect_given { effect_spec = settings.effect.clone() }
+        if dirs.len() == 0 { dirs.push("plugins") }
+        let entries: Vec<PluginEntry> = []
+        let cache_path = std.path.join(config_dir(), "plugins.cache.json")
+        load_plugins_cached(dirs, cache_path, mut entries)
+        let found_path: str = ""
+        let found_native = false
+        let found_w: i32 = 16
+        let found_h: i32 = 8
+        let found_vid: u32 = 0
+        let found_pid: u32 = 0
+        let found_init = false
+        let found_render = false
+        let found_shutdown = false
+        let found_pos_x: i32 = 0
+        let found_pos_y: i32 = 0
+        let found_scale: f64 = 1.0
+        let found_io_type: str = "HID"
+        let found_smbus = false
+        let found_gpu = false
+        for e in entries {
+            if e.info.name == plugin_name && found_path.is_empty() {
+                found_path = e.path.clone()
+                found_native = e.native
+                found_w = if e.info.size.len() >= 2 { e.info.size[0] } else { 16 }
+                found_h = if e.info.size.len() >= 2 { e.info.size[1] } else { 8 }
+                found_vid = if e.info.vendor_ids.len() > 0 { e.info.vendor_ids[0] } else { 0u32 }
+                found_pid = if e.info.product_ids.len() > 0 { e.info.product_ids[0] } else { 0u32 }
+                found_init = e.info.has_initialize
+                found_render = e.info.has_render
+                found_shutdown = e.info.has_shutdown
+                found_pos_x = if e.info.default_position.len() >= 2 { e.info.default_position[0] } else { 0 }
+                found_pos_y = if e.info.default_position.len() >= 2 { e.info.default_position[1] } else { 0 }
+                found_scale = e.info.default_scale
+                found_io_type = e.info.io_type.clone()
+                found_smbus = is_smbus_plugin(e.info.clone())
+                found_gpu = is_gpu_plugin(e.info.clone())
+            }
+        }
+        if found_path.is_empty() {
+            say_line("plugin not found: ${plugin_name}")?
+            return
+        }
+        if kill_conflicts && !found_native {
+            let conflicts = js_plugin_conflicts(found_path)
+            let killed: u64 = 0
+            for c in conflicts {
+                if process_running(c.clone()) {
+                    if kill_processes(c.clone()) > 0 {
+                        killed += 1
+                    }
+                }
+            }
+            say_line("conflicting processes killed: ${killed}")?
+        }
+        if found_smbus && found_gpu {
+            let effect = parse_effect(effect_spec)
+            let avail = nvbus_available()
+            let bindings = if avail { plugin_scan_gpu_bindings(found_path.clone()) } else { [] }
+            let b: GpuBusBinding = if bindings.len() > 0 { bindings[0] } else { GpuBusBinding { gpu: 0, address: -1 } }
+            let gpu: i32 = if bindings.len() > 0 { b.gpu } else { 0 }
+            let addr: i32 = if req_addr >= 0 { req_addr } else if bindings.len() > 0 { b.address } else { -1 }
+            if !sim && !avail {
+                say_line("nvidia unavailable: NVAPI not available (use --sim to render without hardware)")?
+                return
+            }
+            if addr < 0 && !sim {
+                say_line("no GPU SMBus device address found for ${plugin_name} (use --sim to render without hardware)")?
+                return
+            }
+            let bound_addr: i32 = if addr < 0 { 0 } else { addr }
+            let use_sim = sim || !avail || addr < 0
+            say_line("run: ${plugin_name} effect=${effect_spec} frames=${frames} fps=${fps} gpu=${gpu} gpu-bus address=${smbus_addr_hex(bound_addr)}")?
+            let rendered = run_js_gpubus(found_path.clone(), gpu, bound_addr, effect, frames, fps, use_sim)
+            let mode: str = if use_sim { "simulated" } else { "device" }
+            say_line("gpu: rendered ${rendered} frames gpu=${gpu} address=${smbus_addr_hex(bound_addr)} (${mode})")?
+            return
+        }
+        if found_smbus {
+            let effect = parse_effect(effect_spec)
+            let avail = bus_available()
+            let addrs = if avail { plugin_scan_addresses(found_path.clone()) } else { [] }
+            let addr: i32 = if req_addr >= 0 {
+                req_addr
+            } else if addrs.len() > 0 {
+                addrs[0]
+            } else {
+                -1
+            }
+            if !sim && !avail {
+                say_line("smbus unavailable: PawnIO not installed/modules missing (use --sim to render without hardware)")?
+                return
+            }
+            if addr < 0 && !sim {
+                say_line("no SMBus device address found for ${plugin_name} (use --sim to render without hardware)")?
+                return
+            }
+            let bound_addr: i32 = if addr < 0 { 0 } else { addr }
+            let use_sim = sim || !avail || addr < 0
+            say_line("run: ${plugin_name} effect=${effect_spec} frames=${frames} fps=${fps} smbus address=${smbus_addr_hex(bound_addr)}")?
+            let rendered = run_js_smbus(found_path.clone(), bound_addr, effect, frames, fps, use_sim)
+            let mode: str = if use_sim { "simulated" } else { "device" }
+            say_line("smbus: rendered ${rendered} frames address=${smbus_addr_hex(bound_addr)} (${mode})")?
+            return
+        }
+        let dev_path: str = ""
+        let dv: i32 = found_vid.to_i32()
+        let dp: i32 = found_pid.to_i32()
+        let dev_iface: i32 = 0
+        let dev_usage: i32 = 0
+        let dev_up: i32 = 0
+        if !sim {
+            let io_lower = std.text.ascii_lower_str(found_io_type.clone())
+            if io_lower == "rawusb" {
+                let usbs = usb_list()
+                let usel = false
+                for u in usbs {
+                    if !usel && u.vendor_id == found_vid && u.product_id == found_pid && u.winusb {
+                        dev_path = "usb:${u.path}"
+                        dv = u.vendor_id.to_i32()
+                        dp = u.product_id.to_i32()
+                        usel = true
+                    }
+                }
+                if !usel {
+                    say_line("no WinUSB raw device matched ${plugin_name} (use --sim to render without hardware)")?
+                    return
+                }
+            } else {
+                let devs = list_devices()
+                let selected = false
+                for d in devs {
+                    if !selected && d.vendor_id == found_vid && d.product_id == found_pid {
+                        dev_path = d.path.clone()
+                        dv = d.vendor_id.to_i32()
+                        dp = d.product_id.to_i32()
+                        dev_iface = d.interface
+                        dev_usage = d.usage.to_i32()
+                        dev_up = d.usage_page.to_i32()
+                        selected = true
+                    }
+                }
+                if selected {
+                    let hid_path = dev_path.clone()
+                    let both_done = false
+                    let usbs_both = usb_list()
+                    for u in usbs_both {
+                        if !both_done && u.vendor_id == found_vid && u.product_id == found_pid && u.winusb {
+                            dev_path = "both:${hid_path}|${u.path}"
+                            both_done = true
+                        }
+                    }
+                }
+                if !selected {
+                    let usbs = usb_list()
+                    for u in usbs {
+                        if !selected && u.vendor_id == found_vid && u.product_id == found_pid && u.winusb {
+                            dev_path = "usb:${u.path}"
+                            dv = u.vendor_id.to_i32()
+                            dp = u.product_id.to_i32()
+                            selected = true
+                        }
+                    }
+                }
+                if !selected {
+                    say_line("no HID device matched ${plugin_name} (use --sim to render without hardware)")?
+                    return
+                }
+            }
+        }
+        let info = PluginInfo {
+            name: plugin_name.clone(),
+            size: [found_w, found_h],
+            default_position: [found_pos_x, found_pos_y],
+            default_scale: found_scale,
+            has_initialize: found_init,
+            has_render: found_render,
+            has_shutdown: found_shutdown,
+        }
+        let effect = parse_effect(effect_spec)
+        let layout_w: i32 = settings.layout.global_w
+        let layout_h: i32 = settings.layout.global_h
+        let entry: LayoutEntry = default_entry(layout_w, layout_h, found_pos_x, found_pos_y, found_scale)
+        for le in settings.layout.entries {
+            if le.device == plugin_name {
+                entry = LayoutEntry {
+                    device: le.device.clone(),
+                    x: le.x,
+                    y: le.y,
+                    scale: le.scale,
+                    rotation: le.rotation,
+                    flip_h: le.flip_h,
+                    flip_v: le.flip_v,
+                }
+            }
+        }
+        let monitor: i32 = effect.r.to_i32()
+        let ambience = effect.kind is .Ambience
+        say_line("run: ${plugin_name} effect=${effect_spec} frames=${frames} fps=${fps} path=${dev_path}")?
+        if !found_native && effect_spec.starts_with("html:") {
+            let html_path: str = effect_spec[5..].clone()
+            let writes = run_js_html(found_path, info, dev_path, dv, dp, html_path, frames, fps, sim, dev_iface, dev_usage, dev_up)
+            say_line("html: render loop made ${writes} device writes")?
+        } else if found_native {
+            let rendered = if ambience {
+                run_native_ambience(found_path, info, dev_path, frames, fps, monitor)
+            } else {
+                run_native_layout(found_path, info, dev_path, effect, frames, fps, entry, layout_w, layout_h)
+            }
+            say_line("native: rendered ${rendered} frames")?
+        } else {
+            let plugin_params = params_for(settings, plugin_name.clone())
+            let writes = if ambience {
+                run_js_ambience(found_path, info, dev_path, dv, dp, frames, fps, sim, dev_iface, dev_usage, dev_up, monitor)
+            } else {
+                run_js_layout_params(found_path, info, dev_path, dv, dp, effect, frames, fps, sim, dev_iface, dev_usage, dev_up, entry, layout_w, layout_h, plugin_params)
+            }
+            say_line("js: render loop made ${writes} device writes")?
+        }
+    } else {
+        print_usage()?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker } {
+    try {
+        provide { Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, WinRtLights, Mdns, NvBus } {
+            dispatch()?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodrgb: io error")
+            1
+        },
+    }
+}

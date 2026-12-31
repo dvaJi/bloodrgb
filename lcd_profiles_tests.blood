@@ -1,0 +1,48 @@
+/// Tests for the LCD profile store.
+namespace bloodrgb
+
+test "lcd profile store JSON round-trip through MemFs" {
+    provide { std.sys.MemFs } {
+        let s = empty_lcd_store()
+        assert lcd_profile_count(s) == 0u64 && s.active == ""
+        upsert_lcd_profile(mut s, LcdProfile { name: "desk", face: "clock", device: "lcd-1", effect: "wave" })
+        assert lcd_profile_count(s) == 1u64
+        save_lcd_profiles_at("/lcd/profiles.json", s)
+        let back = load_lcd_profiles_at("/lcd/profiles.json")
+        assert lcd_profile_count(back) == 1u64
+        match find_lcd_profile(back, "desk") {
+            .Some(p) => {
+                assert p.face == "clock" && p.device == "lcd-1" && p.effect == "wave"
+                assert p.orientation == "landscape" && p.brightness == 100i32
+            }
+            .None => assert false
+        }
+        std.sys.write_text("/lcd/bad.json", "{oops") ?? ()
+        assert lcd_profile_count(load_lcd_profiles_at("/lcd/bad.json")) == 0u64
+        assert lcd_profile_count(load_lcd_profiles_at("/lcd/missing.json")) == 0u64
+    }
+}
+
+test "lcd profile upsert replaces and remove clears active" {
+    let s = empty_lcd_store()
+    upsert_lcd_profile(mut s, LcdProfile { name: "a", face: "f1" })
+    upsert_lcd_profile(mut s, LcdProfile { name: "b", face: "f2" })
+    upsert_lcd_profile(mut s, LcdProfile { name: "a", face: "f9", brightness: 50i32 })
+    assert lcd_profile_count(s) == 2u64
+    match find_lcd_profile(s, "a") {
+        .Some(p) => assert p.face == "f9" && p.brightness == 50i32,
+        .None => assert false
+    }
+    assert set_active_lcd_profile(mut s, "a")
+    assert s.active == "a"
+    assert !set_active_lcd_profile(mut s, "missing")
+    assert s.active == "a"
+    assert remove_lcd_profile(mut s, "a")
+    assert !remove_lcd_profile(mut s, "a")
+    assert s.active == ""
+    assert lcd_profile_count(s) == 1u64
+    match find_lcd_profile(s, "b") {
+        .Some(p) => assert p.face == "f2",
+        .None => assert false
+    }
+}

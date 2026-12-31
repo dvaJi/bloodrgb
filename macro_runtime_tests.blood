@@ -1,0 +1,578 @@
+/// Tests for the macro input runtime and action-route application (WS-G).
+namespace bloodrgb
+
+fn rt_info(name: str, options_json: str) -> MacroInfo {
+    let opts = std.json.Value.parse(options_json) ?? std.json.Value.Null
+    MacroInfo {
+        kind: "input",
+        name: name.clone(),
+        options: opts,
+    }
+}
+
+fn rt_has_kind(evs: Vec<InputEvent>, kind: InputEventKind) -> bool {
+    for e in evs {
+        if e.kind == kind { return true }
+    }
+    false
+}
+
+fn rt_has_event(evs: Vec<InputEvent>, kind: InputEventKind, name: str) -> bool {
+    for e in evs {
+        if e.kind == kind {
+            if e.name == name { return true }
+        }
+    }
+    false
+}
+
+fn rt_first_name(evs: Vec<InputEvent>, kind: InputEventKind) -> str {
+    for e in evs {
+        if e.kind == kind { return e.name.clone() }
+    }
+    ""
+}
+
+fn rt_count_kind(evs: Vec<InputEvent>, kind: InputEventKind) -> u64 {
+    let n: u64 = 0
+    for e in evs {
+        if e.kind == kind { n += 1u64 }
+    }
+    n
+}
+
+test "macro runtime diff_events reports foreground changes" {
+    let prev = InputSnapshot { foreground: "explorer.exe" }
+    let now = InputSnapshot { foreground: "notepad.exe" }
+    let evs = diff_events(prev, now)
+    assert evs.len() == 1u64
+    assert evs[0].kind is .ForegroundChanged
+    assert evs[0].name == "notepad.exe"
+    assert diff_events(now, now).len() == 0u64
+    assert diff_events(prev, prev).len() == 0u64
+}
+
+test "macro runtime diff_events reports idle threshold crossing and return" {
+    let before = InputSnapshot { idle_ms: 1000u64 }
+    let after = InputSnapshot { idle_ms: 400000u64 }
+    let evs = diff_events(before, after)
+    assert evs.len() == 1u64
+    assert evs[0].kind is .IdleThreshold
+    assert evs[0].idle_ms == 400000u64
+
+    // Already idle: no repeated threshold event.
+    let later = InputSnapshot { idle_ms: 500000u64 }
+    assert diff_events(after, later).len() == 0u64
+
+    // User input resets idle time -> IdleReturn.
+    let active = InputSnapshot { idle_ms: 20u64 }
+    let back = diff_events(after, active)
+    assert back.len() == 1u64
+    assert back[0].kind is .IdleReturn
+    assert back[0].idle_ms == 20u64
+
+    // Exactly at the 5-minute default does not fire yet (strictly above).
+    let just_at = InputSnapshot { idle_ms: 300000u64 }
+    assert diff_events(before, just_at).len() == 0u64
+    let crossed = InputSnapshot { idle_ms: 300001u64 }
+    let one = diff_events(before, crossed)
+    assert one.len() == 1u64
+    assert one[0].kind is .IdleThreshold
+
+    // Custom threshold.
+    let p = InputSnapshot { idle_ms: 100u64 }
+    let q = InputSnapshot { idle_ms: 500u64 }
+    let c = diff_events_threshold(p, q, 400u64)
+    assert c.len() == 1u64
+    assert c[0].kind is .IdleThreshold
+    assert diff_events_threshold(p, q, 600u64).len() == 0u64
+}
+
+test "macro runtime diff_events reports key and mouse edges" {
+    let prev = InputSnapshot { keys_down: [65i32, 66i32], buttons_down: [0i32] }
+    let now = InputSnapshot { keys_down: [66i32, 67i32], buttons_down: [0i32, 1i32] }
+    let evs = diff_events(prev, now)
+    // KeyDown 67, KeyUp 65, MouseDown 1; 66 and button 0 persist.
+    assert evs.len() == 3u64
+    assert evs[0].kind is .KeyDown
+    assert evs[0].key == 67i32
+    assert evs[1].kind is .KeyUp
+    assert evs[1].key == 65i32
+    assert evs[2].kind is .MouseDown
+    assert evs[2].button == 1i32
+
+    let release = InputSnapshot { keys_down: [], buttons_down: [] }
+    let ups = diff_events(now, release)
+    assert ups.len() == 4u64
+    assert ups[0].kind is .KeyUp
+    assert ups[0].key == 66i32
+    assert ups[1].kind is .KeyUp
+    assert ups[1].key == 67i32
+    assert ups[2].kind is .MouseUp
+    assert ups[2].button == 0i32
+    assert ups[3].kind is .MouseUp
+    assert ups[3].button == 1i32
+}
+
+test "macro runtime diff_events reports started, ended and screensaver processes" {
+    let prev = InputSnapshot { process_names: ["explorer.exe", "notepad.exe", "Bubbles.scr"] }
+    let now = InputSnapshot { process_names: ["explorer.exe", "chrome.exe", "Mystify.SCR"] }
+    let evs = diff_events(prev, now)
+    assert evs.len() == 6u64
+    assert rt_has_event(evs, .AppStarted, "chrome.exe")
+    assert rt_has_event(evs, .AppStarted, "Mystify.SCR")
+    assert rt_has_event(evs, .AppEnded, "notepad.exe")
+    assert rt_has_event(evs, .AppEnded, "Bubbles.scr")
+    assert rt_has_event(evs, .ScreensaverStarted, "Mystify.SCR")
+    assert rt_has_event(evs, .ScreensaverEnded, "Bubbles.scr")
+    assert !rt_has_event(evs, .AppStarted, "explorer.exe")
+    assert !rt_has_event(evs, .AppEnded, "explorer.exe")
+    // Non-.scr processes never produce screensaver events.
+    let no_scr = InputSnapshot { process_names: ["explorer.exe", "notepad.exe"] }
+    let plain = diff_events(prev, no_scr)
+    assert !rt_has_kind(plain, .ScreensaverEnded) || rt_has_event(plain, .ScreensaverEnded, "Bubbles.scr")
+    assert rt_has_event(plain, .AppEnded, "Bubbles.scr")
+    assert rt_count_kind(plain, .ScreensaverEnded) == 1u64
+}
+
+test "macro runtime match_input_event maps shipped names and paths to event kinds" {
+    let kd = InputEvent { kind: .KeyDown, key: 65i32 }
+    assert match_input_event("Key Pressed", kd)
+    assert match_input_event("Key Pressed.js", kd)
+    assert match_input_event(r"C:\SignalRGB\Macroscripts\Inputs\Key Pressed.js", kd)
+    assert match_input_event("testdata/macroscripts/inputs/Key Pressed.js", kd)
+    assert !match_input_event("Mouse Clicked", kd)
+    assert !match_input_event("Key Pressed", InputEvent { kind: .MouseDown, button: 0i32 })
+
+    let app_started = InputEvent { kind: .AppStarted, name: "notepad.exe" }
+    assert match_input_event("Application Started", app_started)
+    assert match_input_event("Application Started.js", app_started)
+    assert !match_input_event("Application Ended", app_started)
+
+    assert match_input_event("System Idle", InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+    assert match_input_event("System Idle", InputEvent { kind: .IdleReturn, idle_ms: 1u64 })
+    assert match_input_event("Foreground App Match", InputEvent { kind: .ForegroundChanged, name: "x.exe" })
+    assert match_input_event("System Lock", InputEvent { kind: .SessionLock })
+    assert match_input_event("System Lock", InputEvent { kind: .SessionUnlock })
+    assert match_input_event("System Sleep", InputEvent { kind: .SystemSuspend })
+    assert match_input_event("System Resume", InputEvent { kind: .SystemResume })
+    assert match_input_event("System Logoff", InputEvent { kind: .SystemLogoff })
+    assert match_input_event("Audio Playing", InputEvent { kind: .AudioChanged, active: true })
+    assert match_input_event("Screen Saver Started", InputEvent { kind: .ScreensaverStarted, name: "x.scr" })
+    assert match_input_event("Screen Saver Ended", InputEvent { kind: .ScreensaverEnded, name: "x.scr" })
+    assert match_input_event("Effect Applied", InputEvent { kind: .EffectChanged, name: "Rainbow" })
+    assert match_input_event("Layout Applied", InputEvent { kind: .LayoutChanged, name: "Desk" })
+    assert match_input_event("LCD Profile Applied", InputEvent { kind: .LcdProfileChanged, name: "Work" })
+    assert match_input_event("LCD Button Pressed", InputEvent { kind: .LcdButton })
+    assert match_input_event("LCD Dial Turned", InputEvent { kind: .LcdDial })
+    assert match_input_event("Word Typed", kd)
+    assert !match_input_event("Unknown Script", kd)
+}
+
+test "macro runtime match_input_info applies System Idle options" {
+    let idle_default = rt_info("System Idle", r#"[{"property":"TriggerOnReturn","type":"boolean","default":"false"},{"property":"IdleMinutes","type":"textfield","default":"5"}]"#)
+    assert match_input_info(idle_default, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+    assert !match_input_info(idle_default, InputEvent { kind: .IdleThreshold, idle_ms: 200000u64 })
+    assert !match_input_info(idle_default, InputEvent { kind: .IdleThreshold, idle_ms: 300000u64 })
+    assert !match_input_info(idle_default, InputEvent { kind: .IdleReturn, idle_ms: 10u64 })
+
+    let idle_return = rt_info("System Idle", r#"[{"property":"TriggerOnReturn","type":"boolean","default":"true"},{"property":"IdleMinutes","type":"textfield","default":"2"}]"#)
+    assert !match_input_info(idle_return, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+    assert match_input_info(idle_return, InputEvent { kind: .IdleReturn, idle_ms: 10u64 })
+
+    let idle_two = rt_info("System Idle", r#"[{"property":"TriggerOnReturn","type":"boolean","default":"false"},{"property":"IdleMinutes","type":"textfield","default":"2"}]"#)
+    assert match_input_info(idle_two, InputEvent { kind: .IdleThreshold, idle_ms: 130000u64 })
+    assert !match_input_info(idle_two, InputEvent { kind: .IdleThreshold, idle_ms: 110000u64 })
+}
+
+test "macro runtime match_input_info applies key and mouse options" {
+    let key_a = rt_info("Key Pressed", r#"[{"property":"targetKeyCombo","default":"A","type":"keycode"},{"property":"TriggerOnRelease","type":"boolean","default":"false"}]"#)
+    assert match_input_info(key_a, InputEvent { kind: .KeyDown, key: 65i32 })
+    assert !match_input_info(key_a, InputEvent { kind: .KeyDown, key: 66i32 })
+    assert !match_input_info(key_a, InputEvent { kind: .KeyUp, key: 65i32 })
+
+    let key_a_release = rt_info("Key Pressed", r#"[{"property":"targetKeyCombo","default":"A","type":"keycode"},{"property":"TriggerOnRelease","type":"boolean","default":"true"}]"#)
+    assert match_input_info(key_a_release, InputEvent { kind: .KeyUp, key: 65i32 })
+    assert !match_input_info(key_a_release, InputEvent { kind: .KeyDown, key: 65i32 })
+
+    let key_none = rt_info("Key Pressed", r#"[{"property":"targetKeyCombo","default":"None","type":"keycode"}]"#)
+    assert !match_input_info(key_none, InputEvent { kind: .KeyDown, key: 65i32 })
+
+    let key_f1 = rt_info("Key Pressed", r#"[{"property":"targetKeyCombo","default":"F1","type":"keycode"}]"#)
+    assert match_input_info(key_f1, InputEvent { kind: .KeyDown, key: 112i32 })
+    assert !match_input_info(key_f1, InputEvent { kind: .KeyDown, key: 113i32 })
+
+    let mouse_left = rt_info("Mouse Clicked", r#"[{"property":"TargetButton","type":"mousecode","default":"Left Click"},{"property":"TargetState","type":"boolean","default":false}]"#)
+    assert match_input_info(mouse_left, InputEvent { kind: .MouseDown, button: 0i32 })
+    assert !match_input_info(mouse_left, InputEvent { kind: .MouseDown, button: 1i32 })
+    assert !match_input_info(mouse_left, InputEvent { kind: .MouseUp, button: 0i32 })
+
+    let mouse_right_release = rt_info("Mouse Clicked", r#"[{"property":"TargetButton","type":"mousecode","default":"Right Click"},{"property":"TargetState","type":"boolean","default":true}]"#)
+    assert match_input_info(mouse_right_release, InputEvent { kind: .MouseUp, button: 1i32 })
+    assert !match_input_info(mouse_right_release, InputEvent { kind: .MouseDown, button: 1i32 })
+}
+
+test "macro runtime match_input_info applies app, foreground, lock and audio options" {
+    let app = rt_info("Application Started", r#"[{"property":"TargetEXE","type":"textfield","default":"notepad.exe"},{"property":"CaseSensitiveMatch","type":"boolean","default":"false"}]"#)
+    assert match_input_info(app, InputEvent { kind: .AppStarted, name: "NOTEPAD.EXE" })
+    assert !match_input_info(app, InputEvent { kind: .AppStarted, name: "chrome.exe" })
+    assert !match_input_info(app, InputEvent { kind: .AppEnded, name: "notepad.exe" })
+
+    let app_cs = rt_info("Application Ended", r#"[{"property":"TargetEXE","type":"textfield","default":"Notepad.exe"},{"property":"CaseSensitiveMatch","type":"boolean","default":"true"}]"#)
+    assert match_input_info(app_cs, InputEvent { kind: .AppEnded, name: "Notepad.exe" })
+    assert !match_input_info(app_cs, InputEvent { kind: .AppEnded, name: "notepad.exe" })
+
+    let fg = rt_info("Foreground App Match", r#"[{"property":"AppName","type":"textfield","default":"League of Legends"},{"property":"TriggerOnLeave","type":"boolean","default":"false"},{"property":"MatchTarget","type":"combobox","default":"Exe Name"},{"property":"MatchType","type":"combobox","default":"Case Insensitive"}]"#)
+    assert match_input_info(fg, InputEvent { kind: .ForegroundChanged, name: "League of Legends.exe" })
+    assert !match_input_info(fg, InputEvent { kind: .ForegroundChanged, name: "notepad.exe" })
+
+    let fg_leave = rt_info("Foreground App Match", r#"[{"property":"AppName","type":"textfield","default":"League of Legends"},{"property":"TriggerOnLeave","type":"boolean","default":"true"}]"#)
+    assert !match_input_info(fg_leave, InputEvent { kind: .ForegroundChanged, name: "League of Legends.exe" })
+
+    let lock = rt_info("System Lock", r#"[{"property":"TriggerOn","type":"combobox","default":"Lock"}]"#)
+    assert match_input_info(lock, InputEvent { kind: .SessionLock })
+    assert !match_input_info(lock, InputEvent { kind: .SessionUnlock })
+
+    let unlock = rt_info("System Lock", r#"[{"property":"TriggerOn","type":"combobox","default":"Unlock"}]"#)
+    assert match_input_info(unlock, InputEvent { kind: .SessionUnlock })
+    assert !match_input_info(unlock, InputEvent { kind: .SessionLock })
+
+    let toggle = rt_info("System Lock", r#"[{"property":"TriggerOn","type":"combobox","default":"Toggle"}]"#)
+    assert match_input_info(toggle, InputEvent { kind: .SessionLock })
+    assert match_input_info(toggle, InputEvent { kind: .SessionUnlock })
+
+    let audio = rt_info("Audio Playing", r#"[{"property":"TriggerOnStarted","type":"boolean","default":"true"}]"#)
+    assert match_input_info(audio, InputEvent { kind: .AudioChanged, active: true })
+    assert !match_input_info(audio, InputEvent { kind: .AudioChanged, active: false })
+    assert !match_input_info(audio, InputEvent { kind: .KeyDown, key: 1i32 })
+
+    let audio_stop = rt_info("Audio Playing", r#"[{"property":"TriggerOnStarted","type":"boolean","default":"false"}]"#)
+    assert match_input_info(audio_stop, InputEvent { kind: .AudioChanged, active: false })
+    assert !match_input_info(audio_stop, InputEvent { kind: .AudioChanged, active: true })
+
+    assert match_input_info(rt_info("Screen Saver Started", "[]"), InputEvent { kind: .ScreensaverStarted, name: "Bubbles.scr" })
+    assert !match_input_info(rt_info("Screen Saver Started", "[]"), InputEvent { kind: .AppStarted, name: "notepad.exe" })
+}
+
+test "macro runtime key and mouse option code tables" {
+    assert vk_for_key_name("A") == .Some(65i32)
+    assert vk_for_key_name("a") == .Some(65i32)
+    assert vk_for_key_name("F1") == .Some(112i32)
+    assert vk_for_key_name("f12") == .Some(123i32)
+    assert vk_for_key_name("Space") == .Some(32i32)
+    assert vk_for_key_name("Back Space") == .Some(8i32)
+    assert vk_for_key_name("65") == .Some(65i32)
+    assert vk_for_key_name("None") == .None
+    assert vk_for_key_name("NoSuchKey") == .None
+
+    assert mouse_button_code("Left Click") == .Some(0i32)
+    assert mouse_button_code("Right Click") == .Some(1i32)
+    assert mouse_button_code("Middle Click") == .Some(2i32)
+    assert mouse_button_code("XButton1") == .Some(3i32)
+    assert mouse_button_code("None") == .None
+    assert mouse_button_code("2") == .Some(2i32)
+}
+
+test "macro runtime action_effect_spec maps known SignalRGB names" {
+    assert action_effect_spec("Rainbow") == "rainbow"
+    assert action_effect_spec("rainbow") == "rainbow"
+    assert action_effect_spec("Solid Color") == "solid:#ffffff"
+    assert action_effect_spec("Screen Ambience") == "ambience"
+    assert action_effect_spec("Side To Side") == "wave"
+    assert action_effect_spec("Neon Shift") == "gradient:#ff0000:#0000ff"
+    assert action_effect_spec("Wave") == "wave"
+    assert action_effect_spec("solid:#00ff00") == "solid:#00ff00"
+    assert action_effect_spec("#112233") == "#112233"
+    assert action_effect_spec("Something Unknown") == "rainbow"
+}
+
+test "macro runtime snapshot_now samples foreground, processes and idle" {
+    provide { Macro, Sys } {
+        let snap = snapshot_now()
+        assert snap.foreground.len() > 0u64
+        assert snap.process_names.len() >= 1u64
+        assert snap.idle_ms < 1000000000000u64
+        for p in snap.process_names {
+            assert p.len() > 0u64
+        }
+        for k in snap.keys_down {
+            assert k >= 1i32
+            assert k <= 254i32
+        }
+        for b in snap.buttons_down {
+            assert b >= 0i32
+            assert b <= 4i32
+        }
+    }
+}
+
+test "macro runtime input_step diffs against the previous snapshot and stores the new one" {
+    provide { Macro, Sys } {
+        let st = InputState { prev: InputSnapshot { foreground: "__ws_g_no_such_window__.exe", idle_ms: 0u64 } }
+        let events = input_step(mut st, DEFAULT_IDLE_THRESHOLD_MS)
+        assert rt_has_kind(events, .ForegroundChanged)
+        assert rt_has_kind(events, .AppStarted)
+        assert rt_first_name(events, .ForegroundChanged) == st.prev.foreground
+        assert st.prev.foreground.len() > 0u64
+        assert st.prev.process_names.len() >= 1u64
+        assert st.idle_threshold_ms == 300000u64
+
+        // A second poll against the stored snapshot is stable for the foreground (the
+        // foreground window does not change inside one test). Process churn itself is
+        // live, so AppStarted/AppEnded are not asserted absent here.
+        let fg_before = st.prev.foreground.clone()
+        let again = input_step(mut st, 0u64)
+        assert !rt_has_kind(again, .ForegroundChanged)
+        assert st.prev.foreground == fg_before
+        assert st.idle_threshold_ms == DEFAULT_IDLE_THRESHOLD_MS
+    }
+}
+
+test "macro runtime prime_input_state starts from the current snapshot" {
+    provide { Macro, Sys } {
+        let st = prime_input_state()
+        assert st.prev.foreground.len() > 0u64
+        assert st.prev.process_names.len() >= 1u64
+        assert st.idle_threshold_ms == DEFAULT_IDLE_THRESHOLD_MS
+        let fg_before = st.prev.foreground.clone()
+        let events = input_step(mut st, 0u64)
+        assert !rt_has_kind(events, .ForegroundChanged)
+        assert st.prev.foreground == fg_before
+    }
+}
+
+test "macro runtime match_input_info agrees with the listed sample inputs" {
+    provide { Macro } {
+        let inputs = list_inputs("testdata/macroscripts/inputs")
+        assert inputs.len() == 2u64
+        let saw_app = false
+        let saw_idle = false
+        for info in inputs {
+            if info.name == "Application Started" {
+                assert match_input_info(info, InputEvent { kind: .AppStarted, name: "notepad.exe" })
+                assert !match_input_info(info, InputEvent { kind: .AppStarted, name: "chrome.exe" })
+                assert match_input_event(info.file, InputEvent { kind: .AppStarted, name: "notepad.exe" })
+                saw_app = true
+            }
+            if info.name == "System Idle" {
+                assert match_input_info(info, InputEvent { kind: .IdleThreshold, idle_ms: 400000u64 })
+                assert !match_input_info(info, InputEvent { kind: .IdleThreshold, idle_ms: 60000u64 })
+                assert !match_input_info(info, InputEvent { kind: .IdleReturn, idle_ms: 1u64 })
+                saw_idle = true
+            }
+        }
+        assert saw_app && saw_idle
+    }
+}
+
+test "macro runtime key and mouse probes return booleans without crashing" {
+    provide { Macro } {
+        let _ = probe_key_down(65i32)
+        let _ = probe_key_down(251i32)
+        assert !probe_key_down(0i32)
+        assert !probe_key_down(-1i32)
+        assert !probe_key_down(999i32)
+        let _ = probe_mouse_down(0i32)
+        assert !probe_mouse_down(99i32)
+        assert !probe_mouse_down(-1i32)
+        let _ = session_locked()
+        let kd = Macro.key_down(65i32)
+        assert kd == 0i32 || kd == 1i32
+        let md = Macro.mouse_down(0i32)
+        assert md == 0i32 || md == 1i32
+        let lk = Macro.is_locked()
+        assert lk == 0i32 || lk == 1i32
+    }
+}
+
+test "macro runtime apply_route maps SignalRGB effect names to native specs" {
+    let st = ActionState {}
+    apply_route(mut st, .ApplyEffect { name: "Rainbow" })
+    assert st.effect == "rainbow"
+    apply_route(mut st, .ApplyEffect { name: "Solid Color" })
+    assert st.effect == "solid:#ffffff"
+    apply_route(mut st, .ApplyEffect { name: "Screen Ambience" })
+    assert st.effect == "ambience"
+    apply_route(mut st, .ApplyEffect { name: "Side To Side" })
+    assert st.effect == "wave"
+    apply_route(mut st, .ApplyEffect { name: "Neon Shift" })
+    assert st.effect == "gradient:#ff0000:#0000ff"
+    apply_route(mut st, .ApplyEffect { name: "Breathing" })
+    assert st.effect == "breathing:#ff0000"
+    apply_route(mut st, .ApplyEffect { name: "solid:#00ff00" })
+    assert st.effect == "solid:#00ff00"
+    apply_route(mut st, .ApplyEffect { name: "Unknown Effect" })
+    assert st.effect == "rainbow"
+}
+
+test "macro runtime apply_route cycles effects with next and previous" {
+    let st = ActionState { effect: "rainbow" }
+    apply_route(mut st, .NextEffect)
+    assert st.effect == "wave"
+    apply_route(mut st, .NextEffect)
+    assert st.effect == "breathing:#ff0000"
+    apply_route(mut st, .NextEffect)
+    assert st.effect == "gradient:#ff0000:#0000ff"
+    apply_route(mut st, .NextEffect)
+    assert st.effect == "rainbow"
+    apply_route(mut st, .PreviousEffect)
+    assert st.effect == "gradient:#ff0000:#0000ff"
+    apply_route(mut st, .PreviousEffect)
+    assert st.effect == "breathing:#ff0000"
+
+    let custom = ActionState { effect: "solid:#123456" }
+    apply_route(mut custom, .NextEffect)
+    assert custom.effect == "rainbow"
+    let custom2 = ActionState { effect: "solid:#123456" }
+    apply_route(mut custom2, .PreviousEffect)
+    assert custom2.effect == "gradient:#ff0000:#0000ff"
+}
+
+test "macro runtime apply_route clamps and adjusts brightness" {
+    let st = ActionState {}
+    apply_route(mut st, .SetBrightness { value: 150i64 })
+    assert st.brightness == 100
+    apply_route(mut st, .SetBrightness { value: -5i64 })
+    assert st.brightness == 0
+    apply_route(mut st, .SetBrightness { value: 42i64 })
+    assert st.brightness == 42
+    apply_route(mut st, .AdjustBrightness { delta: 100i64 })
+    assert st.brightness == 100
+    apply_route(mut st, .AdjustBrightness { delta: -200i64 })
+    assert st.brightness == 0
+
+    let st2 = ActionState { brightness: 50 }
+    apply_route(mut st2, .AdjustBrightness { delta: 10i64 })
+    assert st2.brightness == 60
+    apply_route(mut st2, .AdjustBrightness { delta: -20i64 })
+    assert st2.brightness == 40
+    apply_route(mut st2, .SetBrightness { value: 100i64 })
+    assert st2.brightness == 100
+}
+
+test "macro runtime apply_route handles canvas, shuffle, playlist, layout, preset, devices and no-ops" {
+    let st = ActionState {}
+    apply_route(mut st, .PauseCanvas { paused: true })
+    assert st.paused
+    apply_route(mut st, .PauseCanvas { paused: false })
+    assert !st.paused
+
+    apply_route(mut st, .SetEffectShuffle { on: true })
+    assert st.shuffle
+    apply_route(mut st, .SetEffectShuffle { on: false })
+    assert !st.shuffle
+
+    apply_route(mut st, .PlayPlaylist { name: "Chill" })
+    assert st.playlist == "Chill"
+    apply_route(mut st, .StopPlaylist)
+    assert st.playlist == ""
+
+    apply_route(mut st, .ApplyLayout { name: "Desk" })
+    assert st.layout == "Desk"
+    assert st.layout_prev == ""
+    apply_route(mut st, .ApplyLayout { name: "Work" })
+    assert st.layout == "Work"
+    assert st.layout_prev == "Desk"
+    apply_route(mut st, .PreviousLayout)
+    assert st.layout == "Desk"
+    assert st.layout_prev == "Work"
+
+    apply_route(mut st, .ApplyEffectPreset { effect: "Rainbow", preset: "Night" })
+    assert st.effect == "rainbow"
+    assert st.preset == "Night"
+    apply_route(mut st, .ApplyEffect { name: "Side To Side" })
+    assert st.effect == "wave"
+    assert st.preset == ""
+
+    apply_route(mut st, .SetDeviceEnabled { name: "Keyboard", on: false })
+    assert st.device_enabled.len() == 1u64
+    assert st.device_enabled[0].name == "Keyboard"
+    assert !st.device_enabled[0].enabled
+    apply_route(mut st, .SetDeviceEnabled { name: "Keyboard", on: true })
+    assert st.device_enabled.len() == 1u64
+    assert st.device_enabled[0].enabled
+    apply_route(mut st, .SetDeviceEnabled { name: "Mouse", on: true })
+    assert st.device_enabled.len() == 2u64
+
+    apply_route(mut st, .ApplyLcdProfile { name: "Work" })
+    assert st.lcd_profile == "Work"
+    assert st.last_route.contains("ApplyLcdProfile")
+    let before = st.lcd_profile.clone()
+    apply_route(mut st, .NextLcdProfile)
+    apply_route(mut st, .PreviousLcdProfile)
+    assert st.lcd_profile == before
+    apply_route(mut st, .View { page: "macros" })
+    apply_route(mut st, .RaiseWindow)
+    assert st.last_route.contains("RaiseWindow")
+    apply_route(mut st, .Other { url: "mystery/route?x=1" })
+    assert st.last_route.contains("mystery/route?x=1")
+}
+
+test "macro runtime run_macro_action applies Activate Effect and returns its route" {
+    provide { Macro } {
+        let st = ActionState {}
+        let routes = run_macro_action("testdata/macroscripts/actions/Activate Effect.js", mut st)
+        assert routes.len() == 1u64
+        assert st.effect == "rainbow"
+        assert st.last_route.contains("ApplyEffect")
+        let saw = false
+        for r in routes {
+            match r {
+                .ApplyEffect { name } => {
+                    if name == "Rainbow" { saw = true }
+                },
+                _ => { },
+            }
+        }
+        assert saw
+    }
+}
+
+test "macro runtime run_macro_action applies Set Global Brightness from a zero start" {
+    provide { Macro } {
+        let st = ActionState { brightness: 0 }
+        let routes = run_macro_action("testdata/macroscripts/actions/Set Global Brightness.js", mut st)
+        assert routes.len() == 1u64
+        assert st.brightness == 100
+        let saw = false
+        for r in routes {
+            match r {
+                .SetBrightness { value } => {
+                    assert value == 100i64
+                    saw = true
+                },
+                _ => { },
+            }
+        }
+        assert saw
+        // The default state is already 100 and the script's default is 100 too.
+        let st2 = ActionState {}
+        let _ = run_macro_action("testdata/macroscripts/actions/Set Global Brightness.js", mut st2)
+        assert st2.brightness == 100
+    }
+}
+
+test "macro runtime run_macro_action applies next effect and canvas pause" {
+    provide { Macro } {
+        let st = ActionState {}
+        let _ = run_macro_action("testdata/macroscripts/actions/Activate Next Effect.js", mut st)
+        assert st.effect == "wave"
+        assert st.last_route.contains("NextEffect")
+
+        let st2 = ActionState {}
+        let _ = run_macro_action("testdata/macroscripts/actions/Play Pause Canvas.js", mut st2)
+        assert st2.paused
+        assert st2.last_route.contains("PauseCanvas")
+    }
+}
+
+test "macro runtime run_macro_action on a missing file returns no routes and keeps state" {
+    provide { Macro } {
+        let st = ActionState {}
+        let routes = run_macro_action("testdata/macroscripts/actions/No Such Action.js", mut st)
+        assert routes.len() == 0u64
+        assert st.effect == "rainbow"
+        assert st.last_route == ""
+        assert st.brightness == 100
+    }
+}

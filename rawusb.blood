@@ -1,0 +1,94 @@
+/// WinUSB raw-USB enumeration and transfer bindings (vendor/rawusb_win.c).
+/// SignalRGB `rawusb` plugins reach these through `device.control_transfer` /
+/// `device.bulk_transfer` once a JS host is bound to a `usb:` dev_path.
+namespace bloodrgb
+
+extern service RawUsb {
+    fn list_json(mut out: [u8]) -> i32 = "rusb_list_json"
+    fn open(path: std.ffi.CStr) -> i64 = "rusb_open"
+    fn close(h: i64) = "rusb_close"
+    fn control_transfer(h: i64, request_type: i32, request: i32, value: i32, index: i32, data: [u8], timeout_ms: i32, mut out: [u8]) -> i32 = "rusb_control_transfer"
+    fn bulk_transfer(h: i64, endpoint: i32, data: [u8], timeout_ms: i32, mut out: [u8]) -> i32 = "rusb_bulk_transfer"
+}
+
+/// One present USB device interface whose path carries a parseable VID/PID.
+/// `winusb` is true when the device is WinUSB-bound and can be opened with
+/// `usb_open`; HID-class devices bound to the HID driver report `winusb = false`.
+@derive(std.Json)
+pub struct UsbDevice {
+    path: str,
+    @std.Json(rename: "vendorId") vendor_id: u32 = 0,
+    @std.Json(rename: "productId") product_id: u32 = 0,
+    product: str = "",
+    winusb: bool = false,
+}
+
+/// Enumerates present USB device interfaces (GUID_DEVINTERFACE_USB_DEVICE),
+/// including non-WinUSB entries with `winusb == false`. Best effort: returns
+/// an empty vector when enumeration fails. Never requires hardware.
+pub fn usb_list() -> Vec<UsbDevice> needs { RawUsb } {
+    let buf = Vec.zeroed_u8(262144)
+    let n = RawUsb.list_json(mut buf)
+    if n <= 0 { return [] }
+    let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+    if s.is_empty() { return [] }
+    let devs: Vec<UsbDevice> = std.json.decode<Vec<UsbDevice>>(s) ?? []
+    devs
+}
+
+/// Opens a WinUSB device by its device interface path (e.g. `UsbDevice.path`).
+/// Returns an opaque handle, 0 when the path is empty/invalid, the device is
+/// not WinUSB-bound, or winusb.dll is unavailable.
+pub fn usb_open(path: str) -> i64 needs { RawUsb } {
+    if path.is_empty() { return 0i64 }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? c""
+        RawUsb.open(cpath)
+    }
+}
+
+/// Closes a handle from `usb_open`; 0 is a no-op.
+pub fn usb_close(h: i64) needs { RawUsb } {
+    RawUsb.close(h)
+}
+
+/// USB control transfer on an open handle. `request_type` bit `0x80` selects
+/// IN (device-to-host), otherwise OUT. `data` is the OUT payload; its length is
+/// the transfer length in both directions, so an IN read passes a scratch
+/// array of the desired size (`Vec.filled<u8>(n, 0)`). Waits at most
+/// `timeout_ms` (negative waits indefinitely). Returns the bytes read for IN,
+/// and `[]` for OUT, a zero/invalid handle, or any error.
+pub fn usb_control_transfer(
+    h: i64,
+    request_type: i32,
+    request: i32,
+    value: i32,
+    index: i32,
+    data: [u8],
+    timeout_ms: i32,
+) -> Vec<u8> needs { RawUsb } {
+    let n = data.len()
+    if h == 0i64 || n == 0u64 || n > 65535u64 { return [] }
+    let out = Vec.zeroed_u8(n)
+    let rc = RawUsb.control_transfer(h, request_type, request, value, index, data, timeout_ms, mut out)
+    if (request_type & 0x80) == 0 || rc <= 0 { return [] }
+    let got = rc.to_u64()
+    let take = if got > n { n } else { got }
+    out.slice(0, take)
+}
+
+/// USB bulk transfer on `endpoint` (e.g. `0x81` IN, `0x01`/`0x02` OUT). `data`
+/// is the OUT payload or, for IN endpoints (bit `0x80`), a scratch array whose
+/// length is the number of bytes to read. Waits at most `timeout_ms` (negative
+/// waits indefinitely). Returns the bytes read for IN, and `[]` for OUT, a
+/// zero/invalid handle, or any error.
+pub fn usb_bulk_transfer(h: i64, endpoint: i32, data: [u8], timeout_ms: i32) -> Vec<u8> needs { RawUsb } {
+    let n = data.len()
+    if h == 0i64 || n == 0u64 || n > 1048576u64 { return [] }
+    let out = Vec.zeroed_u8(n)
+    let rc = RawUsb.bulk_transfer(h, endpoint, data, timeout_ms, mut out)
+    if (endpoint & 0x80) == 0 || rc <= 0 { return [] }
+    let got = rc.to_u64()
+    let take = if got > n { n } else { got }
+    out.slice(0, take)
+}

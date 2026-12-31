@@ -1,0 +1,146 @@
+# bloodrgb
+
+A SignalRGB alternative written in **Blood** (https://github.com/anomalyco/blood, v0.0.28).
+
+- **SignalRGB JS plugin compatibility** — loads plugins from
+  [`signalrgb/signal-plugins`](https://gitlab.com/signalrgb/signal-plugins) and any other SignalRGB plugin folder
+  (`.js` with `export function Name()/VendorId()/ProductId()/Validate()/...`) on **QuickJS-ng 0.19**, with a
+  SignalRGB-shaped `device` host object.
+- **Native Blood plugin system** — plugins written in Blood, built as `.dll` with `blood build --emit cdylib`,
+  loaded through a C ABI (`bloodrgb_native_*`). Native plugins skip the JS layer and are faster by default.
+- **Native effects** — solid/rainbow/wave/breathing/gradient canvases rendered in Blood, sampled by
+  `device.color(x, y)`.
+- **Windows HID backend** — SetupAPI enumeration + HidD/WriteFile I/O. Plus serial COM ports, system info
+  and process helpers, and an SMBus API surface (unavailable without a kernel driver).
+- **Layouts, settings, playlists** — SignalRGB-style device layout over a global canvas, a settings store
+  (`%LOCALAPPDATA%/bloodrgb/settings.json`), playlist helpers, `set-effect`.
+- **Macros** — SignalRGB Macroscripts Actions/Inputs evaluated on QuickJS (`system.action` URL routing,
+  foreground/idle probes).
+- **Native UI** — a `pkg/ui` window (`bloodrgb ui`) listing devices/plugins with effect choice and render
+  start/stop.
+
+Feature coverage and gaps: see [PARITY.md](./PARITY.md).
+
+## Build & test
+
+```bat
+blood check
+blood test
+blood build bloodrgb.main -o bloodrgb.exe
+```
+
+(`blood` here is Blood 0.0.28; requires clang 16+ / lld-link / MSVC Build Tools on Windows.)
+
+## Usage
+
+```bat
+bloodrgb devices
+bloodrgb plugins --dir <path-to-signal-plugins\Plugins>
+bloodrgb scan --dir <path-to-signal-plugins\Plugins>
+bloodrgb inspect <plugin.js | plugin.dll>
+bloodrgb sysinfo
+bloodrgb serial
+bloodrgb set-effect "solid:#112233"
+bloodrgb macros <Macroscripts dir>
+bloodrgb macro-run "<Macroscripts>\Actions\Activate Effect.js"
+bloodrgb input-state
+bloodrgb ui --dir <plugins dir>
+bloodrgb run --plugin "SteelSeries Rival 650" --dir <plugins dir> --effect "solid:#00ff00" --frames 30 --fps 30 --sim
+bloodrgb run --plugin "Bloodrgb Native Demo" --dir <native plugin dir> --effect rainbow --frames 30 --fps 30 --sim
+bloodrgb gpu-bus-scan --dir <plugins dir>
+bloodrgb gpu-bus-run <gpu plugin.js> 0 0x42 --effect "solid:#112233" --frames 30 --fps 30
+```
+
+- `devices` — enumerate HID interfaces (VID:PID, interface, usage_page, usage, product).
+- `plugins` — scan dirs for `.js` SignalRGB plugins and `.dll` native Blood plugins, print descriptors.
+- `scan` — match plugins to present HID devices by vendor/product id.
+- `inspect PATH` — load one plugin and print its descriptor.
+- `sysinfo` / `serial` — machine facts (OS/CPU/RAM/host) and COM port enumeration.
+- `set-effect SPEC` — saves the default effect in `settings.json`; `run` without `--effect` uses it.
+- `macros DIR` / `macro-run FILE` / `input-state` — Macroscripts Actions/Inputs, `system.action` URLs,
+  foreground process and idle time.
+- `ui [--dir DIR]...` — opens the native window (devices, plugins, effect picker, Start/Stop, Render frame).
+- `run --plugin NAME ...` — bind the matched HID device (or `--sim` to count writes without hardware),
+  call `Initialize`, then `Render` per frame with a canvas effect and the saved layout entry, then `Shutdown`.
+  On a real device the plugin writes real HID reports.
+
+## SignalRGB JS host (QuickJS)
+
+`vendor/quickjs/` holds QuickJS-ng (MIT). `vendor/rjs_host.c` + `qjs.blood` provide:
+
+- ES-module evaluation (`export function ...`), descriptor (`describe`), `Validate`, `Initialize`/`Render`/`Shutdown`.
+- `@SignalRGB/*` C-module imports: `Errors`, `DeviceDiscovery`, `lcd`, `permissions`, `systeminfo`, `serial`
+  (minimal implementations bound as `default` + named exports; unknown `@SignalRGB/*` gets an empty module).
+- `ControllableParameters()` defaults applied as globals with type coercion (number/hue → Number, boolean → bool);
+  `rjs_set_param` also calls the export `on<property>Changed(value)` when present (e.g. `ondpi1Changed`).
+- `device` host API: color, write, send_report, read, get_report, pause, set_endpoint, getLastReadSize,
+  productId, vendorId, createColorArray, clearReadBuffer; channels (`addChannel`, `channel(id)` with
+  `ledCount`/`getColors`/`getComponentNames`/`SetLedLimit`…), subdevices (`createSubdevice`, `setSubdevice*`,
+  `subdeviceColor`, `removeSubdevice`), fan control (`createFanControl`, `setRPM`, `getNormalizedFanlevel`),
+  `addFeature`, `notify`/`denotify`, `addMessage`/`removeMessage`, `addProperty`/`getProperty`,
+  `getHidInfo` (64/64/64), `device.__state()` introspection; `hexToRgb`, `console`, `battery`, `service`, `bus`.
+
+Verified: 355 of 475 plugins from `signalrgb/signal-plugins` load in a full scan (<1 s); a few are refused by
+QuickJS for their own syntax errors (top-level `return`, invalid UTF-8). `testdata/` has one sample plugin.
+
+## Native Blood plugin ABI (cdylib)
+
+```c
+uint32_t bloodrgb_native_abi(void);                              // must return 1
+int32_t  bloodrgb_native_info(char *out, size_t cap);            // JSON descriptor, returns length
+int32_t  bloodrgb_native_validate(int32_t iface, int32_t usage, int32_t usage_page);
+uint64_t bloodrgb_native_open(const uint8_t *path, size_t len);  // device path bytes → handle
+int32_t  bloodrgb_native_render(uint64_t handle, const uint8_t *rgb, size_t len, int32_t w, int32_t h);
+int32_t  bloodrgb_native_shutdown(uint64_t handle);
+```
+
+In Blood: `@export("bloodrgb_native_info") pub fn info(mut out: [u8]) -> i32`, state in `std.hot` box handles,
+device I/O via its own `hid_*` extern service. Host side: `vendor/native_host.c` + `native.blood`.
+Native plugin DLLs are kept loaded for the process lifetime (FreeLibrary after hot-box use crashes the
+Blood cdylib teardown); the OS unloads them at exit.
+
+## Layout
+
+| File | Role |
+|---|---|
+| `main.blood` | CLI (`devices`, `usb-devices`, `tray`, `plugins`, `scan`, `mcp`, `mcp-config`, `mcp-install`, `html-effect`, `service-discover`, `service-run`, `mdns-browse`, `nvbus-devices`, `bus`, `bus-read`, `bus-quick`, `smbus-scan`, `smbus-run`, `gpu-bus-scan`, `gpu-bus-run`, `dl-devices`, `dl-run`, `dl-set`, `dl-enable`, `inspect`, `sysinfo`, `sysinfo-json`, `sensors`, `screens`, `audio`, `components`, `presets`, `lcd-profiles`, `playlist-tick`, `playlist-run`, `powerplan`, `serial`, `serial-devices`, `set-effect`, `macros`, `macro-run`, `macro-apply`, `macro-bind` (INPUT ACTION [OPTIONS_JSON]), `macro-unbind`, `macro-bindings`, `macro-daemon`, `macro-event`, `macro-event-json`, `macro-key`, `macro-keys`, `macro-pressed`, `macro-title`, `macro-mouse`, `macro-lcd-button`, `macro-lcd-dial`, `audio-probe`, `audio-watch`, `power-probe`, `power-watch`, `input-state`, `input-poll`, `ui`, `run` with `--effect ambience[:monitor]` / `html:<path>` and `--kill-conflicts`, `run-all` multi-device) |
+| `types.blood` | JSON structs (`PluginInfo`, `HidDevice`, `PluginEntry`, `Effect`, `Canvas`) |
+| `qjs.blood` | QuickJS host FFI service (`Qjs`) + wrappers, incl. serial port-matching hooks `qjs_serial_choose`/`qjs_serial_set_ports_json`/`qjs_serial_state_json` |
+| `hid.blood` | Windows HID FFI service (`Hid`) + `list_devices()` |
+| `native.blood` | Native Blood plugin loader (`Native` service) |
+| `plugins.blood` | Plugin directory scanning (`.js` + `.dll`) |
+| `engine.blood` | VID/PID matching, `run_js`, `run_native`, `run_js_layout`, `run_native_layout`, `qjs_bind_device` (`usb:` raw / `both:<hid>\|<raw>` hybrid binding) |
+| `effects.blood` | Effect parsing + canvas rendering (solid, rainbow, wave, breathing, gradient, ambience, audio; audio scaling in `engine.audio_scale_canvas`) |
+| `layout.blood` | `LayoutEntry`/`Layout`, `transform_canvas`, `global_canvas`, `default_entry` |
+| `config.blood` | `Settings` (`%LOCALAPPDATA%/bloodrgb/settings.json`, incl. `brightness`, `onboarding_done`), `load/save_settings_at`, `config_dir` |
+| `playlist.blood` | `Playlist`/`PlayItem`, `next_item`/`prev_item`/`item_at`, playback state (`PlaybackState`, `start_playback`, `advance_playback`, `next_playback`/`prev_playback`, `current_playback`), `shuffle_order` |
+| `presets.blood` | Named effect presets + 32-entry history ring (`PresetStore`, `load/save_presets_at`, `upsert_preset`, `find_preset`, `remove_preset`, `history_push/prev/next/current`) |
+| `tray.blood` | Windows tray icon (`Tray`): `tray_start`, `tray_set_tip`, `tray_poll_event`, `tray_stop`, event constants |
+| `rawusb.blood` | WinUSB raw-USB transport (`RawUsb`): `usb_list`, `usb_open`/`usb_close`, `usb_control_transfer`, `usb_bulk_transfer`; `UsbDevice` |
+| `serial.blood` | COM port list, `serial_open_ex` framing, `serial_port_info` (`SerialPortInfo`, SetupAPI VID/PID), read/write/close (`Serial`) |
+| `sysinfo.blood` | `SysInfo`, `process_names`, `process_running`, `kill_processes` (`Sys`) |
+| `bus.blood` | SMBus API surface (reported unavailable in user mode) |
+| `macros.blood` | Macroscripts `list_actions`/`list_inputs`/`execute_action`, `parse_action_url`, probes (`Macro`) |
+| `ui.blood` | `pkg/ui` native window: all native effects, brightness, live preview, real-device render with sim fallback, refresh, Settings page (param override add/edit/remove via text fields), layout editor (x/y/scale/rotation/flip + global size, persisted), Main presets row, playlist Prev/Next/Restart + Tick auto-advance, LCD profiles page (Apply/Remove), first-run Welcome page, brightness/effect persistence (`ui_draw`, `ui_apply`, `ui_render_one`, `ui_main`) |
+| `providers.blood` | Hardware providers (`Providers`): `gpu_names`, `temperatures`, `fan_rpms`, `motherboard` (DXGI/NVAPI/SMBIOS) |
+| `macro_daemon.blood` | Macro bindings store (`macros.json`) + bounded daemon: `load/save_bindings_at`, `upsert_binding`, `upsert_binding_opts`, `remove_binding`, `binding_matches`, `apply_events`, `partition_bindings`, `daemon_tick`, `run_daemon` (poll inputs + key stream + synthesized app events + audio/ resume probes), `persist_effect_if_changed` |
+| `macro_events.blood` | Event-driven macro inputs: event JSON builders (Effect/Layout/LCD/Audio/Process/Foreground/Idle/Lock/Sleep/Resume/Logoff, mouse click + LCD button/dial), `KeyStream`/`key_events_diff`, `resolve_input_path`, `fire_application_event`, `fire_key_events`, `fire_mouse_events`, `fire_lcd_events`, `mouse_clicked_json` (display name + buttonCode)/`mouse_button_name`/`mouse_json_from_spec`/`mouse_code_for_poll`/`input_event_to_mouse_json`, `word_typed_binding_fires` |
+| `os_events.blood` | OS probes (`OsEvents`): WASAPI `audio_playing` + 1 s `AudioDebounce`, wall/unbiased clocks + `PowerTracker` resume-jump, `fire_audio_event`/`fire_resume_event`; real hooks (`hooks_start/running/stop`, `os_hook_event`, `hook_test_post`, `fire_os_hook_event`) |
+| `html_effect.blood` | HTML effect format: `parse_html_effect`, props JSON, `HtmlFx` host (`html_effect_open/frame/set_prop/error`; canvas-2D depth: gradients, GDI+ text, paths/stroke, drawImage, getImageData), `run_js_html` |
+| `splash.blood` | `Splash` service wrapper: animated Win32 GDI splash before the main window (`splash_show`, `splash_enabled`) |
+| `dynamic_lighting.blood` | Windows Dynamic Lighting LampArray backend (`WinRtLights`, `LampDevice`, `wdl_devices/set_colors/set_color/enabled/set_enabled/set_canvas`) |
+| `services_net.blood` | Network service plugins: `ServiceController`, `discover_service_controllers`, `discover_network_mdns`, `run_network_plugin` (WLED/WLC over UDP) |
+| `smbus.blood` | SMBus plugin host integration: `is_smbus_plugin`, `plugin_scan_addresses[_raw]` (calls plugin `Scan(bus)`), `run_js_smbus` (bound-address canvas render), `smbus_identity_label` |
+| `gpubus.blood` | GPU FreeAddressBus plugin host: `is_gpu_plugin`, `plugin_scan_addresses_gpu`, `plugin_scan_gpu_bindings`, `plugin_first_gpu_binding`, `run_js_gpubus` (NVIDIA GPU port via private NvAPI I2CReadEx/WriteEx), `GpuBusBinding` |
+| `nvbus.blood` | NVIDIA NVAPI transport (`NvBus`: identities, `nvbus_gpus`, `nvbus_read/write` GPU-port via private `NvAPI_I2CReadEx/WriteEx`, `nvbus_read_gpu/write_gpu` explicit port/speed, `_ex` DDC variants, `nvbus_selftest`; dynamic nvapi64.dll) |
+| `mdns.blood` | mDNS/DNS-SD: `Mdns` service (`mdns_parse_response`/`mdns_browse`/`mdns_resolve`), `MdnsRecord`/`MdnsService`/`MdnsResult`, `mdns_parse`, `mdns_browse`, `mdns_discover_wled`, `mdns_resolve_ip` |
+| `lcd_profiles.blood` | LCD profile store (`lcd_profiles.json`): `LcdProfile`, `load/save_lcd_profiles_at`, `upsert_lcd_profile`, `find_lcd_profile`, `remove_lcd_profile`, `set_active_lcd_profile` |
+| `capture.blood` | screen capture (GDI sample) + audio level probes (`Capture`); ambience effect helpers |
+| `macro_runtime.blood` | input runtime (snapshot/diff events, key/mouse/idle/lock probes) + `ActionState`/`apply_route`/`run_macro_action` |
+| `components.blood` | `Components/**/*.json` loader (`ComponentDef`, `ComponentEntry`, `load_components`) |
+| `mcp.blood` | Streamable-HTTP MCP server on `/mcp` (default port 16037): tools `devices`/`plugins`/`effect`/`app`/`read`/`sensors`/`presets`, SSE GET pull pump (keepalives + `notifications/message` pushes), `run_mcp`, `claude_desktop_config_json`, `merge_mcp_config`/`install_mcp_config` |
+| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood` | 322 tests |
+| `vendor/*.c` | `rjs_host.c` (QuickJS host + service/UDP/WinHTTP XHR + real HID info/endpoints + `@SignalRGB/*` modules with real SMBIOS data + relative `./x.js` module loading), `hid_win.c` (enumeration, I/O, caps), `native_host.c`, `serial_win.c` (COM open_ex framing + port info) / `serial_win.h`, `rawusb_win.c`/`rawusb_win.h` (WinUSB enumeration + control/bulk transfers), `tray_win.c` (Shell_NotifyIcon tray), `html_effect_win.c` (QuickJS HTML-effect canvas host), `splash_win.c` (animated GDI splash window), `winrt_lights_win.c` (WinRT Dynamic Lighting LampArray), `mdns_win.c` (mDNS browse + DNS response parser), `nvbus_win.c` (NVAPI GPU PCI identity + public DDC I2C + private `NvAPI_I2CReadEx`/`I2CWriteEx` GPU-port transport with port/speed control), `bus_win.c` (PawnIO-backed SMBus backend), `sys_win.c`, `bus_win.c`, `macro_win.c` (Action/Input metadata + onApplication/onKey/onMouse/onLcdInput host + key names/send), `os_events_win.c` (WASAPI peak meter + interrupt clocks + OS notification hook window), `capture_win.c`, `providers_win.c` (DXGI/NVAPI/SMBIOS motherboard/BIOS/RAM) |
+| `testdata/` | Sample SignalRGB plugins + macroscripts + `gpubus/` synthetic GPU-bus plugins for tests |
+
+Dependencies: `ui` + `ui.app` (FFI allowed), `mcp`, `mcp.http`, `http` (capability-gated via grants) — all `source: .Blood`, locked in `package.lock` (20 deps).

@@ -1,0 +1,67 @@
+/// Shared data types for bloodrgb: HID devices and plugin descriptors.
+namespace bloodrgb
+
+@derive(std.Json, std.Eq)
+pub struct HidDevice {
+    path: str,
+    vendor_id: u32,
+    product_id: u32,
+    usage_page: u32,
+    usage: u32,
+    interface: i32,
+    product: str = "",
+    manufacturer: str = "",
+}
+
+/// Plugin descriptor as emitted by the JS host shim (`rjs_describe`) or a native
+/// Blood plugin (`bloodrgb_native_info`). SignalRGB plugin metadata normalizes to this.
+@derive(std.Json)
+pub struct PluginInfo {
+    name: str,
+    publisher: str = "",
+    vendor_ids: Vec<u32> = [],
+    product_ids: Vec<u32> = [],
+    io_type: str = "HID",
+    size: Vec<i32> = [],
+    led_names: Vec<str> = [],
+    led_positions: Vec<Vec<i32>> = [],
+    default_position: Vec<i32> = [],
+    default_scale: f64 = 1.0,
+    documentation: str = "",
+    image_url: str = "",
+    device_type: str = "",
+    param_count: u32 = 0,
+    has_validate: bool = false,
+    has_initialize: bool = false,
+    has_render: bool = false,
+    has_shutdown: bool = false,
+}
+
+/// One plugin found on disk: a SignalRGB JS plugin (.js) or a native Blood plugin (.dll).
+pub struct PluginEntry {
+    path: str,
+    info: PluginInfo,
+    native: bool,
+}
+
+/// A simple canvas effect rendered in native Blood. `Ambience` is a live screen
+/// sample: its canvas comes from `capture.sample_screen` (see `engine.run_js_ambience`
+/// / `engine.run_native_ambience`), not from `effect_color`.
+@derive(Copy)
+pub enum EffectKind { Solid, Rainbow, Wave, Breathing, Gradient, Ambience, Audio }
+
+/// Parameterized native effect. `r,g,b` is the primary color; `r2,g2,b2` is the
+/// gradient end color (unused by the other kinds). For `Ambience`, `r` holds the
+/// monitor index to sample (0 = primary; `g`/`b` are unused), and `effect_color`
+/// yields black because a pure function cannot read the screen.
+@derive(Copy)
+pub struct Effect {
+    kind: EffectKind,
+    r: u8,
+    g: u8,
+    b: u8,
+    r2: u8 = 0,
+    g2: u8 = 0,
+    b2: u8 = 0,
+    audio_solid: bool = false,
+}

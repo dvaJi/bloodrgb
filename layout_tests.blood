@@ -1,0 +1,273 @@
+/// Tests for WS-C: new native effects, layout transforms, playlists and config persistence.
+namespace bloodrgb
+
+test "wave effect hue drifts with tick and row" {
+    let e = parse_effect("wave")
+    assert e.kind is .Wave
+    let (r0, g0, b0) = effect_color(e, 0u32, 0u32, 0u32)
+    assert r0 == 255u8 && g0 == 0u8 && b0 == 0u8
+    let (r1, g1, b1) = effect_color(e, 0u32, 0u32, 20u32)
+    assert r1 == 255u8 && g1 == 255u8 && b1 == 0u8
+    let (r2, g2, b2) = effect_color(e, 0u32, 1u32, 0u32)
+    assert r2 == 255u8 && g2 == 85u8 && b2 == 0u8
+}
+
+test "breathing pulses brightness by tick" {
+    let e = parse_effect("breathing:#ff8800")
+    assert e.kind is .Breathing
+    assert e.r == 255u8 && e.g == 136u8 && e.b == 0u8
+    let (r0, g0, b0) = effect_color(e, 3u32, 4u32, 0u32)
+    assert r0 == 0u8 && g0 == 0u8 && b0 == 0u8
+    let (rPeak, gPeak, bPeak) = effect_color(e, 3u32, 4u32, 31u32)
+    assert rPeak == 255u8 && gPeak == 136u8 && bPeak == 0u8
+    let (rMid, gMid, bMid) = effect_color(e, 3u32, 4u32, 15u32)
+    assert rMid == 123u8 && gMid == 65u8 && bMid == 0u8
+    let e2 = parse_effect("breathing:00ff00")
+    assert e2.kind is .Breathing
+    assert e2.r == 0u8 && e2.g == 255u8 && e2.b == 0u8
+}
+
+test "gradient lerps across x and accepts two hex colors" {
+    let e = parse_effect("gradient:#000000:#ffffff")
+    assert e.kind is .Gradient
+    assert e.r == 0u8 && e.g == 0u8 && e.b == 0u8
+    assert e.r2 == 255u8 && e.g2 == 255u8 && e.b2 == 255u8
+    let (r0, g0, b0) = effect_color(e, 0u32, 5u32, 9u32)
+    assert r0 == 0u8 && g0 == 0u8 && b0 == 0u8
+    let (r8, g8, b8) = effect_color(e, 8u32, 5u32, 9u32)
+    assert r8 == 127u8 && g8 == 127u8 && b8 == 127u8
+    let (r16, g16, b16) = effect_color(e, 16u32, 5u32, 9u32)
+    assert r16 == 255u8 && g16 == 255u8 && b16 == 255u8
+    let (r99, g99, b99) = effect_color(e, 99u32, 5u32, 9u32)
+    assert r99 == 255u8 && g99 == 255u8 && b99 == 255u8
+    let e2 = parse_effect("gradient:ff0000:0000ff")
+    assert e2.kind is .Gradient
+    assert e2.r == 255u8 && e2.g == 0u8 && e2.b == 0u8
+    assert e2.r2 == 0u8 && e2.g2 == 0u8 && e2.b2 == 255u8
+}
+
+test "malformed wave and gradient specs fall back to rainbow" {
+    let bad = parse_effect("gradient:#ff0000")
+    assert bad.kind is .Rainbow
+    let bad2 = parse_effect("gradient:#ff0000:#00")
+    assert bad2.kind is .Rainbow
+    let bad3 = parse_effect("breathing:#xyz")
+    assert bad3.kind is .Rainbow
+    let sol = parse_effect("solid:#ff0000")
+    assert sol.kind is .Solid && sol.r == 255u8 && sol.g == 0u8 && sol.b == 0u8
+}
+
+test "new effects build row-major canvases" {
+    let g = parse_effect("gradient:#000000:#ffffff")
+    let c = make_canvas(g, 3, 2, 0u32)
+    assert c.rgb.len() == 18u64
+    assert c.rgb[0] == 0u8 && c.rgb[1] == 0u8 && c.rgb[2] == 0u8
+    assert c.rgb[3] == 15u8 && c.rgb[6] == 31u8
+    assert c.rgb[9] == 0u8 && c.rgb[12] == 15u8 && c.rgb[15] == 31u8
+    let wv = parse_effect("wave")
+    let cw = make_canvas(wv, 2, 2, 0u32)
+    assert cw.rgb.len() == 12u64
+    let (wr, wg, wb) = effect_color(wv, 0u32, 1u32, 0u32)
+    assert cw.rgb[9] == wr && cw.rgb[10] == wg && cw.rgb[11] == wb
+}
+
+test "transform_canvas identity keeps every pixel" {
+    let g = make_canvas(parse_effect("gradient:#102030:#a0b0c0"), 3, 2, 0u32)
+    let out = transform_canvas(g, LayoutEntry { x: 0, y: 0, scale: 1.0 }, 3, 2)
+    assert out.w == 3 && out.h == 2 && out.rgb.len() == g.rgb.len()
+    for i in 0u64..g.rgb.len() {
+        assert out.rgb[i] == g.rgb[i]
+    }
+}
+
+test "transform_canvas offset samples at entry position" {
+    let g = make_canvas(parse_effect("gradient:#000000:#ffffff"), 5, 3, 0u32)
+    let out = transform_canvas(g, LayoutEntry { x: 2, y: 1, scale: 1.0 }, 2, 1)
+    assert out.w == 2 && out.h == 1 && out.rgb.len() == 6u64
+    assert out.rgb[0] == 31u8 && out.rgb[1] == 31u8 && out.rgb[2] == 31u8
+    assert out.rgb[3] == 47u8 && out.rgb[4] == 47u8 && out.rgb[5] == 47u8
+}
+
+test "transform_canvas flip_h mirrors columns" {
+    let g = make_canvas(parse_effect("gradient:#000000:#ffffff"), 3, 2, 0u32)
+    let out = transform_canvas(g, LayoutEntry { x: 0, y: 0, scale: 1.0, flip_h: true }, 3, 2)
+    assert out.rgb[0] == 31u8 && out.rgb[3] == 15u8 && out.rgb[6] == 0u8
+    assert out.rgb[9] == 31u8 && out.rgb[12] == 15u8 && out.rgb[15] == 0u8
+}
+
+test "transform_canvas flip_v mirrors rows" {
+    let hand = Canvas { w: 2, h: 2, rgb: [10u8, 0u8, 0u8, 20u8, 0u8, 0u8, 30u8, 0u8, 0u8, 40u8, 0u8, 0u8] }
+    let out = transform_canvas(hand, LayoutEntry { x: 0, y: 0, scale: 1.0, flip_v: true }, 2, 2)
+    assert out.rgb[0] == 30u8 && out.rgb[3] == 40u8
+    assert out.rgb[6] == 10u8 && out.rgb[9] == 20u8
+}
+
+test "transform_canvas rotation 90 and 180 rotate the device view" {
+    let hand = Canvas { w: 2, h: 2, rgb: [10u8, 0u8, 0u8, 20u8, 0u8, 0u8, 30u8, 0u8, 0u8, 40u8, 0u8, 0u8] }
+    let r90 = transform_canvas(hand, LayoutEntry { x: 0, y: 0, scale: 1.0, rotation: 90 }, 2, 2)
+    assert r90.rgb[0] == 20u8 && r90.rgb[3] == 40u8
+    assert r90.rgb[6] == 10u8 && r90.rgb[9] == 30u8
+    let r180 = transform_canvas(hand, LayoutEntry { x: 0, y: 0, scale: 1.0, rotation: 180 }, 2, 2)
+    assert r180.rgb[0] == 40u8 && r180.rgb[3] == 30u8
+    assert r180.rgb[6] == 20u8 && r180.rgb[9] == 10u8
+}
+
+test "transform_canvas paints black outside the global canvas" {
+    let g = make_canvas(parse_effect("gradient:#000000:#ffffff"), 3, 2, 0u32)
+    let off = transform_canvas(g, LayoutEntry { x: 10, y: 10, scale: 1.0 }, 3, 2)
+    assert off.rgb.len() == 18u64
+    for i in 0u64..off.rgb.len() {
+        assert off.rgb[i] == 0u8
+    }
+    let partial = transform_canvas(g, LayoutEntry { x: 2, y: 0, scale: 1.0 }, 4, 2)
+    assert partial.rgb[0] == 31u8 && partial.rgb[1] == 31u8 && partial.rgb[2] == 31u8
+    assert partial.rgb[3] == 0u8 && partial.rgb[4] == 0u8 && partial.rgb[5] == 0u8
+}
+
+test "default_entry rescales DefaultPosition and DefaultScale into the canvas" {
+    let e = default_entry(64, 32, 240, 120, 1.5)
+    assert e.device == ""
+    assert e.x == 24 && e.y == 10
+    assert e.rotation == 0 && !e.flip_h && !e.flip_v
+    assert std.f64.abs(e.scale - 0.15) < 1e-9
+    let e2 = default_entry(64, 32, 10, 100, 8.0)
+    assert e2.x == 1 && e2.y == 8
+    assert std.f64.abs(e2.scale - 0.8) < 1e-9
+    let e3 = default_entry(64, 32, -50, 9999, 0.0)
+    assert e3.x == 0 && e3.y == 31 && e3.scale == 1.0
+}
+
+test "global_canvas and layout JSON round-trip" {
+    let l = Layout { global_w: 4, global_h: 3, entries: [LayoutEntry { device: "kbd", x: 1, y: 0, scale: 1.0, rotation: 180, flip_h: true }] }
+    let c = global_canvas(parse_effect("solid:#112233"), 0u32, l)
+    assert c.w == 4 && c.h == 3 && c.rgb.len() == 36u64
+    assert c.rgb[0] == 17u8 && c.rgb[1] == 34u8 && c.rgb[2] == 51u8
+    let j = std.json.encode<Layout>(l)
+    let back = std.json.decode<Layout>(j)?
+    assert back.global_w == 4 && back.global_h == 3
+    assert back.entries.len() == 1
+    assert back.entries[0].device == "kbd"
+    assert back.entries[0].x == 1 && back.entries[0].rotation == 180 && back.entries[0].flip_h
+    let d = std.json.decode<LayoutEntry>("{\"device\":\"mouse\"}")?
+    assert d.x == 0 && d.y == 0 && d.rotation == 0 && !d.flip_h && !d.flip_v
+    assert std.f64.abs(d.scale - 1.0) < 1e-12
+    let dl = std.json.decode<Layout>("{}")?
+    assert dl.global_w == 64 && dl.global_h == 32 && dl.entries.len() == 0
+}
+
+test "playlist next, prev and item_at wrap around" {
+    let p = Playlist {
+        name: "mix",
+        items: [
+            PlayItem { effect: "wave", seconds: 5u32 },
+            PlayItem { effect: "gradient:#ff0000:#00ff00" },
+        ],
+    }
+    assert p.items[1].seconds == 10u32
+    assert next_item(p, 0u64) == 1u64
+    assert next_item(p, 1u64) == 0u64
+    assert next_item(p, 7u64) == 0u64
+    assert prev_item(p, 0u64) == 1u64
+    assert prev_item(p, 1u64) == 0u64
+    assert prev_item(p, 9u64) == 0u64
+    if item_at(p, 0u64) is .Some(it) {
+        assert it.effect == "wave" && it.seconds == 5u32
+    } else {
+        assert false
+    }
+    assert item_at(p, 2u64) is .None
+    let empty = Playlist { name: "", items: [] }
+    assert next_item(empty, 3u64) == 0u64 && prev_item(empty, 3u64) == 0u64
+    assert item_at(empty, 0u64) is .None
+    let back = std.json.decode<Playlist>(std.json.encode<Playlist>(p))?
+    assert back.name == "mix" && back.items.len() == 2
+    assert back.items[0].effect == "wave" && back.items[0].seconds == 5u32
+    let two = std.json.decode<PlayItem>("{\"effect\":\"wave\"}")?
+    assert two.seconds == 10u32
+}
+
+test "settings round-trip through MemFs and fall back to defaults" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/settings.json"
+        let s = Settings {
+            effect: "wave",
+            playlist: "mix",
+            layout: Layout {
+                global_w: 64,
+                global_h: 32,
+                entries: [LayoutEntry { device: "mouse", x: 4, y: 2, scale: 2.0, rotation: 90, flip_h: true }],
+            },
+            params: [ParamOverride { plugin: "mouse", property: "LightingMode", value: "\"Canvas\"" }],
+        }
+        save_settings_at(path, s)
+        let got = load_settings_at(path)
+        assert got.effect == "wave" && got.playlist == "mix"
+        assert got.layout.global_w == 64 && got.layout.global_h == 32
+        assert got.layout.entries.len() == 1
+        assert got.layout.entries[0].device == "mouse"
+        assert got.layout.entries[0].x == 4 && got.layout.entries[0].y == 2
+        assert got.layout.entries[0].rotation == 90 && got.layout.entries[0].flip_h
+        assert !got.layout.entries[0].flip_v
+        assert std.f64.abs(got.layout.entries[0].scale - 2.0) < 1e-12
+        assert got.params.len() == 1
+        assert got.params[0].plugin == "mouse" && got.params[0].property == "LightingMode"
+        assert got.params[0].value == "\"Canvas\""
+
+        let missing = load_settings_at("/cfg/missing.json")
+        assert missing.effect == "rainbow" && missing.playlist == ""
+        assert missing.layout.global_w == 64 && missing.layout.global_h == 32
+        assert missing.layout.entries.len() == 0 && missing.params.len() == 0
+
+        std.sys.write_text("/cfg/bad.json", "{not json") ?? ()
+        let bad = load_settings_at("/cfg/bad.json")
+        assert bad.effect == "rainbow" && bad.layout.entries.len() == 0
+
+        let empty = std.json.decode<Settings>("{}")?
+        assert empty.effect == "rainbow" && empty.playlist == ""
+        assert empty.layout.global_w == 64 && empty.layout.global_h == 32
+        assert empty.layout.entries.len() == 0 && empty.params.len() == 0
+    }
+}
+
+test "config_dir joins LOCALAPPDATA or falls back to current dir" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:/Users/demo/AppData/Local")
+        assert config_dir() == "C:/Users/demo/AppData/Local/bloodrgb"
+    }
+    provide { std.sys.Env.Test } {
+        assert config_dir() == "./bloodrgb"
+    }
+}
+
+test "run_js_layout drives a plugin from a transformed layout view" {
+    provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+        assert src.len() > 0u64
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "testdata/Steelseries_Rival_650_Mouse.js", src)
+        assert rc == 0
+        let info = std.json.decode<PluginInfo>(qjs_describe_json(h))?
+        let effect = parse_effect("gradient:#ff0000:#0000ff")
+        let entry = default_entry(64, 32, 240, 120, 1.5)
+        let writes = run_js_layout(
+            "testdata/Steelseries_Rival_650_Mouse.js",
+            info,
+            "",
+            0,
+            0,
+            effect,
+            1u32,
+            1000u32,
+            true,
+            0,
+            0,
+            0,
+            entry,
+            64,
+            32,
+        )
+        assert writes > 0u64
+    }
+}

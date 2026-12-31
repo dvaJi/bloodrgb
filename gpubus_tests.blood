@@ -1,0 +1,246 @@
+﻿/// Tests for GPU FreeAddressBus host support: `gpubus.blood`, GPU mode in the
+/// JS bus shim (`qjs_bus_set_gpu` / `rjs_bus_set_gpu`), synthetic GPU plugin
+/// scanning/rendering, and lenient live NVAPI GPU-bus checks.
+/// Hardware-lenient: every test passes with or without nvapi64.dll/GPU.
+namespace bloodrgb
+
+@derive(std.Json)
+struct GpuScanSnap {
+    nvidia: bool = false,
+    gpuBus: bool = false,
+    system: bool = false,
+    vendor: i32 = 0,
+    subVendor: i32 = 0,
+    product: i32 = 0,
+    subDevice: i32 = 0,
+    port: i32 = 0,
+    name: str = "",
+}
+
+@derive(std.Json)
+struct GpuBoundSnap {
+    addr: i32 = 0,
+    type: str = "",
+    sys: bool = false,
+    gpu: bool = false,
+    nvidia: bool = false,
+    port: i32 = 0,
+    addrInit: i32 = -1,
+    typeInit: str = "",
+    sysInit: bool = false,
+    gpuInit: bool = false,
+    nvidiaInit: bool = false,
+    renders: i32 = 0,
+    wrote: i32 = 0,
+    wrc: i32 = 0,
+    quick: i32 = 0,
+}
+
+@derive(std.Json)
+struct GpuHostBusState {
+    bound: bool = false,
+    address: i32 = 0,
+    kind: i32 = 0,
+    available: bool = false,
+    gpu: bool = false,
+    isNvidia: bool = false,
+    port: i32 = 0,
+}
+
+test "is_gpu_plugin classifies SMBUS GPU descriptors case-insensitively" {
+    assert is_gpu_plugin(PluginInfo { name: "a", io_type: "SMBUS", device_type: "gpu" })
+    assert is_gpu_plugin(PluginInfo { name: "b", io_type: "smbus", device_type: "GPU" })
+    assert is_gpu_plugin(PluginInfo { name: "c", io_type: "SmBus", device_type: "Gpu" })
+    assert !is_gpu_plugin(PluginInfo { name: "d", io_type: "SMBUS", device_type: "ram" })
+    assert !is_gpu_plugin(PluginInfo { name: "e", io_type: "SMBUS" })
+    assert !is_gpu_plugin(PluginInfo { name: "f", io_type: "HID", device_type: "gpu" })
+}
+
+test "GpuBusBinding JSON round-trip and defaults" {
+    let b = std.json.decode<GpuBusBinding>("{\"gpu\":1,\"address\":66}")?
+    assert b.gpu == 1 && b.address == 66
+    let enc = std.json.encode<GpuBusBinding>(b)
+    assert enc.contains("\"gpu\":1")
+    assert enc.contains("\"address\":66")
+    let d = GpuBusBinding {}
+    assert d.gpu == 0 && d.address == 0
+    let partial = std.json.decode<GpuBusBinding>("{\"address\":73}")?
+    assert partial.gpu == 0 && partial.address == 73
+}
+
+test "qjs_bus_set_gpu validates arguments and clears GPU mode" {
+    provide { std.sys.SystemFs, Qjs } {
+        assert qjs_bus_set_gpu(0, 0, -1) < 0
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_bus_set_gpu(h, -1, -1) == 0
+        assert qjs_bus_set_gpu(h, 0, -3) == -9001
+        assert qjs_bus_set_gpu(h, 0, 256) == -9001
+        assert qjs_bus_set_gpu(h, 99, -1) < 0
+        assert qjs_bus_set_gpu(h, -1, -1) == 0
+        let st = std.json.decode<GpuHostBusState>(qjs_bus_state_json(h))?
+        assert !st.gpu && !st.isNvidia
+    }
+}
+
+test "qjs_bus_set_gpu switches bus identity to the live NVIDIA GPU when present" {
+    provide { std.sys.SystemFs, Qjs, NvBus } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let src = read_exact_bytes("testdata/gpubus/syn_gpu_scan.js")
+        assert qjs_load_module_bytes(h, "testdata/gpubus/syn_gpu_scan.js", src.view_of()) == 0
+        let _ = qjs_defaults(h)
+        if nvbus_available() && nvbus_gpu_count() > 0 {
+            let g0 = nvbus_gpus().get_cloned(0) ?? NvGpu {}
+            assert qjs_bus_set_gpu(h, 0, 3) == 0
+            assert qjs_scan_bus_json(h) == "[66]"
+            let p = std.json.decode<GpuScanSnap>(qjs_call_json(h, "Probe"))?
+            assert p.nvidia && p.gpuBus
+            assert !p.system
+            assert p.vendor == 0x10DE
+            assert p.product == g0.device_id
+            assert p.subVendor == g0.sub_vendor_id
+            assert p.subDevice == g0.sub_device_id
+            assert p.port == 3
+            assert p.name == g0.name
+            let st = std.json.decode<GpuHostBusState>(qjs_bus_state_json(h))?
+            assert st.gpu && st.isNvidia && st.port == 3
+            assert qjs_bus_set_gpu(h, 0, -1) == 0
+            let st2 = std.json.decode<GpuHostBusState>(qjs_bus_state_json(h))?
+            assert st2.gpu && st2.isNvidia && st2.port == 1
+            assert qjs_bus_set_gpu(h, 0, -2) == 0
+            assert (std.json.decode<GpuHostBusState>(qjs_bus_state_json(h))?).port == 0
+            assert qjs_bus_set_gpu(h, -1, -1) == 0
+            assert qjs_scan_bus_json(h) == "[]"
+            let p2 = std.json.decode<GpuScanSnap>(qjs_call_json(h, "Probe"))?
+            assert !p2.nvidia && !p2.gpuBus
+            let st3 = std.json.decode<GpuHostBusState>(qjs_bus_state_json(h))?
+            assert !st3.gpu && !st3.isNvidia
+        } else {
+            assert qjs_bus_set_gpu(h, 0, -1) < 0
+            let st = std.json.decode<GpuHostBusState>(qjs_bus_state_json(h))?
+            assert !st.gpu && !st.isNvidia
+        }
+    }
+}
+
+test "plugin_scan_addresses_gpu scans synthetic GPU plugin when NVAPI present" {
+    provide { std.sys.SystemFs, Qjs, NvBus } {
+        let p = "testdata/gpubus/syn_gpu_scan.js"
+        assert plugin_scan_addresses_gpu(p, -1).len() == 0u64
+        assert plugin_scan_addresses_gpu("testdata/gpubus/missing.js", 0).len() == 0u64
+        assert plugin_scan_addresses_gpu(p, 99).len() == 0u64
+        let bs = plugin_scan_gpu_bindings(p)
+        let first = plugin_first_gpu_binding(p)
+        if nvbus_available() && nvbus_gpu_count() > 0 {
+            let addrs = plugin_scan_addresses_gpu(p, 0)
+            assert addrs.len() == 1u64 && addrs[0] == 0x42
+            assert bs.len() >= 1u64
+            assert bs[0].gpu == 0 && bs[0].address == 0x42
+            assert first.gpu == 0 && first.address == 0x42
+        } else {
+            assert plugin_scan_addresses_gpu(p, 0).len() == 0u64
+            assert bs.len() == 0u64
+            assert first.address == -1
+        }
+    }
+}
+
+test "bound GPU plugin sees GPU identity/address and renders frames" {
+    provide { std.sys.SystemFs, Qjs, NvBus, std.sys.Clock.Live } {
+        let p = "testdata/gpubus/syn_gpu_bound.js"
+        let src = read_exact_bytes(p)
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, p, src.view_of()) == 0
+        let _ = qjs_defaults(h)
+        if nvbus_available() && nvbus_gpu_count() > 0 {
+            assert qjs_bus_set_gpu(h, 0, -1) == 0
+            assert qjs_bus_bind(h, 0x42) == 0
+            let _ = qjs_bind(h, "", 0, 0)
+            let _ = qjs_call_json(h, "Initialize")
+            let snap = std.json.decode<GpuBoundSnap>(qjs_call_json(h, "Probe"))?
+            assert snap.nvidia && snap.gpu && !snap.sys
+            assert snap.addr == 0x42 && snap.type == "Fixed"
+            assert snap.addrInit == 0x42 && snap.typeInit == "Fixed"
+            assert snap.gpuInit && snap.nvidiaInit && !snap.sysInit
+            let canvas = make_canvas(parse_effect("solid:#010203"), 2, 1, 0u32)
+            qjs_set_canvas(h, canvas.rgb, 2, 1)
+            let _ = qjs_call_json(h, "Render")
+            let snap2 = std.json.decode<GpuBoundSnap>(qjs_call_json(h, "Probe"))?
+            assert snap2.renders == 1 && snap2.wrote == 1
+            // Address 0x42 has no device on this test GPU; write must fail
+            // cleanly through NVAPI rather than touching the system SMBus.
+            assert snap2.wrc < 0
+            assert snap2.quick == -1
+            let _ = qjs_call_json(h, "Shutdown")
+
+            let eff = parse_effect("solid:#112233")
+            assert run_js_gpubus(p, 0, 0x42, eff, 2u32, 1000u32, true) == 2u64
+            assert run_js_gpubus(p, 0, 0x42, eff, 0u32, 1000u32, false) == 0u64
+            assert run_js_gpubus(p, 99, 0x42, eff, 2u32, 1000u32, true) == 0u64
+            assert run_js_gpubus(p, -1, 0x42, eff, 2u32, 1000u32, true) == 0u64
+            assert run_js_gpubus("testdata/gpubus/missing.js", 0, 0x42, eff, 2u32, 1000u32, true) == 0u64
+        } else {
+            let eff = parse_effect("solid:#112233")
+            assert run_js_gpubus(p, 0, 0x42, eff, 2u32, 1000u32, true) == 0u64
+        }
+    }
+}
+
+test "GPU bus shim routes writes to the GPU port and rejects on absent addresses" {
+    provide { std.sys.SystemFs, Qjs, NvBus } {
+        if !nvbus_available() || nvbus_gpu_count() == 0 { assert true }
+        else {
+            let p = "testdata/gpubus/syn_gpu_bound.js"
+            let src = read_exact_bytes(p)
+            let h = Qjs.new_host()
+            assert h != 0
+            defer Qjs.free_host(h)
+            assert qjs_load_module_bytes(h, p, src.view_of()) == 0
+            let _ = qjs_defaults(h)
+            assert qjs_bus_set_gpu(h, 0, -2) == 0
+            assert qjs_bus_bind(h, 0x42) == 0
+            let _ = qjs_call_json(h, "Initialize")
+            let _ = qjs_call_json(h, "Render")
+            let snap = std.json.decode<GpuBoundSnap>(qjs_call_json(h, "Probe"))?
+            assert snap.wrc < 0
+            assert snap.quick == -1
+        }
+    }
+}
+
+
+test "ui_render_one routes GPU plugins through the GPU bus branch" {
+    provide { std.sys.SystemFs, Qjs, Native, Capture, std.sys.Clock.Live, Bus, NvBus } {
+        let plugins: Vec<PluginEntry> = [
+            PluginEntry {
+                path: "testdata/gpubus/syn_gpu_bound.js",
+                info: PluginInfo {
+                    name: "Syn GPU Bound",
+                    io_type: "SMBUS",
+                    size: [2, 1],
+                    device_type: "gpu",
+                },
+                native: false,
+            },
+        ].to_vec()
+        let s = UiState { plugins }
+        ui_render_one(mut s)
+        assert s.frames == 1u64
+        assert s.smbus_scanned
+        assert s.smbus_plugin == "Syn GPU Bound"
+        if nvbus_available() && nvbus_gpu_count() > 0 {
+            assert s.smbus_addr == 66
+            assert s.smbus_gpu == 0
+            assert s.status.contains("gpu frame rendered (device gpu=0 0x42)")
+        } else {
+            assert s.smbus_addr == -1
+            assert s.status.contains("(simulated)")
+        }
+        assert ui_smbus_line(s).starts_with("GPU:")
+    }
+}

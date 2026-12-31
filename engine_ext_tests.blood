@@ -1,0 +1,405 @@
+/// Tests for WS-F extensions: multi-device composition, controllable-parameter
+/// overrides and the plugin scan cache.
+namespace bloodrgb
+
+@derive(std.Json)
+struct GainSnap {
+    gain: i32,
+    mode: str,
+}
+
+fn load_rival_info() -> PluginInfo needs { std.sys.Fs, Qjs } {
+    let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+    if src.is_empty() { return PluginInfo { name: "" } }
+    let h = Qjs.new_host()
+    if h == 0 { return PluginInfo { name: "" } }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module(h, "testdata/Steelseries_Rival_650_Mouse.js", src)
+    if rc != 0 { return PluginInfo { name: "" } }
+    let info: PluginInfo = try {
+        std.json.decode<PluginInfo>(qjs_describe_json(h))?
+    } catch { e => PluginInfo { name: "" } }
+    info
+}
+
+const GAIN_WIDGET_JS: str = r#"export function Name() { return "Gain Widget"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x5678]; }
+export function Size() { return [2, 1]; }
+export function ControllableParameters() {
+  return [{ property: "gain", group: "test", label: "Gain", type: "number", default: "1" }];
+}
+export function Render() {
+  if (gain >= 7) device.write([0, gain, 0, 0], 4);
+}
+export function Snapshot() { return { gain: gain, mode: "ok" }; }
+"#
+
+test "layout_entry_for prefers a matching device entry and falls back to default_entry" {
+    let info = PluginInfo { name: "kbd", default_position: [240, 120], default_scale: 1.5 }
+    let l = Layout {
+        global_w: 64,
+        global_h: 32,
+        entries: [
+            LayoutEntry { device: "other", x: 9, y: 9, scale: 2.0 },
+            LayoutEntry { device: "kbd", x: 5, y: 3, scale: 1.0, rotation: 90, flip_v: true },
+        ],
+    }
+    let e = layout_entry_for(l, info)
+    assert e.device == "kbd"
+    assert e.x == 5 && e.y == 3 && e.rotation == 90 && e.flip_v && !e.flip_h
+    let mouse = PluginInfo { name: "mouse", default_position: [240, 120], default_scale: 1.5 }
+    let d = layout_entry_for(l, mouse)
+    assert d.device == "" && d.x == 24 && d.y == 10 && d.rotation == 0
+    assert std.f64.abs(d.scale - 0.15) < 1e-9
+    let bare = PluginInfo { name: "bare" }
+    let d2 = layout_entry_for(l, bare)
+    assert d2.x == 0 && d2.y == 0
+    assert std.f64.abs(d2.scale - 0.1) < 1e-9
+    let empty = Layout { global_w: 64, global_h: 32, entries: [] }
+    let e3 = layout_entry_for(empty, PluginInfo { name: "solo", default_position: [100, 50], default_scale: 2.0 })
+    assert e3.x == 10 && e3.y == 4
+    assert std.f64.abs(e3.scale - 0.2) < 1e-9
+}
+
+test "params_for keeps only overrides for the named plugin" {
+    let s = Settings {
+        params: [
+            ParamOverride { plugin: "mouse", property: "gain", value: "7" },
+            ParamOverride { plugin: "kbd", property: "mode", value: "\"Wave\"" },
+            ParamOverride { plugin: "mouse", property: "mode", value: "\"Canvas\"" },
+        ],
+    }
+    let mouse = params_for(s, "mouse")
+    assert mouse.len() == 2u64
+    assert mouse[0].plugin == "mouse" && mouse[0].property == "gain" && mouse[0].value == "7"
+    assert mouse[1].property == "mode" && mouse[1].value == "\"Canvas\""
+    let kbd = params_for(s, "kbd")
+    assert kbd.len() == 1u64 && kbd[0].property == "mode" && kbd[0].value == "\"Wave\""
+    let none = params_for(s, "nope")
+    assert none.len() == 0u64
+    let empty = params_for(Settings { params: [] }, "mouse")
+    assert empty.len() == 0u64
+}
+
+test "qjs_set_param_json reaches a JS plugin global and changes Render behavior" {
+    provide { Qjs } {
+        let info = std.json.decode<PluginInfo>("{\"name\":\"Gain Widget\",\"size\":[2,1]}")?
+        assert info.name == "Gain Widget"
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let rc = qjs_load_module(h, "/virtual/gain_widget.js", GAIN_WIDGET_JS)
+        assert rc == 0
+        let applied = qjs_defaults(h)
+        assert applied == 1
+        let canvas = make_canvas(parse_effect("solid:#010203"), 2, 1, 0u32)
+        qjs_set_canvas(h, canvas.rgb, 2, 1)
+        // Default gain (1) is below the threshold: Render does not write.
+        let _ = qjs_call_json(h, "Render")
+        assert Qjs.write_count(h) == 0u64
+        let before = std.json.decode<GainSnap>(qjs_call_json(h, "Snapshot"))?
+        assert before.gain == 1 && before.mode == "ok"
+        // Overriding gain to 7 reaches the JS global and makes Render write.
+        qjs_set_param_json(h, "gain", "7")
+        let after = std.json.decode<GainSnap>(qjs_call_json(h, "Snapshot"))?
+        assert after.gain == 7
+        let _ = qjs_call_json(h, "Render")
+        assert Qjs.write_count(h) == 1u64
+    }
+}
+
+test "run_js_with_params applies override globals before Render on a temp-dir plugin" {
+    provide { std.sys.SystemFs, Qjs, Capture, std.sys.Clock.Live } {
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "wsf_params")?
+        defer std.test.TempDir.close_quiet(move t)
+        let plugin_path = std.test.TempDir.join(t, "gain.js")?
+        std.sys.write_text(plugin_path, GAIN_WIDGET_JS) ?? ()
+        let info = std.json.decode<PluginInfo>("{\"name\":\"Gain Widget\",\"size\":[2,1],\"has_render\":true}")?
+        let effect = parse_effect("solid:#010203")
+        let no_override: Vec<ParamOverride> = []
+        let baseline = run_js_with_params(
+            plugin_path, info, "", 0, 0, effect, 1u32, 1000u32, true,
+            0, 0, 0, no_override,
+        )
+        assert baseline == 0u64
+        let overrides: Vec<ParamOverride> = [
+            ParamOverride { plugin: "Gain Widget", property: "gain", value: "7" },
+        ]
+        let forced = run_js_with_params(
+            plugin_path, info, "", 0, 0, effect, 1u32, 1000u32, true,
+            0, 0, 0, overrides,
+        )
+        assert forced == 1u64
+        // The non-param run_js on the same plugin stays at the default gain.
+        let plain = run_js(
+            plugin_path, info, "", 0, 0, effect, 1u32, 1000u32, true,
+            0, 0, 0,
+        )
+        assert plain == 0u64
+        // Layout variant applies the override the same way.
+        let entry = LayoutEntry { x: 0, y: 0, scale: 1.0 }
+        let layout_forced = run_js_layout_params(
+            plugin_path, info, "", 0, 0, effect, 1u32, 1000u32, true,
+            0, 0, 0, entry, 4, 2, overrides,
+        )
+        assert layout_forced == 1u64
+        let layout_plain = run_js_layout(
+            plugin_path, info, "", 0, 0, effect, 1u32, 1000u32, true,
+            0, 0, 0, entry, 4, 2,
+        )
+        assert layout_plain == 0u64
+    }
+}
+
+test "run_js_with_params and run_js_layout_params match run_js on the Rival 650 plugin" {
+    provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
+        let info = load_rival_info()
+        assert info.name == "SteelSeries Rival 650"
+        assert info.has_render && info.has_shutdown
+        let effect = parse_effect("solid:#112233")
+        let plain = run_js(
+            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            1u32, 1000u32, true, 0, 0, 0,
+        )
+        assert plain > 0u64
+        let overrides: Vec<ParamOverride> = [
+            ParamOverride {
+                plugin: "SteelSeries Rival 650",
+                property: "send_delay1",
+                value: "0",
+            },
+        ]
+        let forced = run_js_with_params(
+            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            1u32, 1000u32, true, 0, 0, 0, overrides,
+        )
+        assert forced == plain
+        let entry = default_entry(64, 32, 240, 120, 1.5)
+        let lplain = run_js_layout(
+            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            1u32, 1000u32, true, 0, 0, 0, entry, 64, 32,
+        )
+        assert lplain == plain
+        let lforced = run_js_layout_params(
+            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            1u32, 1000u32, true, 0, 0, 0, entry, 64, 32, overrides,
+        )
+        assert lforced == plain
+    }
+}
+
+test "run_multi_js drives two bindings from one global canvas at 2x single writes" {
+    provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
+        let info = load_rival_info()
+        assert info.name == "SteelSeries Rival 650"
+        let effect = parse_effect("gradient:#ff0000:#0000ff")
+        let single = run_js(
+            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            1u32, 1000u32, true, 0, 0, 0,
+        )
+        assert single > 0u64
+        let layout = Layout {
+            global_w: 64,
+            global_h: 32,
+            entries: [
+                LayoutEntry { device: "SteelSeries Rival 650", x: 0, y: 0, scale: 1.0 },
+                LayoutEntry { device: "SteelSeries Rival 650", x: 20, y: 10, scale: 1.0 },
+            ],
+        }
+        let bindings: Vec<DeviceBinding> = [
+            DeviceBinding {
+                path: "testdata/Steelseries_Rival_650_Mouse.js",
+                info: info.clone(),
+                native: false,
+            },
+            DeviceBinding {
+                path: "testdata/Steelseries_Rival_650_Mouse.js",
+                info: info.clone(),
+                native: false,
+            },
+        ]
+        let multi = run_multi_js(bindings, effect, 1u32, 1000u32, true, layout)
+        assert multi == single * 2u64
+        // A binding whose plugin file is missing is skipped, leaving one device.
+        let mixed: Vec<DeviceBinding> = [
+            DeviceBinding {
+                path: "testdata/Steelseries_Rival_650_Mouse.js",
+                info: info.clone(),
+                native: false,
+            },
+            DeviceBinding {
+                path: "testdata/__missing_plugin__.js",
+                info: info.clone(),
+                native: false,
+            },
+        ]
+        let one = run_multi_js(mixed, effect, 1u32, 1000u32, true, layout)
+        assert one == single
+        let empty: Vec<DeviceBinding> = []
+        assert run_multi_js(empty, effect, 1u32, 1000u32, true, layout) == 0u64
+    }
+}
+
+test "run_multi_js assigns each binding its matching layout entry or default entry" {
+    provide { std.sys.SystemFs, Qjs, Capture, std.sys.Clock.Live } {
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "wsf_multi")?
+        defer std.test.TempDir.close_quiet(move t)
+        let pa = std.test.TempDir.join(t, "a.js")?
+        let pb = std.test.TempDir.join(t, "b.js")?
+        let src_a = r#"export function Name() { return "Multi A Device"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x0001]; }
+export function Size() { return [1, 1]; }
+export function Render() { device.write([1, 2, 3], 3); }
+"#
+        let src_b = r#"export function Name() { return "Multi B Device"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x0002]; }
+export function Size() { return [1, 1]; }
+export function Render() { device.write([4, 5, 6], 3); device.write([7, 8, 9], 3); }
+"#
+        std.sys.write_text(pa, src_a) ?? ()
+        std.sys.write_text(pb, src_b) ?? ()
+        let info_a = std.json.decode<PluginInfo>("{\"name\":\"Multi A Device\",\"size\":[1,1],\"has_render\":true,\"default_position\":[100,50],\"default_scale\":2.0}")?
+        let info_b = std.json.decode<PluginInfo>("{\"name\":\"Multi B Device\",\"size\":[1,1],\"has_render\":true}")?
+        let layout = Layout {
+            global_w: 8,
+            global_h: 4,
+            entries: [LayoutEntry { device: "Multi B Device", x: 2, y: 1, scale: 1.0 }],
+        }
+        let bindings: Vec<DeviceBinding> = [
+            DeviceBinding { path: pa.clone(), info: info_a, native: false },
+            DeviceBinding { path: pb.clone(), info: info_b, native: false },
+        ]
+        let writes = run_multi_js(bindings, parse_effect("solid:#010203"), 2u32, 1000u32, true, layout)
+        // 2 frames: device A writes 1 per frame (2), device B writes 2 per frame (4).
+        assert writes == 6u64
+    }
+}
+
+test "load_plugins_cached evaluates once, replays the cached descriptor and rescans changed files" {
+    provide { std.sys.SystemFs, Qjs, Native, std.sys.Stdio.Capture } {
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "wsf_cache")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        let js_path = std.test.TempDir.join(t, "widget.js")?
+        let cache_path = std.test.TempDir.join(t, "plugins.cache.json")?
+        let src = r#"export function Name() { return "Cache Test Device"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x5678]; }
+export function Size() { return [2, 2]; }
+export function Render() { device.write([0, 0, 0], 3); }
+"#
+        std.sys.write_text(js_path, src) ?? ()
+        let dirs: Vec<str> = [dir.clone()]
+        let first: Vec<PluginEntry> = []
+        load_plugins_cached(dirs, cache_path, mut first)
+        assert first.len() == 1u64
+        assert first[0].info.name == "Cache Test Device"
+        assert first[0].info.size.len() == 2u64 && first[0].info.size[0] == 2
+        assert !first[0].native
+        assert first[0].path.ends_with("widget.js")
+        let cache_txt = std.sys.Fs.read_text(cache_path) ?? ""
+        assert cache_txt.len() > 0u64
+        let cache = std.json.decode<ScanCache>(cache_txt)?
+        assert cache.version == 1u32
+        assert cache.entries.len() == 1u64
+        assert cache.entries[0].path.ends_with("widget.js")
+        assert cache.entries[0].info.name == "Cache Test Device"
+        assert !cache.entries[0].native
+        // Poison the cached descriptor name while keeping path/size/mtime: the
+        // second scan must replay it without evaluating the JS again.
+        let scanned_path = cache.entries[0].path.clone()
+        let scanned_size = cache.entries[0].size
+        let scanned_mtime = cache.entries[0].mtime
+        let poisoned = ScanCache {
+            version: 1u32,
+            entries: [CachedEntry {
+                path: scanned_path,
+                size: scanned_size,
+                mtime: scanned_mtime,
+                native: false,
+                info: PluginInfo { name: "CACHED NAME", size: [1, 1], param_count: 9u32 },
+            }],
+        }
+        std.sys.write_text(cache_path, std.json.encode<ScanCache>(poisoned)) ?? ()
+        let second: Vec<PluginEntry> = []
+        load_plugins_cached(dirs, cache_path, mut second)
+        assert second.len() == 1u64
+        assert second[0].info.name == "CACHED NAME"
+        assert second[0].info.param_count == 9u32
+        assert second[0].path.ends_with("widget.js")
+        // A malformed cache file is ignored and the plugin is evaluated again.
+        std.sys.write_text(cache_path, "{oops") ?? ()
+        let third: Vec<PluginEntry> = []
+        load_plugins_cached(dirs, cache_path, mut third)
+        assert third.len() == 1u64
+        assert third[0].info.name == "Cache Test Device"
+        // Wrong version cache is ignored too.
+        std.sys.write_text(cache_path, "{\"version\":99,\"entries\":[]}") ?? ()
+        let fourth: Vec<PluginEntry> = []
+        load_plugins_cached(dirs, cache_path, mut fourth)
+        assert fourth.len() == 1u64
+        assert fourth[0].info.name == "Cache Test Device"
+        // The cache written back after a fresh scan contains the real descriptor.
+        let final_txt = std.sys.Fs.read_text(cache_path) ?? ""
+        let final_cache = std.json.decode<ScanCache>(final_txt)?
+        assert final_cache.version == 1u32 && final_cache.entries.len() == 1u64
+        assert final_cache.entries[0].info.name == "Cache Test Device"
+    }
+}
+
+test "load_plugins_cached rescans a changed plugin file (size change misses the cache)" {
+    provide { std.sys.SystemFs, Qjs, Native, std.sys.Stdio.Capture } {
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "wsf_cache2")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        let js_path = std.test.TempDir.join(t, "size.js")?
+        let cache_path = std.test.TempDir.join(t, "size.cache.json")?
+        let src = r#"export function Name() { return "Cache Size Device"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x5678]; }
+export function Size() { return [1, 1]; }
+"#
+        std.sys.write_text(js_path, src) ?? ()
+        let dirs: Vec<str> = [dir.clone()]
+        let first: Vec<PluginEntry> = []
+        load_plugins_cached(dirs, cache_path, mut first)
+        assert first.len() == 1u64
+        assert first[0].info.name == "Cache Size Device"
+        let cache_txt = std.sys.Fs.read_text(cache_path) ?? ""
+        let cache = std.json.decode<ScanCache>(cache_txt)?
+        assert cache.entries.len() == 1u64
+        assert cache.entries[0].size > 0u64
+        // A grown file must miss the cache and be re-evaluated.
+        let grown = r#"export function Name() { return "Cache Size Device"; }
+export function VendorId() { return 0x1234; }
+export function ProductId() { return [0x5678]; }
+export function Size() { return [1, 1]; }
+export function Render() {}
+"#
+        assert grown.len() > cache.entries[0].size
+        std.sys.write_text(js_path, grown) ?? ()
+        // Poison the cache entry to detect any false replay.
+        let poisoned = ScanCache {
+            version: 1u32,
+            entries: [CachedEntry {
+                path: cache.entries[0].path.clone(),
+                size: cache.entries[0].size,
+                mtime: cache.entries[0].mtime,
+                native: false,
+                info: PluginInfo { name: "STALE NAME" },
+            }],
+        }
+        std.sys.write_text(cache_path, std.json.encode<ScanCache>(poisoned)) ?? ()
+        let second: Vec<PluginEntry> = []
+        load_plugins_cached(dirs, cache_path, mut second)
+        assert second.len() == 1u64
+        assert second[0].info.name == "Cache Size Device"
+    }
+}

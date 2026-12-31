@@ -1,0 +1,695 @@
+/// Macro input runtime + action-route application.
+///
+/// The shipped SignalRGB Input scripts (`<SignalRGB>/Macroscripts/Inputs/*.js`) define
+/// `this.Name` / `this.Description` / `this.Options` plus one handler (`onApplication`,
+/// `onKey`, `onMouse`, `onLcdInput`) that inspects `event.EventType` / `event.data.*`
+/// and calls `block.trigger()`. This module polls the subset of those events Windows
+/// exposes without a hook:
+///
+///   Foreground App Match     <- ForegroundChanged          (macro_foreground_name)
+///   Application Started      <- AppStarted                (Sys process snapshot)
+///   Application Ended        <- AppEnded                  (Sys process snapshot)
+///   Screen Saver Started/Ended <- *.scr AppStarted/AppEnded
+///   Key Pressed / Word Typed <- KeyDown / KeyUp           (macro_key_down)
+///   Mouse Clicked            <- MouseDown / MouseUp       (macro_mouse_down)
+///   System Idle              <- IdleThreshold / IdleReturn (macro_idle_ms)
+///   System Lock              <- SessionLock / SessionUnlock (macro_is_locked, best-effort)
+///
+/// Not pollable here (documented gaps): Audio Playing, System Sleep/Resume/Logoff,
+/// Effect/Layout/LCD Profile Applied, LCD Button/Dial (these are app-side events the
+/// coordinator can synthesize as InputEvents), window titles for Foreground App Match
+/// (only the exe basename is probed) and TriggerOnLeave tracking / typed-word history.
+namespace bloodrgb
+
+/// Poll-derived (or coordinator-synthesized) input event kinds, mirroring the event
+/// vocabulary the shipped Input scripts switch on.
+@derive(Copy, Eq, Show)
+pub enum InputEventKind {
+    ForegroundChanged,
+    IdleThreshold,
+    IdleReturn,
+    KeyDown,
+    KeyUp,
+    MouseDown,
+    MouseUp,
+    AppStarted,
+    AppEnded,
+    ScreensaverStarted,
+    ScreensaverEnded,
+    AudioChanged,
+    SessionLock,
+    SessionUnlock,
+    SystemSuspend,
+    SystemResume,
+    SystemLogoff,
+    EffectChanged,
+    LayoutChanged,
+    LcdProfileChanged,
+    LcdButton,
+    LcdDial,
+}
+
+/// One input event plus the payload the shipped scripts read from `event.data.*`.
+/// `name` is the exe/process/effect/layout/profile name depending on `kind`.
+@derive(Eq, Show)
+pub struct InputEvent {
+    kind: InputEventKind,
+    name: str = "",
+    key: i32 = 0,
+    button: i32 = 0,
+    idle_ms: u64 = 0,
+    active: bool = false,
+}
+
+/// A plain snapshot of every pollable signal, so `diff_events` stays pure and testable.
+@derive(Eq, Show)
+pub struct InputSnapshot {
+    foreground: str = "",
+    idle_ms: u64 = 0,
+    keys_down: Vec<i32> = [],
+    buttons_down: Vec<i32> = [],
+    process_names: Vec<str> = [],
+}
+
+/// Default idle threshold: 5 minutes, the shipped "System Idle" option default.
+pub const DEFAULT_IDLE_THRESHOLD_MS: u64 = 300000u64
+
+/// State carried across `input_step` polls: last snapshot, lock edge, threshold.
+pub struct InputState {
+    prev: InputSnapshot = InputSnapshot {
+        foreground: "",
+        idle_ms: 0u64,
+        keys_down: [],
+        buttons_down: [],
+        process_names: [],
+    },
+    locked: bool = false,
+    idle_threshold_ms: u64 = DEFAULT_IDLE_THRESHOLD_MS,
+}
+
+fn input_ints_has(xs: Vec<i32>, v: i32) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+fn input_strs_has(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+fn input_is_screensaver(name: str) -> bool {
+    std.text.ascii_lower_str(name).ends_with(".scr")
+}
+
+/// Events between two snapshots using `idle_threshold_ms` as the idle threshold.
+/// Pure: tests build both snapshots by hand. Order is deterministic: foreground,
+/// idle, keys down/up, mouse down/up, processes started/ended, screensaver edges.
+pub fn diff_events_threshold(prev: InputSnapshot, now: InputSnapshot, idle_threshold_ms: u64) -> Vec<InputEvent> {
+    let events: Vec<InputEvent> = []
+
+    if prev.foreground != now.foreground {
+        events.push(InputEvent { kind: .ForegroundChanged, name: now.foreground.clone() })
+    }
+
+    if idle_threshold_ms > 0u64 {
+        if now.idle_ms > idle_threshold_ms && prev.idle_ms <= idle_threshold_ms {
+            events.push(InputEvent { kind: .IdleThreshold, idle_ms: now.idle_ms })
+        } else if prev.idle_ms > idle_threshold_ms && now.idle_ms < prev.idle_ms {
+            events.push(InputEvent { kind: .IdleReturn, idle_ms: now.idle_ms })
+        }
+    }
+
+    for k in now.keys_down {
+        if !input_ints_has(prev.keys_down, k) {
+            events.push(InputEvent { kind: .KeyDown, key: k })
+        }
+    }
+    for k in prev.keys_down {
+        if !input_ints_has(now.keys_down, k) {
+            events.push(InputEvent { kind: .KeyUp, key: k })
+        }
+    }
+
+    for b in now.buttons_down {
+        if !input_ints_has(prev.buttons_down, b) {
+            events.push(InputEvent { kind: .MouseDown, button: b })
+        }
+    }
+    for b in prev.buttons_down {
+        if !input_ints_has(now.buttons_down, b) {
+            events.push(InputEvent { kind: .MouseUp, button: b })
+        }
+    }
+
+    for p in now.process_names {
+        if !input_strs_has(prev.process_names, p) {
+            events.push(InputEvent { kind: .AppStarted, name: p.clone() })
+            if input_is_screensaver(p) {
+                events.push(InputEvent { kind: .ScreensaverStarted, name: p.clone() })
+            }
+        }
+    }
+    for p in prev.process_names {
+        if !input_strs_has(now.process_names, p) {
+            events.push(InputEvent { kind: .AppEnded, name: p.clone() })
+            if input_is_screensaver(p) {
+                events.push(InputEvent { kind: .ScreensaverEnded, name: p.clone() })
+            }
+        }
+    }
+
+    events
+}
+
+/// Events between two snapshots with the default 5-minute idle threshold.
+pub fn diff_events(prev: InputSnapshot, now: InputSnapshot) -> Vec<InputEvent> {
+    diff_events_threshold(prev, now, DEFAULT_IDLE_THRESHOLD_MS)
+}
+
+/// True when virtual-key `vk` is currently held down (probe: `macro_key_down`).
+pub fn probe_key_down(vk: i32) -> bool needs { Macro } {
+    Macro.key_down(vk) == 1
+}
+
+/// True when mouse button `button` is held down: 0 left, 1 right, 2 middle, 3 X1, 4 X2.
+pub fn probe_mouse_down(button: i32) -> bool needs { Macro } {
+    Macro.mouse_down(button) == 1
+}
+
+/// Best-effort Windows session lock state (probe: `macro_is_locked`).
+pub fn session_locked() -> bool needs { Macro } {
+    Macro.is_locked() == 1
+}
+
+/// Samples every pollable signal now: foreground exe, idle ms, held virtual keys
+/// (1..254), held mouse buttons (0..4) and the current process-name snapshot.
+pub fn snapshot_now() -> InputSnapshot needs { Macro, Sys } {
+    let keys: Vec<i32> = []
+    let vk: i32 = 1
+    while vk <= 254 {
+        if Macro.key_down(vk) == 1 {
+            keys.push(vk)
+        }
+        vk += 1
+    }
+    let buttons: Vec<i32> = []
+    let b: i32 = 0
+    while b <= 4 {
+        if Macro.mouse_down(b) == 1 {
+            buttons.push(b)
+        }
+        b += 1
+    }
+    let names = process_names()
+    InputSnapshot {
+        foreground: foreground_process(),
+        idle_ms: idle_ms(),
+        keys_down: keys,
+        buttons_down: buttons,
+        process_names: names,
+    }
+}
+
+/// One poll: samples a fresh snapshot, diffs it against `st.prev`, adds session
+/// lock/unlock edges, then stores the new snapshot in `st`. `idle_threshold_ms == 0`
+/// falls back to `DEFAULT_IDLE_THRESHOLD_MS`.
+pub fn input_step(mut st: InputState, idle_threshold_ms: u64) -> Vec<InputEvent> needs { Macro, Sys } {
+    let threshold: u64 = if idle_threshold_ms == 0u64 { DEFAULT_IDLE_THRESHOLD_MS } else { idle_threshold_ms }
+    let now = snapshot_now()
+    let events = diff_events_threshold(st.prev, now, threshold)
+    let locked_now = session_locked()
+    if locked_now && !st.locked {
+        events.push(InputEvent { kind: .SessionLock })
+    } else if !locked_now && st.locked {
+        events.push(InputEvent { kind: .SessionUnlock })
+    }
+    st.locked = locked_now
+    st.idle_threshold_ms = threshold
+    st.prev = now
+    events
+}
+
+/// A fresh `InputState` already primed with the current snapshot and lock state, so
+/// the first `input_step` only reports changes after priming (instead of one
+/// AppStarted event per already-running process and a ForegroundChanged from "").
+pub fn prime_input_state() -> InputState needs { Macro, Sys } {
+    InputState {
+        prev: snapshot_now(),
+        locked: session_locked(),
+        idle_threshold_ms: DEFAULT_IDLE_THRESHOLD_MS,
+    }
+}
+
+/// Last path segment of `path` with a trailing ".js" removed.
+fn input_script_basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = path.byte(i)
+        if c == 92u8 || c == 47u8 { start = i + 1u64 }
+        i += 1u64
+    }
+    let base: str = path[start..].clone()
+    if base.ends_with(".js") && base.len() > 3u64 {
+        let end: u64 = base.len() - 3u64
+        return base[0..end].clone()
+    }
+    base
+}
+
+fn input_kind_for_name(name: str, kind: InputEventKind) -> bool {
+    match name {
+        "Application Started" => kind is .AppStarted,
+        "Application Ended" => kind is .AppEnded,
+        "System Idle" => kind is .IdleThreshold | .IdleReturn,
+        "Key Pressed" => kind is .KeyDown | .KeyUp,
+        "Word Typed" => kind is .KeyDown,
+        "Mouse Clicked" => kind is .MouseDown | .MouseUp,
+        "Foreground App Match" => kind is .ForegroundChanged,
+        "Audio Playing" => kind is .AudioChanged,
+        "System Lock" => kind is .SessionLock | .SessionUnlock,
+        "System Sleep" => kind is .SystemSuspend,
+        "System Resume" => kind is .SystemResume,
+        "System Logoff" => kind is .SystemLogoff,
+        "Screen Saver Started" => kind is .ScreensaverStarted,
+        "Screen Saver Ended" => kind is .ScreensaverEnded,
+        "Effect Applied" => kind is .EffectChanged,
+        "Layout Applied" => kind is .LayoutChanged,
+        "LCD Profile Applied" => kind is .LcdProfileChanged,
+        "LCD Button Pressed" => kind is .LcdButton,
+        "LCD Dial Turned" => kind is .LcdDial,
+        _ => false,
+    }
+}
+
+/// Maps an Input script's path or display name (`this.Name`) to whether `ev` is the
+/// kind of event that script listens for. Option values are not parsed here; see
+/// `match_input_info` for the option-aware gate.
+pub fn match_input_event(file_or_name: str, ev: InputEvent) -> bool {
+    input_kind_for_name(input_script_basename(file_or_name), ev.kind)
+}
+
+/// Raw `default` value of the `Options` entry whose `property` equals `prop`, if any.
+fn input_option(options: std.json.Value, prop: str) -> Option<std.json.Value> {
+    if !options.is_array() { return .None }
+    let n = options.len()
+    let i: u64 = 0
+    while i < n {
+        let item = std.json.Value.at(options, i) ?? std.json.Value.Null
+        if item.is_object() {
+            if item.get_first_view("property") is .Some(pv) {
+                if pv.as_str() is .Some(pname) {
+                    if pname == prop {
+                        if item.get_first_view("default") is .Some(dv) {
+                            return .Some(dv.to_owned())
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn input_option_bool(options: std.json.Value, prop: str, fallback: bool) -> bool {
+    if input_option(options, prop) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+        if v.as_str() is .Some(s) {
+            if s == "true" || s == "True" || s == "1" { return true }
+            if s == "false" || s == "False" || s == "0" { return false }
+        }
+        if v.as_i64() is .Some(x) { return x != 0i64 }
+    }
+    fallback
+}
+
+fn input_option_str(options: std.json.Value, prop: str, fallback: str) -> str {
+    if input_option(options, prop) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+        if v.as_i64() is .Some(n) { return "${n}" }
+        if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    }
+    fallback.clone()
+}
+
+fn input_option_i64(options: std.json.Value, prop: str, fallback: i64) -> i64 {
+    if input_option(options, prop) is .Some(v) {
+        if v.as_i64() is .Some(x) { return x }
+        if v.as_str() is .Some(s) { return std.num.parse_i64(s) ?? fallback }
+    }
+    fallback
+}
+
+/// Windows virtual-key code for a Macroscripts keycode option string: single
+/// letters/digits, "F1".."F12", numeric codes, and common named keys. `.None` for
+/// "None"/unbound or a name outside this best-effort table.
+pub fn vk_for_key_name(name: str) -> Option<i32> {
+    if name.is_empty() || name == "None" || name == "none" { return .None }
+    let n = name.len()
+    if n == 1u64 {
+        let c = name.byte(0)
+        if c >= 97u8 && c <= 122u8 { return .Some((c - 32u8).to_i32()) }
+        if c >= 65u8 && c <= 90u8 { return .Some(c.to_i32()) }
+        if c >= 48u8 && c <= 57u8 { return .Some(c.to_i32()) }
+        return .None
+    }
+    let numeric = std.num.parse_i64(name) ?? -1i64
+    if numeric >= 0i64 && numeric <= 254i64 { return .Some(numeric.to_i32()) }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with("f") && lower.len() >= 2u64 && lower.len() <= 3u64 {
+        let rest = lower[1..].clone()
+        let fn_num = std.num.parse_i64(rest) ?? 0i64
+        if fn_num >= 1i64 && fn_num <= 12i64 {
+            return .Some(112i32 + (fn_num - 1i64).to_i32())
+        }
+    }
+    match lower {
+        "space" => .Some(32i32),
+        "enter" | "return" => .Some(13i32),
+        "tab" => .Some(9i32),
+        "escape" | "esc" => .Some(27i32),
+        "back space" | "backspace" => .Some(8i32),
+        "delete" | "del" => .Some(46i32),
+        "insert" => .Some(45i32),
+        "home" => .Some(36i32),
+        "end" => .Some(35i32),
+        "page up" => .Some(33i32),
+        "page down" => .Some(34i32),
+        "up" | "arrow up" => .Some(38i32),
+        "down" | "arrow down" => .Some(40i32),
+        "left" | "arrow left" => .Some(37i32),
+        "right" | "arrow right" => .Some(39i32),
+        "shift" => .Some(16i32),
+        "left shift" => .Some(160i32),
+        "right shift" => .Some(161i32),
+        "ctrl" | "control" => .Some(17i32),
+        "left ctrl" | "left control" => .Some(162i32),
+        "right ctrl" | "right control" => .Some(163i32),
+        "alt" => .Some(18i32),
+        "left alt" => .Some(164i32),
+        "right alt" => .Some(165i32),
+        _ => .None,
+    }
+}
+
+/// Mouse button index for a Macroscripts mousecode option: "Left Click" -> 0,
+/// "Right Click" -> 1, "Middle Click" -> 2, "Mouse Button 4"/"X1"/"XButton1" -> 3,
+/// "Mouse Button 5"/"X2"/"XButton2" -> 4, or a numeric index 0..4 / mouse code
+/// 513..524. `.None` for "None"/unbound/unknown.
+pub fn mouse_button_code(target: str) -> Option<i32> {
+    if target.is_empty() { return .None }
+    let lower = std.text.ascii_lower_str(target)
+    if lower == "none" { return .None }
+    let numeric = std.num.parse_i64(lower) ?? -1i64
+    if numeric >= 0i64 && numeric <= 4i64 { return .Some(numeric.to_i32()) }
+    if numeric == 513i64 || numeric == 514i64 { return .Some(0i32) }
+    if numeric == 516i64 || numeric == 517i64 { return .Some(1i32) }
+    if numeric == 519i64 || numeric == 520i64 { return .Some(2i32) }
+    if numeric == 523i64 || numeric == 524i64 { return .Some(3i32) }
+    if lower.contains("left") { return .Some(0i32) }
+    if lower.contains("right") { return .Some(1i32) }
+    if lower.contains("middle") { return .Some(2i32) }
+    if lower.contains("button 4") || lower.contains("button4") { return .Some(3i32) }
+    if lower.contains("button 5") || lower.contains("button5") { return .Some(4i32) }
+    if lower.contains("x1") || lower.contains("xbutton1") { return .Some(3i32) }
+    if lower.contains("x2") || lower.contains("xbutton2") { return .Some(4i32) }
+    .None
+}
+
+/// Option-aware gate for an Input script: true when `ev` would make the shipped
+/// script call `block.trigger()` under its `Options` values. Best-effort: only
+/// options the pollable event payloads can evaluate are applied; window titles,
+/// TriggerOnLeave history, typed-word history and LCD payloads are documented gaps.
+pub fn match_input_info(info: MacroInfo, ev: InputEvent) -> bool {
+    let name: str = if info.name.len() > 0u64 { info.name.clone() } else { input_script_basename(info.file) }
+    if !input_kind_for_name(name, ev.kind) { return false }
+    let opts = info.options
+    match name {
+        "System Idle" => {
+            let on_return = input_option_bool(opts, "TriggerOnReturn", false)
+            let minutes = input_option_i64(opts, "IdleMinutes", 5i64)
+            let threshold_ms: u64 = if minutes > 0i64 { minutes.to_u64() * 60000u64 } else { DEFAULT_IDLE_THRESHOLD_MS }
+            if ev.kind is .IdleThreshold {
+                !on_return && ev.idle_ms > threshold_ms
+            } else if ev.kind is .IdleReturn {
+                on_return
+            } else {
+                false
+            }
+        },
+        "Key Pressed" => {
+            let on_release = input_option_bool(opts, "TriggerOnRelease", false)
+            if ev.kind is .KeyDown {
+                if on_release { return false }
+            } else if ev.kind is .KeyUp {
+                if !on_release { return false }
+            }
+            let target = input_option_str(opts, "targetKeyCombo", "None")
+            match vk_for_key_name(target) {
+                .Some(v) => v == ev.key,
+                .None => false,
+            }
+        },
+        "Mouse Clicked" => {
+            let on_release = input_option_bool(opts, "TargetState", false)
+            if ev.kind is .MouseDown {
+                if on_release { return false }
+            } else if ev.kind is .MouseUp {
+                if !on_release { return false }
+            }
+            let target = input_option_str(opts, "TargetButton", "None")
+            match mouse_button_code(target) {
+                .Some(code) => code == ev.button,
+                .None => false,
+            }
+        },
+        "Application Started" | "Application Ended" => {
+            let target = input_option_str(opts, "TargetEXE", "")
+            if target.is_empty() { return false }
+            let cs = input_option_bool(opts, "CaseSensitiveMatch", false)
+            if cs { ev.name == target } else { std.text.eq_ignore_ascii_case(ev.name, target) }
+        },
+        "Foreground App Match" => {
+            let app = input_option_str(opts, "AppName", "")
+            if app.is_empty() { return false }
+            // Leaving the app needs per-input state; not tracked by this stateless gate.
+            if input_option_bool(opts, "TriggerOnLeave", false) { return false }
+            let target = input_option_str(opts, "MatchTarget", "Exe Name")
+            // Window titles are not probed: only the exe basename is available.
+            if target == "Window Title" { return false }
+            let style = input_option_str(opts, "MatchType", "Case Insensitive")
+            if style == "Exact Match" { ev.name == app }
+            else if style == "Case Sensitive" { ev.name.contains(app) }
+            else { std.text.ascii_lower_str(ev.name).contains(std.text.ascii_lower_str(app)) }
+        },
+        "System Lock" => {
+            let on = input_option_str(opts, "TriggerOn", "Lock")
+            let lower = std.text.ascii_lower_str(on)
+            if lower == "toggle" { return true }
+            if lower == "lock" { return ev.kind is .SessionLock }
+            if lower == "unlock" { return ev.kind is .SessionUnlock }
+            false
+        },
+        "Audio Playing" => {
+            let on_started = input_option_bool(opts, "TriggerOnStarted", true)
+            ev.kind is .AudioChanged && ev.active == on_started
+        },
+        "Effect Applied" => {
+            if input_option_bool(opts, "TriggerOnAny", false) { return true }
+            let target = input_option_str(opts, "TargetEffect", "")
+            if target.is_empty() { return false }
+            std.text.eq_ignore_ascii_case(ev.name, target)
+        },
+        "Layout Applied" => {
+            if input_option_bool(opts, "TriggerOnAny", false) { return true }
+            let target = input_option_str(opts, "TargetLayout", "")
+            if target.is_empty() { return false }
+            ev.name == target
+        },
+        "LCD Profile Applied" => {
+            if input_option_bool(opts, "TriggerOnAny", false) { return true }
+            let target = input_option_str(opts, "TargetProfile", "")
+            if target.is_empty() { return false }
+            ev.name == target
+        },
+        _ => true,
+    }
+}
+
+// ------------------------------------------------------------------ action-route application
+
+/// One device toggle recorded from a `device/enabled/<name>/<on>` action route.
+@derive(std.Json, std.Eq)
+pub struct DeviceEnabled {
+    name: str = "",
+    enabled: bool = true,
+}
+
+/// Native effect specs cycled by NextEffect/PreviousEffect; each is a valid
+/// `parse_effect` spec.
+pub fn action_effect_cycle() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("rainbow")
+    out.push("wave")
+    out.push("breathing:#ff0000")
+    out.push("gradient:#ff0000:#0000ff")
+    out
+}
+
+/// Maps a SignalRGB effect name (from `effect/apply/<name>`) to one of our native
+/// effect specs:
+///   "Rainbow"        -> "rainbow"
+///   "Solid Color"    -> "solid:#ffffff"
+///   "Screen Ambience"-> "ambience" (token kept; parse_effect falls back to rainbow
+///                      until an ambience effect exists)
+///   "Side To Side"   -> "wave"
+///   "Neon Shift"     -> "gradient:#ff0000:#0000ff"
+///   "Breathing"      -> "breathing:#ff0000", "Gradient" -> "gradient:#ff0000:#0000ff"
+/// Our own spec strings ("rainbow", "wave", "solid:#..", "breathing:#..",
+/// "gradient:#..:#..", "#rrggbb") pass through. Unknown names fall back to "rainbow".
+pub fn action_effect_spec(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "rainbow" { return "rainbow" }
+    if lower == "solid color" || lower == "solidcolor" { return "solid:#ffffff" }
+    if lower == "screen ambience" || lower == "screenambience" || lower == "ambience" { return "ambience" }
+    if lower == "side to side" || lower == "sidetoside" { return "wave" }
+    if lower == "neon shift" || lower == "neonshift" { return "gradient:#ff0000:#0000ff" }
+    if lower == "breathing" { return "breathing:#ff0000" }
+    if lower == "gradient" { return "gradient:#ff0000:#0000ff" }
+    if lower == "wave" || lower == "rainbow wave" { return "wave" }
+    if name.starts_with("solid:") || name.starts_with("breathing:") || name.starts_with("gradient:") || name.starts_with("#") {
+        return name.clone()
+    }
+    "rainbow"
+}
+
+fn action_cycle_next(current: str) -> str {
+    let cycle = action_effect_cycle()
+    let n = cycle.len()
+    let i: u64 = 0
+    while i < n {
+        if cycle[i] == current {
+            let next = (i + 1u64) % n
+            return cycle[next].clone()
+        }
+        i += 1u64
+    }
+    cycle[0].clone()
+}
+
+fn action_cycle_prev(current: str) -> str {
+    let cycle = action_effect_cycle()
+    let n = cycle.len()
+    let i: u64 = 0
+    while i < n {
+        if cycle[i] == current {
+            let prev = if i == 0u64 { n - 1u64 } else { i - 1u64 }
+            return cycle[prev].clone()
+        }
+        i += 1u64
+    }
+    cycle[n - 1u64].clone()
+}
+
+fn action_clamp_brightness(v: i64) -> i32 {
+    let c: i64 = if v < 0i64 { 0i64 } else if v > 100i64 { 100i64 } else { v }
+    c.to_i32()
+}
+
+fn action_set_device(mut st: ActionState, name: str, on: bool) {
+    let found = false
+    for d in mut st.device_enabled {
+        if d.name == name {
+            d.enabled = on
+            found = true
+        }
+    }
+    if !found {
+        st.device_enabled.push(DeviceEnabled { name: name.clone(), enabled: on })
+    }
+}
+
+/// In-memory lighting state the macro runtime mutates as action routes arrive.
+/// The coordinator maps `effect` onto the active effect spec, `brightness` onto
+/// global brightness, `paused` onto canvas pause, `playlist` onto the running
+/// playlist, and `layout`/`layout_prev` onto the layout name pair.
+@derive(std.Json)
+pub struct ActionState {
+    effect: str = "rainbow",
+    brightness: i32 = 100,
+    paused: bool = false,
+    shuffle: bool = false,
+    playlist: str = "",
+    preset: str = "",
+    layout: str = "",
+    layout_prev: str = "",
+    lcd_profile: str = "",
+    device_enabled: Vec<DeviceEnabled> = [],
+    last_route: str = "",
+}
+
+/// Applies one routed Macroscripts action to the in-memory lighting state.
+/// Every call also records `std.text.show(route)` in `st.last_route`, so no-op
+/// routes (LCD profiles, View, RaiseWindow, Other) are still observable.
+pub fn apply_route(mut st: ActionState, route: ActionRoute) {
+    st.last_route = std.text.show(route.clone())
+    match route {
+        .ApplyEffect { name } => {
+            st.effect = action_effect_spec(name)
+            st.preset = ""
+        },
+        .NextEffect => { st.effect = action_cycle_next(st.effect) },
+        .PreviousEffect => { st.effect = action_cycle_prev(st.effect) },
+        .ApplyEffectPreset { effect, preset } => {
+            st.effect = action_effect_spec(effect)
+            st.preset = preset.clone()
+        },
+        .SetEffectShuffle { on } => { st.shuffle = on },
+        .SetBrightness { value } => { st.brightness = action_clamp_brightness(value) },
+        .AdjustBrightness { delta } => {
+            let cur: i64 = st.brightness.to_i64()
+            st.brightness = action_clamp_brightness(cur + delta)
+        },
+        .ApplyLayout { name } => {
+            if st.layout != name {
+                st.layout_prev = st.layout.clone()
+                st.layout = name.clone()
+            }
+        },
+        .PreviousLayout => {
+            let cur = st.layout.clone()
+            st.layout = st.layout_prev.clone()
+            st.layout_prev = cur
+        },
+        .ApplyLcdProfile { name } => { st.lcd_profile = name.clone() },
+        .PreviousLcdProfile => { },
+        .NextLcdProfile => { },
+        .View { page } => { },
+        .RaiseWindow => { },
+        .PauseCanvas { paused } => { st.paused = paused },
+        .PlayPlaylist { name } => { st.playlist = name.clone() },
+        .StopPlaylist => { st.playlist = "" },
+        .SetDeviceEnabled { name, on } => { action_set_device(mut st, name, on) },
+        .Other { url } => { },
+    }
+}
+
+/// Runs an Action script, interprets every emitted URL, applies each route to `st`
+/// and returns the routes in emission order (empty when the script fails or emits
+/// nothing; see `macro_error_text`).
+pub fn run_macro_action(file: str, mut st: ActionState) -> Vec<ActionRoute> needs { Macro } {
+    let urls = execute_action(file)
+    let routes: Vec<ActionRoute> = []
+    for u in urls {
+        let r = parse_action_url(u)
+        apply_route(mut st, r)
+        routes.push(r)
+    }
+    routes
+}

@@ -1,0 +1,84 @@
+<head>
+  <title>Solid Color</title>
+  <meta description="Keep it simple with Solid Color. This effect ditches the distractions for a single, steady hue across your entire setup. It’s the straightforward choice for those who want a clean, unified look without the light show."/>
+  <meta publisher="SignalRGB" />
+
+  <meta property="color" label="Color" type="color" min="0" max="360" default="#00BBff" />
+  <meta property="breathe" label="Breathing" type="boolean" default="1" />
+  <meta property="speed" label="Breathing Speed" type="number" min="0" max="100" default="75" />
+</head>
+
+<body style="margin: 0; padding: 0;">
+  <canvas id="exCanvas" width="320" height="200"></canvas>
+</body>
+
+<script>
+  var c = document.getElementById("exCanvas");
+  var ctx = c.getContext("2d");  
+  var width = 320;
+  var height = 200;
+  let gAlpha = 1
+  let gCount = 0
+
+  function update() {
+
+    if(breathe) {
+      gAlpha = Math.sin(gCount) * .5 + .5
+      gCount += Math.PI / 4 * speed / 1000
+      oncolorChanged(1)
+    }
+
+    window.requestAnimationFrame(update);
+  }
+
+  let gColor = [0, 0, 0]
+  function oncolorChanged(check){
+    if(!check) gColor = hexToHSL(color)
+    DrawRect(0, 0, width, height, "black")
+    DrawRect(0, 0, width, height, getColorString(gColor[0], gColor[1], gColor[2], gAlpha))
+  }
+
+  function onbreatheChanged(){
+    if(!breathe){
+      gAlpha = 1
+      oncolorChanged()
+    }
+  }
+
+  function getColorString(hue, sat, lit, alpha) {
+        return `hsla(${hue}, ${sat}%, ${lit}%, ${alpha})`;
+  }
+
+  function DrawRect(x, y, width, height, color) {
+    ctx.beginPath();
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, width, height);
+  };
+
+  function hexToHSL(hex) {
+      const [, r, g, b] = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex) || [];
+      const rgb = [r, g, b].map(x => parseInt(x, 16) / 255);
+      const max = Math.max(...rgb);
+      const min = Math.min(...rgb);
+      const l = (max + min) / 2;
+      
+      if (max === min) return [0, 0, Math.round(l * 100)];
+      
+      const d = max - min;
+      const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      
+      let h;
+      const [nr, ng, nb] = rgb;
+      if (max === nr) h = (ng - nb) / d + (ng < nb ? 6 : 0);
+      else if (max === ng) h = (nb - nr) / d + 2;
+      else h = (nr - ng) / d + 4;
+      
+      return [
+        Math.round(h * 60),
+        Math.round(s * 100),
+        Math.round(l * 100)
+      ];
+    }
+
+  window.requestAnimationFrame(update);
+</script>

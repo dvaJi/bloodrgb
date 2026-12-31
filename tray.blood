@@ -1,0 +1,37 @@
+/// Windows notification-area tray icon (`Tray` service): start/stop, tip text and
+/// a polled event queue (0 none, 1 show clicked, 2 exit clicked).
+namespace bloodrgb
+
+extern service Tray {
+    fn start() -> i32 = "tray_start"
+    fn poll_event() -> i32 = "tray_poll_event"
+    fn set_tip(tip: std.ffi.CStr) -> i32 = "tray_set_tip"
+    fn stop() = "tray_stop"
+}
+
+pub const TRAY_EVENT_NONE: i32 = 0i32
+pub const TRAY_EVENT_SHOW: i32 = 1i32
+pub const TRAY_EVENT_EXIT: i32 = 2i32
+
+/// Starts the tray icon thread (idempotent); false when the icon could not be added.
+pub fn tray_start() -> bool needs { Tray } {
+    Tray.start() == 1
+}
+
+/// Pops the next tray event: 0 none, 1 show (left click / menu Show), 2 exit (menu Exit).
+pub fn tray_poll_event() -> i32 needs { Tray } {
+    Tray.poll_event()
+}
+
+/// Updates the tray tooltip text; false when the tray is not running or the update failed.
+pub fn tray_set_tip(tip: str) -> bool needs { Tray } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(tip) ?? c""
+        Tray.set_tip(c) == 1
+    }
+}
+
+/// Stops the tray icon thread and removes the icon (idempotent).
+pub fn tray_stop() needs { Tray } {
+    Tray.stop()
+}

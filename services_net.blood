@@ -1,0 +1,127 @@
+/// Network service plugins (WLED, SRGBmods-WLC): DiscoveryService forced-IP
+/// probes, controller registry exposure and per-controller UDP rendering.
+namespace bloodrgb
+
+/// One controller record from `service.controllers`, matching the JS bridge
+/// objects WLED/WLC register (`id`, `name`, `ip`, `port`, `streamingPort`,
+/// `mac`, `hostname`, `deviceledcount`, `arch`, `defaultOn`, `defaultBri`).
+/// Unknown JSON keys are ignored; every field defaults when absent.
+@derive(std.Json)
+pub struct ServiceController {
+    id: str = "",
+    name: str = "",
+    ip: str = "",
+    port: i32 = 0,
+    @std.Json(rename: "streamingPort")
+    streaming_port: i32 = 0,
+    mac: str = "",
+    hostname: str = "",
+    deviceledcount: i32 = 0,
+    arch: str = "",
+    @std.Json(rename: "defaultOn")
+    default_on: bool = true,
+    @std.Json(rename: "defaultBri")
+    default_bri: i32 = 128,
+}
+
+/// Decodes one controller document; malformed input yields the default
+/// controller (zero LED count) instead of failing.
+fn decode_controller(json: str) -> ServiceController {
+    std.json.decode<ServiceController>(json) ?? ServiceController {}
+}
+
+/// LED count from a controller JSON document (0 when missing or malformed).
+pub fn controller_ledcount(controller_json: str) -> i32 {
+    let c = decode_controller(controller_json)
+    if c.deviceledcount > 0 { c.deviceledcount } else { 0 }
+}
+
+/// Loads a network service plugin and runs its DiscoveryService. With a
+/// non-empty `force_ip`, calls `discovery.forceDiscover(force_ip)`: WLED/WLC
+/// then GET `http://<ip>:80/json/info` or `/` through the host XmlHttp shim
+/// (synchronous HTTP, no mDNS browsing; an offline host registers nothing).
+/// Returns the controllers registered in `service.controllers`; a missing or
+/// unloadable plugin yields an empty list.
+pub fn discover_service_controllers(path: str, force_ip: str) -> Vec<ServiceController> needs { std.sys.Fs, Qjs } {
+    let src = read_exact_bytes(path)
+    if src.len() == 0u64 { return [] }
+    let h = Qjs.new_host()
+    if h == 0 { return [] }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return [] }
+    let _ = qjs_defaults(h)
+    let setup = qjs_service_setup(h)
+    if setup == 1 && !force_ip.is_empty() {
+        let _ = qjs_service_force_discover(h, force_ip)
+    }
+    let out = qjs_service_controllers_json(h)
+    if out.is_empty() { return [] }
+    std.json.decode<Vec<ServiceController>>(out) ?? []
+}
+
+/// Discovers network service controllers via mDNS (`_wled._tcp.local`): browses for
+/// `timeout_ms`, then runs forced-IP discovery (`discover_service_controllers`)
+/// against each discovered service IP and returns the registered controllers.
+pub fn discover_network_mdns(path: str, timeout_ms: i32) -> Vec<ServiceController> needs { Mdns, std.sys.Fs, Qjs } {
+    let res = mdns_discover_wled(timeout_ms)
+    let out: Vec<ServiceController> = []
+    for s in res.services {
+        if !s.ip.is_empty() {
+            let cs = discover_service_controllers(path.clone(), s.ip.clone())
+            for c in cs { out.push(c.clone()) }
+        }
+    }
+    out
+}
+
+/// Renders a network service plugin for one controller: load, defaults,
+/// install the `controller` global, DiscoveryService globals, simulated bind,
+/// Initialize, then `frames` ticks at `fps` where each tick sets a
+/// `ledcount x 1` canvas (width = controller `deviceledcount` clamped to
+/// 1..=1024, else plugin Size()[0], else 16) and calls Render; Shutdown runs
+/// after the loop. Returns (successful UDP sends, frames rendered). Missing or
+/// invalid JS, or invalid controller JSON, returns (0, 0).
+pub fn run_network_plugin(
+    path: str,
+    controller_json: str,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+) -> (u64, u64) needs { std.sys.Fs, Qjs, std.sys.Clock } {
+    let src = read_exact_bytes(path)
+    if src.len() == 0u64 { return (0u64, 0u64) }
+    let h = Qjs.new_host()
+    if h == 0 { return (0u64, 0u64) }
+    defer Qjs.free_host(h)
+    let rc = qjs_load_module_bytes(h, path, src.view_of())
+    if rc != 0 { return (0u64, 0u64) }
+    let _ = qjs_defaults(h)
+    if qjs_set_controller_json(h, controller_json) != 0 { return (0u64, 0u64) }
+    let _ = qjs_service_setup(h)
+    let _ = qjs_bind(h, "", 0, 0)
+    let _ = qjs_call_json(h, "Initialize")
+    let led = controller_ledcount(controller_json)
+    let info = std.json.decode<PluginInfo>(qjs_describe_json(h)) ?? PluginInfo { name: "" }
+    let size_w: i32 = if info.size.len() >= 2 { info.size[0] } else { 0 }
+    let w: i32 = if led > 0 {
+        if led > 1024 { 1024 } else { led }
+    } else if size_w > 0 {
+        size_w
+    } else {
+        16
+    }
+    let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+    let tick: u32 = 0
+    let rendered: u64 = 0
+    while tick < frames {
+        let canvas = make_canvas(effect, w, 1, tick)
+        qjs_set_canvas(h, canvas.rgb, w, 1)
+        let _ = qjs_call_json(h, "Render")
+        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
+        tick += 1u32
+        rendered += 1u64
+    }
+    let _ = qjs_call_json(h, "Shutdown")
+    (qjs_udp_count(h), rendered)
+}
