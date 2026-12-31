@@ -41,6 +41,43 @@ test "audio_scale_canvas scales bytes by level with clamping" {
     assert audio_scale_canvas(base, 999).rgb[0] == base.rgb[0]
 }
 
+test "audio_spectrum parses colors and has no pure picture" {
+    let a = parse_effect("audio_spectrum")
+    assert a.kind is .AudioSpectrum
+    assert a.r == 255u8 && a.g == 0u8 && a.b == 80u8
+    assert a.r2 == 0u8 && a.g2 == 155u8 && a.b2 == 222u8
+    let s = parse_effect("spectrum")
+    assert s.kind is .AudioSpectrum
+    let c = parse_effect("audio_spectrum:#ff0000:#0000ff")
+    assert c.kind is .AudioSpectrum
+    assert c.r == 255u8 && c.g == 0u8 && c.b == 0u8 && c.r2 == 0u8 && c.g2 == 0u8 && c.b2 == 255u8
+    let bad = parse_effect("audio_spectrum:#ff0000:#00")
+    assert bad.kind is .Rainbow
+    assert effect_color(a, 3u32, 2u32, 5u32) == (0u8, 0u8, 0u8)
+    let canvas = make_canvas(a, 4, 2, 0u32)
+    assert canvas.rgb.len() == 24u64
+    let i: u64 = 0
+    while i < 24u64 { assert canvas.rgb[i] == 0u8; i += 1u64 }
+}
+
+test "audio_spectrum_canvas draws colored bars from band energies" {
+    let e = parse_effect("audio_spectrum:#ff0000:#0000ff")
+    let bands: Vec<u32> = [255u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 128u32].to_vec()
+    let c = audio_spectrum_canvas(e, 80, 10, bands)
+    assert c.rgb.len() == 80u64 * 10u64 * 3u64
+    assert c.rgb[0] == 255u8 && c.rgb[1] == 0u8 && c.rgb[2] == 0u8
+    let br: u64 = (9u64 * 80u64 + 79u64) * 3u64
+    assert c.rgb[br] == 0u8 && c.rgb[br + 1u64] == 0u8 && c.rgb[br + 2u64] == 255u8
+    let tr: u64 = 79u64 * 3u64
+    assert c.rgb[tr] == 0u8 && c.rgb[tr + 1u64] == 0u8 && c.rgb[tr + 2u64] == 0u8
+    let mb: u64 = (9u64 * 80u64 + 40u64) * 3u64
+    assert c.rgb[mb] == 0u8 && c.rgb[mb + 1u64] == 0u8 && c.rgb[mb + 2u64] == 0u8
+    let dark = audio_spectrum_canvas(e, 4, 2, [0u32; 8].to_vec())
+    let k: u64 = 0
+    while k < 24u64 { assert dark.rgb[k] == 0u8; k += 1u64 }
+    assert audio_spectrum_canvas(e, 0, 0, bands).rgb.len() == 0u64
+}
+
 test "run with an audio effect renders through Capture without crashing" {
     provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
         let info = PluginInfo {
@@ -72,5 +109,63 @@ test "run with an audio effect renders through Capture without crashing" {
             [],
         )
         assert writes > 0u64
+    }
+}
+
+test "audio spectrum bands probe returns eight levels and renders through Capture" {
+    provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
+        let bands = audio_spectrum_bands()
+        assert bands.len() == 8u64
+        let live = audio_spectrum_canvas_live(parse_effect("audio_spectrum"), 8, 4)
+        assert live.rgb.len() == 8u64 * 4u64 * 3u64
+        let info = PluginInfo {
+            name: "Spectrum Rival",
+            size: [8, 1],
+            vendor_ids: [1133u32],
+            product_ids: [49301u32],
+            has_initialize: true,
+            has_render: true,
+            has_shutdown: true,
+        }
+        let entry = LayoutEntry { x: 0, y: 0, scale: 1.0 }
+        let writes = run_js_layout_params(
+            "testdata/Steelseries_Rival_650_Mouse.js",
+            info,
+            "",
+            1133,
+            49301,
+            parse_effect("audio_spectrum"),
+            1u32,
+            1000u32,
+            true,
+            0,
+            0,
+            0,
+            entry,
+            8,
+            1,
+            [],
+        )
+        assert writes > 0u64
+    }
+}
+
+test "audio_spectrum follows band energy on a one-row strip" {
+    let e = parse_effect("audio_spectrum:#ff0000:#0000ff")
+    let bands: Vec<u32> = [128u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 255u32].to_vec()
+    let c = audio_spectrum_canvas(e, 8, 1, bands)
+    assert c.rgb[0] == 128u8 && c.rgb[1] == 0u8 && c.rgb[2] == 0u8
+    assert c.rgb[3] == 0u8 && c.rgb[4] == 0u8 && c.rgb[5] == 0u8
+    assert c.rgb[21] == 0u8 && c.rgb[22] == 0u8 && c.rgb[23] == 255u8
+}
+
+test "live_canvas draws audio kinds from one shared sample" {
+    provide { Capture } {
+        let loud = live_canvas(parse_effect("audio:#ff0000"), LiveSample { level: 255 }, 4, 1, 0u32)
+        assert loud.rgb[0] == 255u8 && loud.rgb[1] == 0u8
+        let bars = live_canvas(parse_effect("audio_spectrum:#ff0000:#0000ff"), LiveSample { bands: [200u32; 8].to_vec() }, 8, 1, 0u32)
+        assert bars.rgb[0] == 200u8
+        let plain = live_canvas(parse_effect("solid:#010203"), LiveSample {}, 1, 1, 0u32)
+        assert plain.rgb[0] == 1u8 && plain.rgb[1] == 2u8 && plain.rgb[2] == 3u8
     }
 }

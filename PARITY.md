@@ -18,6 +18,10 @@ matching (done) · **WS-AD** mDNS browse/parse for network discovery (done) · *
 bus backend + JS `bus` shim (done) · **WS-AF** NVAPI GPU I2C/identity transport (done) · **WS-AG** host
 SMBus plugin `Scan(bus)` discovery + bound-bus render in CLI/UI (done) · **WS-AH** NVIDIA GPU
 FreeAddressBus host (private NvAPI Ex transport + GPU bus shim/CLI/UI) (done).
+Round 3 (done, OpenRGB/freeRGB cross-app review): **WS-AI** OpenRGB SDK interop (dropped) ·
+**WS-AJ** native network LEDs LIFX/Yeelight/E1.31/DDP/WLED · **WS-AK** native Gigabyte RGB Fusion 2 USB
+mainboard controller · **WS-AL** freeRGB-style effects (colorcycle/radial/scanner/twinkle + 8-band
+audio_spectrum).
 Cloud features are intentionally out of scope (bloodrgb is 100% free and local-only — see §6).
 Everything else is listed for later waves.
 
@@ -374,6 +378,52 @@ auto-updater. (The cloud-catalog fetch experiment was removed.)
 ## 8. Cross-platform — out of scope (Windows-only per user decision)
 - [ ] Linux/macOS HID, serial, bus backends and UI backends — deferred; Windows is the only target for now
 - [ ] native plugin loading on Linux/macOS (current cdylib loading is Win32-only)
+
+## 9. OpenRGB / freeRGB cross-app features — WS-AI..AL
+Reference: OpenRGB master (Documentation/OpenRGBSDK.md, Controllers/) and freeRGB main (`crates/freergb-net`,
+`gigabyte_fusion2.rs`, effects); live local verification.
+
+- **WS-AI** OpenRGB SDK server/client: dropped. It needs OpenRGB running next to bloodrgb and nothing else used it.
+- [x] **WS-AJ** native network LEDs (`netleds.blood`, `netleds_tests.blood`, 19 tests): LIFX LAN (36-byte
+      header, SetColor 49 B with HSBK + K 3500, SetLightPower 42 B, one power-on + changed-colour / 5 s repeat),
+      Yeelight JSON lines over TCP 55443 (`set_scene` colour + brightness CRLF, about one a second), DDP UDP 4048
+      (RGB/RGBW channel packing w=min, 1440-byte chunks, seq 1..15, PUSH on last, BE offset/len), E1.31 UDP
+      5568 (170 RGB / 128 RGBW pixels per 512-channel universe, pixels never span universes, 0x7000 length
+      fields, CID/source/priority 100/options/sequence, 3 terminated black rounds on release), WLED HTTP
+      `GET /json/info` parse (count/rgbw/ver) then DDP; `network.json` store (`NetLedDevice`, max 32, local
+      private/loopback/link-local IPv4 not .255, protocol/leds/universe/rgbw rules, overlap detection,
+      atomic save, invalid store refused and left unchanged) seeded in `config_dir()`; CLI `netleds list|add|remove|probe|run`;
+      live loopback (`NETLEDS_RECV_OK`, independent Node receivers on all five protocols): probe WLED
+      count=6 rgbw=false v0.15.0, `run --all --frames 2` -> 5 devices/13 packets, receiver validated
+      ddp=4, e131=2 data + e131term=3, lifxPower=1/lifxColor=1, yeelight=2, wledInfo=2/wledDdp=4
+- [~] network LED gaps: no real strip/lamp hardware — loopback receivers only; explicit addresses (no mDNS/SSDP);
+      WLED run path fetches info from fixed port 80 (probe allows a port); Yeelight replies not drained;
+      no IPv6 targets; fixed "bloodrgb" E1.31 CID; LIFX unchanged colour repeats after a 5 s wall-clock check
+- [x] **WS-AK** native Gigabyte RGB Fusion 2 USB (`gigabyte.blood`, `gigabyte_tests.blood`, 14 tests):
+      variants `048d:5711` (6 channels/256 LEDs), `048d:5702/8297/8950` (2/1024), `0414:a100` (1/1024);
+      64-byte feature reports with ID 0xCC (`0x60` info, `0x61` extended calibration for 5711, `0x34` length
+      classes preserving untouched nibbles, `0x32` ownership mask, `0x58/59/62/63/64/65` 19-LED direct
+      packets with LE byte offset + calibrated colour order), volatile mode-0 restore, Windows GetFeature
+      buffer seeded with report ID 0xCC; CLI `fusion2-info`, `fusion2-run --leds ... [--write-lengths]
+      [--no-restore]`; live on this machine's 048d:5711 (Gigabyte X870): `fusion2-info` ->
+      `IT5711-GIGABYTE V1.0.29.6`, 6 channels, orders h0/1/2/4/5 = 1,0,2 and h3 = 0,1,2;
+      `fusion2-run --leds 1 --effect solid:#000000 --frames 1` -> sent=5 ok=true (info, ext calib, mask 0x01,
+      1 direct packet, mode-0 restore) and a follow-up `fusion2-info` still decodes. SignalRGB's shipped
+      `Gigabyte_Motherboard_Controller.js` only lists 0x5702/0x8297, so 0x5711 is new coverage
+- [~] Fusion 2 gaps: colour changes not visually confirmed (only protocol success + health re-probe); only
+      ARGB headers 0..5 driven (onboard/12V fixed zones and firmware effects remain); ASUS Aura USB /
+      ASRock Polychrome USB adapters and SMBus DRAM/GPU families from OpenRGB not implemented yet
+- [x] **WS-AL** freeRGB-style native effects (`effects.blood`, `types.blood`, `engine.blood`,
+      `vendor/capture_win.c`, `capture.blood`, tests in `effects_free_tests.blood` + `audio_effect_tests.blood`):
+      `colorcycle`/`color_cycle` (uniform 300-tick hue cycle), `radial`/`radial_rainbow` (canvas-centre rings
+      via f32 sqrt), `scanner[#color[#bg]]` (3-column fading head on 36-column span), `twinkle[#color[#bg]]`
+      (hashed 48-tick phases, 12-tick fade, deterministic u64 hash), `audio_spectrum`/`spectrum[#low[#high]]`
+      (8-band Goertzel capture 60..3400 Hz returned packed u64, bottom-up bars coloured low->high, injected
+      band canvas unit-tested), labels/wire names in UI/MCP/CLI display, CLI smoke all 5 specs via `run --sim`
+      (32 writes each); full suite 382 tests; live audio probe returns 8 bands (machine input is silent)
+- [~] effect gaps: new kinds are custom-spec/CLI/MCP only (UI menu stays the original six tiles); no
+      timeline/layers effects; audio capture opens the recording device per frame (40 ms burst probe, no
+      continuous FFT thread); audio_spectrum output verifies structurally on a silent input
 
 ## Beyond SignalRGB (ours)
 - [x] native Blood plugin system: compiled `bloodrgb_native_*` cdylib ABI (no JS engine, faster default)

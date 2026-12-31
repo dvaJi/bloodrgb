@@ -58,7 +58,11 @@ pub fn audio_scale_canvas(c: Canvas, level: i32) -> Canvas {
 /// One audio-reactive frame: a solid base color or rainbow modulated by the live
 /// `audio_level()` RMS value (0..255; unavailable audio yields black).
 fn audio_canvas(effect: Effect, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
-    let lvl = audio_level()
+    audio_level_canvas(effect, w, hh, tick, audio_level())
+}
+
+/// The audio-reactive frame for an already sampled level `lvl`.
+fn audio_level_canvas(effect: Effect, w: i32, hh: i32, tick: u32, lvl: i32) -> Canvas {
     let base = if effect.audio_solid {
         Effect { kind: .Solid, r: effect.r, g: effect.g, b: effect.b }
     } else {
@@ -68,13 +72,91 @@ fn audio_canvas(effect: Effect, w: i32, hh: i32, tick: u32) -> Canvas needs { Ca
     audio_scale_canvas(c, lvl)
 }
 
+/// Spectrum canvas from 8 band energies (0..255, bass to treble): vertical bars
+/// grow from the bottom row, colored from the effect's primary (low) to
+/// secondary (high) color, black where the band is silent. A one-row canvas has no
+/// room for bars, so there each band's brightness follows its energy instead.
+pub fn audio_spectrum_canvas(effect: Effect, w: i32, hh: i32, bands: Vec<u32>) -> Canvas {
+    let rgb: Vec<u8> = []
+    if w > 0 && hh > 0 {
+        let uw: u32 = w.to_u32()
+        let uh: u32 = hh.to_u32()
+        for y in 0u32..uh {
+            let need: u32 = if uh == 1u32 { 1u32 } else { (uh - y) * 255u32 / uh }
+            for x in 0u32..uw {
+                let bi: u64 = ((x * 8u32) / uw).to_u64()
+                let idx: u64 = if bi >= 8u64 { 7u64 } else { bi }
+                let energy: u32 = if idx < bands.len() { bands[idx] } else { 0u32 }
+                if energy >= need && energy > 0u32 {
+                    let inv: u32 = 7u32 - idx.to_u32()
+                    let r: u32 = (effect.r.to_u32() * inv + effect.r2.to_u32() * idx.to_u32()) / 7u32
+                    let g: u32 = (effect.g.to_u32() * inv + effect.g2.to_u32() * idx.to_u32()) / 7u32
+                    let b: u32 = (effect.b.to_u32() * inv + effect.b2.to_u32() * idx.to_u32()) / 7u32
+                    let level: u32 = if uh > 1u32 || energy > 255u32 { 255u32 } else { energy }
+                    rgb.push((r * level / 255u32).to_u8())
+                    rgb.push((g * level / 255u32).to_u8())
+                    rgb.push((b * level / 255u32).to_u8())
+                } else {
+                    rgb.push(0u8)
+                    rgb.push(0u8)
+                    rgb.push(0u8)
+                }
+            }
+        }
+    }
+    Canvas { w, h: hh, rgb }
+}
+
+pub fn audio_spectrum_canvas_live(effect: Effect, w: i32, hh: i32) -> Canvas needs { Capture } {
+    let bands = audio_spectrum_bands()
+    audio_spectrum_canvas(effect, w, hh, bands)
+}
+
 /// Frame canvas for an effect: audio-reactive kinds sample `Capture`, everything
 /// else is the pure `make_canvas`.
 fn frame_canvas(effect: Effect, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
     if effect.kind is .Audio {
         return audio_canvas(effect, w, hh, tick)
     }
+    if effect.kind is .AudioSpectrum {
+        return audio_spectrum_canvas_live(effect, w, hh)
+    }
     make_canvas(effect, w, hh, tick)
+}
+
+/// What one tick of an audio effect hears. Sampling records for tens of
+/// milliseconds, so loops over several devices take one sample per tick.
+pub struct LiveSample {
+    level: i32 = 0,
+    bands: Vec<u32> = [],
+}
+
+/// Samples what `effect` needs for one tick (nothing for non-audio kinds).
+pub fn live_sample(effect: Effect) -> LiveSample needs { Capture } {
+    if effect.kind is .Audio { return LiveSample { level: audio_level() } }
+    if effect.kind is .AudioSpectrum { return LiveSample { bands: audio_spectrum_bands() } }
+    LiveSample {}
+}
+
+/// The frame of any effect kind for one device: audio kinds draw `sample`,
+/// ambience samples the screen, everything else is the pure `make_canvas`.
+pub fn live_canvas(effect: Effect, sample: LiveSample, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
+    if effect.kind is .Audio { return audio_level_canvas(effect, w, hh, tick, sample.level) }
+    if effect.kind is .AudioSpectrum { return audio_spectrum_canvas(effect, w, hh, sample.bands) }
+    if effect.kind is .Ambience { return ambience_canvas(effect.r.to_i32(), w, hh, tick) }
+    make_canvas(effect, w, hh, tick)
+}
+
+/// Sleeps for what is left of a frame that began at `started_ns` (0 fps = no pacing).
+pub fn pace_frame(started_ns: u64, fps: u32) needs { std.sys.Clock } {
+    if fps == 0u32 { return }
+    let interval: u64 = 1_000_000_000u64 / fps.to_u64()
+    let now = std.sys.Clock.now()
+    let spent: u64 = if now > started_ns { now - started_ns } else { 0u64 }
+    if spent < interval {
+        let ms: u64 = (interval - spent) / 1_000_000u64
+        if ms > 0u64 { std.time.sleep(std.time.millis(ms.to_i64())) }
+    }
 }
 
 /// Binds a JS host to its device:

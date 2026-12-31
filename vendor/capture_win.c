@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,8 +178,9 @@ static uint64_t capture_isqrt(uint64_t n) {
 
 // Opens the default recording device at `rate` Hz, mono 16-bit, records a short
 // burst and returns its RMS level scaled to 0..255 (-1 when the device cannot
-// be opened).
-static int32_t capture_audio_try(uint32_t rate) {
+// be opened). When `out_bands` is non-null it also fills 8 logarithmic Goertzel
+// band energies (60 Hz .. 3.4 kHz), each 0..255, packed one byte per band.
+static int32_t capture_audio_measure(uint32_t rate, uint64_t *out_bands) {
     WAVEFORMATEX wfx;
     memset(&wfx, 0, sizeof(wfx));
     wfx.wFormatTag = WAVE_FORMAT_PCM;
@@ -209,6 +211,7 @@ static int32_t capture_audio_try(uint32_t rate) {
     hdr.dwBufferLength = bytes;
 
     int32_t result = -1;
+    if (out_bands != NULL) { *out_bands = 0u; }
     if (waveInPrepareHeader(hwi, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
         if (waveInAddBuffer(hwi, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
             if (waveInStart(hwi) == MMSYSERR_NOERROR) {
@@ -235,6 +238,39 @@ static int32_t capture_audio_try(uint32_t rate) {
                     result = (int32_t)((rms * 255u) / 32768u);
                     if (result < 0) { result = 0; }
                     if (result > 255) { result = 255; }
+                    if (out_bands != NULL) {
+                        static const double band_hz[8] = {
+                            60.0, 120.0, 240.0, 480.0, 960.0, 1600.0, 2400.0, 3400.0
+                        };
+                        const double tau = 6.28318530717958647692;
+                        uint64_t packed = 0u;
+                        for (int32_t b = 0; b < 8; b++) {
+                            double f = band_hz[b];
+                            double nyquist = (double)rate * 0.45;
+                            if (f > nyquist) { f = nyquist; }
+                            double w = tau * f / (double)rate;
+                            double coeff = 2.0 * cos(w);
+                            double s1 = 0.0;
+                            double s2 = 0.0;
+                            for (size_t i = 0; i < samples; i++) {
+                                double x = (double)buf[i] / 32768.0;
+                                double s0 = x + coeff * s1 - s2;
+                                s2 = s1;
+                                s1 = s0;
+                            }
+                            double power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+                            if (power < 0.0) { power = 0.0; }
+                            double amp = sqrt(power) * 2.0 / (double)samples;
+                            if (amp < 0.0) { amp = 0.0; }
+                            if (amp > 1.0) { amp = 1.0; }
+                            double norm = sqrt(amp);
+                            int32_t level_byte = (int32_t)(norm * 255.0);
+                            if (level_byte < 0) { level_byte = 0; }
+                            if (level_byte > 255) { level_byte = 255; }
+                            packed |= ((uint64_t)level_byte) << (8 * b);
+                        }
+                        *out_bands = packed;
+                    }
                 }
             }
         }
@@ -246,6 +282,10 @@ static int32_t capture_audio_try(uint32_t rate) {
     return result;
 }
 
+static int32_t capture_audio_try(uint32_t rate) {
+    return capture_audio_measure(rate, NULL);
+}
+
 // RMS level (0..255) of the default recording device; -1 when no device can be
 // opened. Never blocks more than ~a few hundred milliseconds.
 int32_t capture_audio_level(void) {
@@ -254,4 +294,15 @@ int32_t capture_audio_level(void) {
     if (level < 0) { level = capture_audio_try(44100u); }
     if (level < 0) { level = capture_audio_try(48000u); }
     return level;
+}
+
+// Eight 0..255 Goertzel band energies packed into a uint64 (band i in byte i),
+// or 0 when no recording device can be opened.
+uint64_t capture_audio_spectrum(void) {
+    if (waveInGetNumDevs() == 0u) { return 0u; }
+    uint64_t packed = 0u;
+    int32_t level = capture_audio_measure(8000u, &packed);
+    if (level < 0) { level = capture_audio_measure(44100u, &packed); }
+    if (level < 0) { level = capture_audio_measure(48000u, &packed); }
+    return level < 0 ? 0u : packed;
 }

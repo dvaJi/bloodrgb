@@ -1,0 +1,533 @@
+/// Tests for netleds.blood: device validation, store persistence, and the
+/// LIFX, Yeelight, DDP, E1.31 and WLED wire encoders. No test opens a socket:
+/// the runtime `netled_run` / `wled_fetch_info` paths are exercised live only.
+namespace bloodrgb
+
+fn fill_bytes(value: u8, count: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..count { v.push(value) }
+    v
+}
+
+fn vec_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn dev(name: str, address: str, protocol: str, leds: u32, universe: u32, rgbw: bool) -> NetLedDevice {
+    NetLedDevice { name: name.clone(), address: address.clone(), protocol: protocol.clone(), leds, universe, rgbw }
+}
+
+fn addr_of(i: u32) -> str {
+    let s: str = "10.0.0."
+    std.text.push_u64(mut s, i.to_u64())
+    s
+}
+
+fn name_of(i: u32) -> str {
+    let s: str = "dev"
+    std.text.push_u64(mut s, i.to_u64())
+    s
+}
+
+test "lifx set_color packet has the documented layout" {
+    let p = lifx_set_color_packet(255u8, 0u8, 0u8)
+    assert p.len() == 49u64
+    assert p[0] == 49u8 && p[1] == 0u8
+    assert p[2] == 0x00u8 && p[3] == 0x14u8
+    assert p[4] == 0x42u8 && p[5] == 0x47u8 && p[6] == 0x52u8 && p[7] == 0x46u8
+    // target, reserved, flags and the rest of the header are zero
+    let i: u64 = 8u64
+    while i < 32u64 {
+        assert p[i] == 0u8
+        i += 1u64
+    }
+    assert p[32] == 102u8 && p[33] == 0u8
+    assert p[34] == 0u8 && p[35] == 0u8
+    // payload: reserved 0, HSBK little-endian, duration 0
+    assert p[36] == 0u8
+    assert p[37] == 0u8 && p[38] == 0u8 // red hue 0
+    assert p[39] == 0xffu8 && p[40] == 0xffu8 // saturation 65535
+    assert p[41] == 0xffu8 && p[42] == 0xffu8 // brightness 65535
+    assert p[43] == 0xacu8 && p[44] == 0x0du8 // kelvin 3500
+    assert p[45] == 0u8 && p[46] == 0u8 && p[47] == 0u8 && p[48] == 0u8
+    // green: hue 21845 = 0x5555
+    let pg = lifx_set_color_packet(0u8, 255u8, 0u8)
+    assert pg.len() == 49u64
+    assert pg[37] == 0x55u8 && pg[38] == 0x55u8
+    // blue: hue 43691 = 0xaaab
+    let pb = lifx_set_color_packet(0u8, 0u8, 255u8)
+    assert pb[37] == 0xabu8 && pb[38] == 0xaau8
+}
+
+test "lifx set_light_power packet has the documented layout" {
+    let on = lifx_set_power_packet(true)
+    assert on.len() == 42u64
+    assert on[0] == 42u8 && on[1] == 0u8
+    assert on[2] == 0x00u8 && on[3] == 0x14u8
+    assert on[4] == 0x42u8 && on[5] == 0x47u8 && on[6] == 0x52u8 && on[7] == 0x46u8
+    let i: u64 = 8u64
+    while i < 32u64 {
+        assert on[i] == 0u8
+        i += 1u64
+    }
+    assert on[32] == 117u8 && on[33] == 0u8
+    assert on[34] == 0u8 && on[35] == 0u8
+    assert on[36] == 0xffu8 && on[37] == 0xffu8
+    assert on[38] == 0u8 && on[39] == 0u8 && on[40] == 0u8 && on[41] == 0u8
+    let off = lifx_set_power_packet(false)
+    assert off.len() == 42u64
+    assert off[32] == 117u8 && off[33] == 0u8
+    assert off[36] == 0u8 && off[37] == 0u8
+    assert off[38] == 0u8 && off[39] == 0u8 && off[40] == 0u8 && off[41] == 0u8
+}
+
+test "lifx hsbk converts the standard colours" {
+    let black = lifx_hsbk(0u8, 0u8, 0u8)
+    assert black[0] == 0u16 && black[1] == 0u16 && black[2] == 0u16 && black[3] == 3500u16
+    let white = lifx_hsbk(255u8, 255u8, 255u8)
+    assert white[0] == 0u16 && white[1] == 0u16 && white[2] == 65535u16 && white[3] == 3500u16
+    let red = lifx_hsbk(255u8, 0u8, 0u8)
+    assert red[0] == 0u16 && red[1] == 65535u16 && red[2] == 65535u16 && red[3] == 3500u16
+    let green = lifx_hsbk(0u8, 255u8, 0u8)
+    assert green[0] == 21845u16 && green[1] == 65535u16 && green[2] == 65535u16 && green[3] == 3500u16
+    let blue = lifx_hsbk(0u8, 0u8, 255u8)
+    assert blue[0] == 43691u16 && blue[1] == 65535u16 && blue[2] == 65535u16 && blue[3] == 3500u16
+    let grey = lifx_hsbk(128u8, 128u8, 128u8)
+    assert grey[0] == 0u16 && grey[1] == 0u16 && grey[2] == 32896u16 && grey[3] == 3500u16
+}
+
+test "yeelight set_rgb and set_power lines match the spec" {
+    assert yeelight_set_rgb_line(7u32, 1u8, 2u8, 3u8) == "{\"id\":7,\"method\":\"set_rgb\",\"params\":[66051,\"sudden\",0]}\r\n"
+    assert yeelight_set_rgb_line(1u32, 255u8, 255u8, 255u8) == "{\"id\":1,\"method\":\"set_rgb\",\"params\":[16777215,\"sudden\",0]}\r\n"
+    assert yeelight_set_rgb_line(2u32, 0u8, 0u8, 0u8) == "{\"id\":2,\"method\":\"set_rgb\",\"params\":[0,\"sudden\",0]}\r\n"
+    assert yeelight_set_power_line(3u32, true) == "{\"id\":3,\"method\":\"set_power\",\"params\":[\"on\",\"sudden\",0]}\r\n"
+    assert yeelight_set_power_line(4u32, false) == "{\"id\":4,\"method\":\"set_power\",\"params\":[\"off\",\"sudden\",0]}\r\n"
+}
+
+test "ddp single packet byte for byte for rgb and rgbw" {
+    let data: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    let (pkts, next) = ddp_packets_bytes(data, false, 0u32)
+    assert pkts.len() == 1u64
+    assert next == 1u32
+    let expected: Vec<u8> = [0x41u8, 1u8, 0x0bu8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 6u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    assert vec_bytes_eq(pkts[0], expected)
+    let four: Vec<u8> = [9u8, 9u8, 9u8, 9u8]
+    let (pkts2, next2) = ddp_packets_bytes(four, true, 1u32)
+    assert pkts2.len() == 1u64
+    assert pkts2[0].len() == 14u64
+    assert pkts2[0][0] == 0x41u8 && pkts2[0][1] == 2u8 && pkts2[0][2] == 0x1bu8 && pkts2[0][3] == 1u8
+    assert pkts2[0][8] == 0u8 && pkts2[0][9] == 4u8
+    assert next2 == 2u32
+    let empty: Vec<u8> = []
+    let (none, n0) = ddp_packets_bytes(empty, false, 5u32)
+    assert none.len() == 0u64 && n0 == 5u32
+}
+
+test "ddp splits long frames and only the last packet pushes" {
+    let data = fill_bytes(7u8, 1500u64)
+    let (pkts, next) = ddp_packets_bytes(data, false, 14u32)
+    assert pkts.len() == 2u64
+    assert pkts[0].len() == 1450u64 && pkts[1].len() == 70u64
+    assert pkts[0][0] == 0x40u8 && pkts[0][1] == 15u8 && pkts[0][2] == 0x0bu8 && pkts[0][3] == 1u8
+    assert pkts[0][4] == 0u8 && pkts[0][5] == 0u8 && pkts[0][6] == 0u8 && pkts[0][7] == 0u8
+    assert pkts[0][8] == 0x05u8 && pkts[0][9] == 0xa0u8
+    assert pkts[1][0] == 0x41u8 && pkts[1][1] == 1u8 && pkts[1][2] == 0x0bu8 && pkts[1][3] == 1u8
+    assert pkts[1][4] == 0u8 && pkts[1][5] == 0u8 && pkts[1][6] == 0x05u8 && pkts[1][7] == 0xa0u8
+    assert pkts[1][8] == 0u8 && pkts[1][9] == 0x3cu8
+    assert next == 1u32
+}
+
+test "pixels_to_channels and ddp_packets handle rgbw" {
+    let rgb: Vec<u8> = [10u8, 30u8, 20u8, 10u8, 30u8, 20u8]
+    let out = pixels_to_channels(rgb, true)
+    let expected: Vec<u8> = [0u8, 20u8, 10u8, 10u8, 0u8, 20u8, 10u8, 10u8]
+    assert vec_bytes_eq(out, expected)
+    let plain = pixels_to_channels(rgb, false)
+    assert vec_bytes_eq(plain, rgb)
+    let (pkts, next) = ddp_packets(rgb, true, 0u32)
+    assert pkts.len() == 1u64
+    assert pkts[0].len() == 18u64
+    assert pkts[0][2] == 0x1bu8 && pkts[0][1] == 1u8 && next == 1u32
+    assert pkts[0][9] == 8u8
+    assert pkts[0][10] == 0u8 && pkts[0][11] == 20u8 && pkts[0][12] == 10u8 && pkts[0][13] == 10u8
+}
+
+test "e131 full universe packet is 638 bytes at fixed offsets" {
+    let cid: [u8; 16] = [0xabu8; 16]
+    let channels = fill_bytes(5u8, 512u64)
+    let p = e131_packet(cid, "freeRGB", 0x0102u16, 7u8, false, channels)
+    assert p.len() == 638u64
+    assert p[0] == 0x00u8 && p[1] == 0x10u8 && p[2] == 0u8 && p[3] == 0u8
+    let tag: str = "ASC-E1.17"
+    let i: u64 = 0u64
+    while i < tag.len() {
+        assert p[4u64 + i] == tag.byte(i)
+        i += 1u64
+    }
+    assert p[13] == 0u8 && p[14] == 0u8 && p[15] == 0u8
+    assert p[16] == 0x72u8 && p[17] == 0x6eu8
+    assert p[18] == 0u8 && p[19] == 0u8 && p[20] == 0u8 && p[21] == 4u8
+    let c: u64 = 0u64
+    while c < 16u64 {
+        assert p[22u64 + c] == 0xabu8
+        c += 1u64
+    }
+    assert p[38] == 0x72u8 && p[39] == 0x58u8
+    assert p[40] == 0u8 && p[41] == 0u8 && p[42] == 0u8 && p[43] == 2u8
+    let src: str = "freeRGB"
+    let j: u64 = 0u64
+    while j < src.len() {
+        assert p[44u64 + j] == src.byte(j)
+        j += 1u64
+    }
+    let z: u64 = 51u64
+    while z < 108u64 {
+        assert p[z] == 0u8
+        z += 1u64
+    }
+    assert p[107] == 0u8
+    assert p[108] == 100u8
+    assert p[109] == 0u8 && p[110] == 0u8
+    assert p[111] == 7u8
+    assert p[112] == 0u8
+    assert p[113] == 0x01u8 && p[114] == 0x02u8
+    assert p[115] == 0x72u8 && p[116] == 0x0bu8
+    assert p[117] == 0x02u8 && p[118] == 0xa1u8
+    assert p[119] == 0u8 && p[120] == 0u8
+    assert p[121] == 0u8 && p[122] == 1u8
+    assert p[123] == 0x02u8 && p[124] == 0x01u8
+    assert p[125] == 0u8
+    let k: u64 = 126u64
+    while k < 638u64 {
+        assert p[k] == 5u8
+        k += 1u64
+    }
+}
+
+test "e131 short universe lengths termination and channel clamp" {
+    let cid: [u8; 16] = [0u8; 16]
+    let long_name: str = std.text.repeat("x", 80u64)
+    let ch: Vec<u8> = [1u8, 2u8, 3u8]
+    let p = e131_packet(cid, long_name, 1u16, 0u8, true, ch)
+    assert p.len() == 129u64
+    assert p[16] == 0x70u8 && p[17] == 0x71u8
+    assert p[38] == 0x70u8 && p[39] == 0x5bu8
+    assert p[44] == 120u8 && p[106] == 120u8
+    assert p[107] == 0u8
+    assert p[112] == 0x40u8
+    assert p[115] == 0x70u8 && p[116] == 0x0eu8
+    assert p[123] == 0u8 && p[124] == 4u8
+    assert p[125] == 0u8
+    assert p[126] == 1u8 && p[127] == 2u8 && p[128] == 3u8
+    // channels beyond 512 are clamped and the property count is 513
+    let big = fill_bytes(1u8, 600u64)
+    let p2 = e131_packet(cid, "s", 1u16, 0u8, false, big)
+    assert p2.len() == 638u64
+    assert p2[112] == 0u8
+    assert p2[123] == 0x02u8 && p2[124] == 0x01u8
+}
+
+test "e131 universes and frame packets never span universes" {
+    assert e131_pixels_per_universe(false) == 170u32
+    assert e131_pixels_per_universe(true) == 128u32
+    assert e131_universes(170u32, false) == 1u32
+    assert e131_universes(171u32, false) == 2u32
+    assert e131_universes(129u32, true) == 2u32
+    assert e131_universes(128u32, true) == 1u32
+    assert e131_universes(0u32, false) == 0u32
+    let cid: [u8; 16] = [0xabu8; 16]
+    let rgb170 = fill_bytes(9u8, 510u64)
+    let (pkts, next) = e131_frame_packets(cid, "freeRGB", 1u32, rgb170, false, 0u8, false)
+    assert pkts.len() == 1u64
+    assert pkts[0].len() == 636u64
+    assert pkts[0][111] == 0u8 && pkts[0][112] == 0u8
+    assert pkts[0][113] == 0u8 && pkts[0][114] == 1u8
+    assert pkts[0][126] == 9u8 && pkts[0][635] == 9u8
+    assert next == 1u8
+    let rgb171 = fill_bytes(9u8, 513u64)
+    let (pkts2, next2) = e131_frame_packets(cid, "freeRGB", 2u32, rgb171, false, 254u8, false)
+    assert pkts2.len() == 2u64
+    assert pkts2[0].len() == 636u64 && pkts2[1].len() == 129u64
+    assert pkts2[0][113] == 0u8 && pkts2[0][114] == 2u8
+    assert pkts2[1][113] == 0u8 && pkts2[1][114] == 3u8
+    assert pkts2[0][111] == 254u8 && pkts2[1][111] == 255u8
+    assert next2 == 0u8
+    // sequence wraps 255 -> 0 inside one frame; terminated marks every packet
+    let (pkts3, next3) = e131_frame_packets(cid, "freeRGB", 1u32, rgb171, false, 255u8, true)
+    assert pkts3.len() == 2u64
+    assert pkts3[0][111] == 255u8 && pkts3[1][111] == 0u8
+    assert pkts3[0][112] == 0x40u8 && pkts3[1][112] == 0x40u8
+    assert next3 == 1u8
+    // 129 rgbw pixels -> 516 channels -> 512 + 4, universes 5 and 6
+    let rgbw_rgb = fill_bytes(7u8, 387u64)
+    let (pkts4, next4) = e131_frame_packets(cid, "freeRGB", 5u32, rgbw_rgb, true, 0u8, false)
+    assert pkts4.len() == 2u64
+    assert pkts4[0].len() == 638u64 && pkts4[1].len() == 130u64
+    assert pkts4[0][113] == 0u8 && pkts4[0][114] == 5u8
+    assert pkts4[1][113] == 0u8 && pkts4[1][114] == 6u8
+    assert pkts4[0][126] == 0u8 && pkts4[0][127] == 0u8 && pkts4[0][128] == 0u8 && pkts4[0][129] == 7u8
+    assert pkts4[1][126] == 0u8 && pkts4[1][127] == 0u8 && pkts4[1][128] == 0u8 && pkts4[1][129] == 7u8
+    assert next4 == 2u8
+}
+
+test "wled request string and info parsing" {
+    assert wled_request("192.168.1.20") == "GET /json/info HTTP/1.0\r\nHost: 192.168.1.20\r\nConnection: close\r\n\r\n"
+    assert wled_request("10.0.0.2") == "GET /json/info HTTP/1.0\r\nHost: 10.0.0.2\r\nConnection: close\r\n\r\n"
+    let reply: str = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ver\":\"0.15\",\"leds\":{\"count\":30,\"rgbw\":true,\"fps\":1},\"name\":\"x\"}"
+    let parsed = wled_parse_info(reply)
+    if parsed is .Some(info) {
+        assert info.count == 30u32
+        assert info.rgbw
+        assert info.version == "0.15"
+    } else {
+        assert false
+    }
+    assert wled_parse_info("HTTP/1.0 404 Not Found\r\n\r\n{\"leds\":{\"count\":1}}") is .None
+    assert wled_parse_info("HTTP/1.0 200 OK\r\n\r\n<html>") is .None
+    assert wled_parse_info("HTTP/1.0 200 OK\r\n\r\n{\"leds\":") is .None
+    assert wled_parse_info("HTTP/1.0 200 OK") is .None
+    assert wled_parse_info("HTTP/1.0 200 OK\r\n\r\n{\"ver\":\"0.15\"}") is .None
+    let minimal: str = "HTTP/1.1 200 OK\r\nX: y\r\n\r\n{\"leds\":{\"count\":5}}"
+    if wled_parse_info(minimal) is .Some(m) {
+        assert m.count == 5u32
+        assert !m.rgbw
+        assert m.version == ""
+    } else {
+        assert false
+    }
+}
+
+test "netled_validate accepts valid local devices" {
+    assert netled_validate(dev("Desk", "127.0.0.1", "ddp", 60u32, 1u32, false))
+    assert netled_validate(dev("Fold", "192.168.1.20", "e131", 170u32, 1u32, false))
+    assert netled_validate(dev("Wled", "10.0.0.2", "wled", 0u32, 1u32, false))
+    assert netled_validate(dev("Lamp", "169.254.3.4", "lifx", 0u32, 1u32, false))
+    assert netled_validate(dev("Bulb", "172.16.0.5", "yeelight", 0u32, 1u32, false))
+    assert netled_validate(dev("Edge", "172.31.255.254", "e131", 128u32, 63999u32, true))
+    assert netled_validate(dev("Last", "10.1.2.3", "e131", 170u32, 63999u32, false))
+    assert netled_validate(dev("Big", "10.1.2.3", "ddp", 4096u32, 1u32, false))
+    assert netled_validate(dev("White", "10.1.2.3", "ddp", 60u32, 1u32, true))
+    assert netled_validate(dev("  Desk  ", "10.1.2.3", "ddp", 1u32, 1u32, false))
+    let n64: str = std.text.repeat("a", 64u64)
+    assert netled_validate(dev(n64, "10.1.2.3", "ddp", 1u32, 1u32, false))
+}
+
+test "netled_validate rejects bad names addresses and protocols" {
+    assert !netled_validate(dev("", "127.0.0.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("   ", "127.0.0.1", "ddp", 60u32, 1u32, false))
+    let n65: str = std.text.repeat("a", 65u64)
+    assert !netled_validate(dev(n65, "127.0.0.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "8.8.8.8", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "192.168.1.255", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "0.0.0.0", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "255.255.255.255", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "239.255.0.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "224.0.0.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "172.32.0.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "172.15.255.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "192.169.0.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "169.253.0.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "100.64.0.1", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "example.com", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "192.168.1.20:80", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "192.168.1.256", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "", "ddp", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "foo", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "", 60u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "DDP", 60u32, 1u32, false))
+}
+
+test "netled_validate rejects bad led universe and rgbw combinations" {
+    // ddp requires 1..=4096 leds and the default universe; rgbw is allowed
+    assert !netled_validate(dev("Desk", "127.0.0.1", "ddp", 0u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "ddp", 4097u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "ddp", 60u32, 2u32, false))
+    // e131 requires leds and a universe range inside 1..=63999
+    assert !netled_validate(dev("Desk", "127.0.0.1", "e131", 0u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "e131", 4097u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "e131", 60u32, 0u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "e131", 171u32, 63999u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "e131", 129u32, 63999u32, true))
+    // single-light protocols and wled take no leds, rgbw or universe
+    assert !netled_validate(dev("Desk", "127.0.0.1", "wled", 3u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "wled", 0u32, 1u32, true))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "wled", 0u32, 2u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "lifx", 1u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "lifx", 0u32, 1u32, true))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "lifx", 0u32, 2u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "yeelight", 1u32, 1u32, false))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "yeelight", 0u32, 1u32, true))
+    assert !netled_validate(dev("Desk", "127.0.0.1", "yeelight", 0u32, 2u32, false))
+}
+
+test "netled store add find remove reject invalid duplicates and overlaps" {
+    let s = NetLedStore {}
+    assert s.version == 1u32 && s.devices.len() == 0u64
+    assert netled_add(mut s, dev("Desk", "127.0.0.1", "ddp", 60u32, 1u32, false))
+    assert s.devices.len() == 1u64
+    assert !netled_add(mut s, dev("Desk", "127.0.0.2", "ddp", 60u32, 1u32, false))
+    assert !netled_add(mut s, dev("Other", "127.0.0.1", "ddp", 30u32, 1u32, false))
+    assert !netled_add(mut s, dev("Bad", "8.8.8.8", "ddp", 10u32, 1u32, false))
+    assert s.devices.len() == 1u64
+    if netled_find(s, "Desk") is .Some(found) {
+        assert found.name == "Desk" && found.address == "127.0.0.1" && found.protocol == "ddp"
+        assert found.leds == 60u32 && found.universe == 1u32 && !found.rgbw
+    } else {
+        assert false
+    }
+    assert netled_find(s, "Missing") is .None
+    assert netled_remove(mut s, "Desk")
+    assert s.devices.len() == 0u64
+    assert !netled_remove(mut s, "Desk")
+    assert netled_find(s, "Desk") is .None
+}
+
+test "netled store caps at 32 devices and allows re-adding after removal" {
+    let s = NetLedStore {}
+    let added: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 32u32 {
+        if netled_add(mut s, dev(name_of(i), addr_of(i + 1u32), "ddp", 1u32, 1u32, false)) { added += 1u32 }
+        i += 1u32
+    }
+    assert added == 32u32
+    assert s.devices.len() == 32u64
+    assert !netled_add(mut s, dev(name_of(99u32), addr_of(99u32), "ddp", 1u32, 1u32, false))
+    assert s.devices.len() == 32u64
+    assert netled_remove(mut s, name_of(0u32))
+    assert s.devices.len() == 31u64
+    assert netled_add(mut s, dev(name_of(99u32), addr_of(99u32), "ddp", 1u32, 1u32, false))
+    assert s.devices.len() == 32u64
+}
+
+test "netled overlap rules: e131 universe ranges, non-e131 same address" {
+    let s = NetLedStore {}
+    // 340 RGB leds cover universes 1..2
+    assert netled_add(mut s, dev("A", "192.168.1.50", "e131", 340u32, 1u32, false))
+    assert !netled_add(mut s, dev("B", "192.168.1.50", "e131", 171u32, 2u32, false))
+    assert !netled_add(mut s, dev("B", "192.168.1.50", "e131", 340u32, 2u32, false))
+    assert netled_add(mut s, dev("B", "192.168.1.50", "e131", 340u32, 3u32, false))
+    assert s.devices.len() == 2u64
+    // e131 and a non-e131 device on the same address do not overlap
+    assert netled_add(mut s, dev("D", "192.168.1.50", "ddp", 60u32, 1u32, false))
+    assert s.devices.len() == 3u64
+    // two non-e131 devices on the same address overlap
+    assert !netled_add(mut s, dev("E", "192.168.1.50", "ddp", 30u32, 1u32, false))
+    assert netled_add(mut s, dev("L", "192.168.1.60", "lifx", 0u32, 1u32, false))
+    assert !netled_add(mut s, dev("Y", "192.168.1.60", "yeelight", 0u32, 1u32, false))
+    // duplicate name is rejected even on a different address
+    assert !netled_add(mut s, dev("A", "192.168.1.61", "ddp", 1u32, 1u32, false))
+    assert s.devices.len() == 4u64
+}
+
+test "netled store json round-trip through MemFs and fallbacks" {
+    provide { std.sys.MemFs } {
+        let path: str = "/cfg/network.json"
+        let s = NetLedStore {}
+        assert netled_add(mut s, dev("Desk", "127.0.0.1", "ddp", 60u32, 1u32, false))
+        assert netled_add(mut s, dev("Strip", "192.168.1.20", "e131", 171u32, 5u32, true))
+        assert netled_add(mut s, dev("Lamp", "10.0.0.9", "yeelight", 0u32, 1u32, false))
+        assert save_netleds_at(path, s)
+        let got = load_netleds_at(path)
+        assert got.version == 1u32
+        assert got.devices.len() == 3u64
+        assert got.devices[0].name == "Desk" && got.devices[0].address == "127.0.0.1"
+        assert got.devices[0].protocol == "ddp" && got.devices[0].leds == 60u32
+        assert got.devices[0].universe == 1u32 && !got.devices[0].rgbw
+        assert got.devices[1].name == "Strip" && got.devices[1].protocol == "e131"
+        assert got.devices[1].leds == 171u32 && got.devices[1].universe == 5u32 && got.devices[1].rgbw
+        assert got.devices[2].name == "Lamp" && got.devices[2].protocol == "yeelight"
+        assert got.devices[2].leds == 0u32 && got.devices[2].universe == 1u32 && !got.devices[2].rgbw
+
+        let missing = load_netleds_at("/cfg/missing.json")
+        assert missing.version == 1u32 && missing.devices.len() == 0u64
+
+        std.sys.write_text("/cfg/bad.json", "{not json") ?? ()
+        let bad = load_netleds_at("/cfg/bad.json")
+        assert bad.version == 1u32 && bad.devices.len() == 0u64
+
+        std.sys.write_text("/cfg/empty.json", "") ?? ()
+        let empty = load_netleds_at("/cfg/empty.json")
+        assert empty.version == 1u32 && empty.devices.len() == 0u64
+
+        std.sys.write_text("/cfg/v2.json", "{\"version\":2,\"devices\":[]}") ?? ()
+        let v2 = load_netleds_at("/cfg/v2.json")
+        assert v2.version == 1u32 && v2.devices.len() == 0u64
+
+        std.sys.write_text("/cfg/default.json", "{}") ?? ()
+        let dflt = load_netleds_at("/cfg/default.json")
+        assert dflt.version == 1u32 && dflt.devices.len() == 0u64
+
+        let invalid_json: str = "{\"version\":1,\"devices\":[{\"name\":\"x\",\"address\":\"127.0.0.1\",\"protocol\":\"ddp\"}]}"
+        std.sys.write_text("/cfg/invalid.json", invalid_json) ?? ()
+        let inv = load_netleds_at("/cfg/invalid.json")
+        assert inv.version == 1u32 && inv.devices.len() == 0u64
+
+        let overlap_json: str = "{\"version\":1,\"devices\":[{\"name\":\"A\",\"address\":\"127.0.0.1\",\"protocol\":\"ddp\",\"leds\":10},{\"name\":\"B\",\"address\":\"127.0.0.1\",\"protocol\":\"ddp\",\"leds\":10}]}"
+        std.sys.write_text("/cfg/overlap.json", overlap_json) ?? ()
+        let ov = load_netleds_at("/cfg/overlap.json")
+        assert ov.version == 1u32 && ov.devices.len() == 0u64
+
+        let dup_json: str = "{\"version\":1,\"devices\":[{\"name\":\"A\",\"address\":\"10.0.0.1\",\"protocol\":\"ddp\",\"leds\":10},{\"name\":\"A\",\"address\":\"10.0.0.2\",\"protocol\":\"ddp\",\"leds\":10}]}"
+        std.sys.write_text("/cfg/dup.json", dup_json) ?? ()
+        let dup = load_netleds_at("/cfg/dup.json")
+        assert dup.version == 1u32 && dup.devices.len() == 0u64
+
+        let nover_json: str = "{\"devices\":[{\"name\":\"A\",\"address\":\"10.0.0.1\",\"protocol\":\"ddp\",\"leds\":10}]}"
+        std.sys.write_text("/cfg/nover.json", nover_json) ?? ()
+        let nover = load_netleds_at("/cfg/nover.json")
+        assert nover.version == 1u32 && nover.devices.len() == 1u64
+        assert nover.devices[0].name == "A" && nover.devices[0].leds == 10u32
+
+        let big = NetLedStore {}
+        let i: u32 = 0u32
+        while i < 33u32 {
+            big.devices.push(dev(name_of(i), addr_of(i + 1u32), "ddp", 1u32, 1u32, false))
+            i += 1u32
+        }
+        assert save_netleds_at("/cfg/big.json", big)
+        let big_back = load_netleds_at("/cfg/big.json")
+        assert big_back.version == 1u32 && big_back.devices.len() == 0u64
+    }
+}
+
+test "netleds_path joins config_dir with network.json" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:/Users/demo/AppData/Local")
+        assert netleds_path() == "C:/Users/demo/AppData/Local/bloodrgb/network.json"
+    }
+    provide { std.sys.Env.Test } {
+        assert netleds_path() == "./bloodrgb/network.json"
+    }
+}
+
+test "a damaged netled store is told apart from a missing one" {
+    provide { std.sys.MemFs } {
+        assert load_netleds_checked("/cfg/none.json") is .Some(_)
+        assert save_netleds_at("/cfg/ok.json", NetLedStore {})
+        // A file where the folder should be: the save must report the failure.
+        std.sys.write_text("/cfg/blocked", "x") ?? ()
+        assert !save_netleds_at("/cfg/blocked/network.json", NetLedStore {})
+        std.sys.write_text("/cfg/empty.json", "") ?? ()
+        assert load_netleds_checked("/cfg/empty.json") is .Some(_)
+        std.sys.write_text("/cfg/comma.json", "{\"version\":1,\"devices\":[],}") ?? ()
+        assert load_netleds_checked("/cfg/comma.json") is .None
+        std.sys.write_text("/cfg/v2.json", "{\"version\":2,\"devices\":[]}") ?? ()
+        assert load_netleds_checked("/cfg/v2.json") is .None
+        let public_ip: str = "{\"devices\":[{\"name\":\"A\",\"address\":\"8.8.8.8\",\"protocol\":\"ddp\",\"leds\":10}]}"
+        std.sys.write_text("/cfg/public.json", public_ip) ?? ()
+        assert load_netleds_checked("/cfg/public.json") is .None
+    }
+}
+
+test "yeelight scenes carry brightness apart from colour" {
+    assert yeelight_set_scene_line(1u32, 255u8, 0u8, 0u8) == "{\"id\":1,\"method\":\"set_scene\",\"params\":[\"color\",16711680,100]}\r\n"
+    assert yeelight_set_scene_line(2u32, 128u8, 0u8, 0u8) == "{\"id\":2,\"method\":\"set_scene\",\"params\":[\"color\",16711680,50]}\r\n"
+    assert yeelight_set_scene_line(3u32, 0u8, 0u8, 0u8) == "{\"id\":3,\"method\":\"set_scene\",\"params\":[\"color\",16777215,1]}\r\n"
+}
