@@ -141,10 +141,43 @@ pub fn live_sample(effect: Effect) -> LiveSample needs { Capture } {
 /// The frame of any effect kind for one device: audio kinds draw `sample`,
 /// ambience samples the screen, everything else is the pure `make_canvas`.
 pub fn live_canvas(effect: Effect, sample: LiveSample, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
+    if effect.kind is .Ambience { return ambience_canvas(effect.r.to_i32(), w, hh, tick) }
+    sampled_canvas(effect, sample, w, hh, tick)
+}
+
+/// `live_canvas` for every kind but ambience, which has to look at the screen.
+pub fn sampled_canvas(effect: Effect, sample: LiveSample, w: i32, hh: i32, tick: u32) -> Canvas {
     if effect.kind is .Audio { return audio_level_canvas(effect, w, hh, tick, sample.level) }
     if effect.kind is .AudioSpectrum { return audio_spectrum_canvas(effect, w, hh, sample.bands) }
-    if effect.kind is .Ambience { return ambience_canvas(effect.r.to_i32(), w, hh, tick) }
     make_canvas(effect, w, hh, tick)
+}
+
+/// `c` at `w` x `hh`: each new pixel is the average of the ones it covers, or the
+/// nearest one when growing. Black for an empty canvas.
+pub fn canvas_resize(c: Canvas, w: i32, hh: i32) -> Canvas {
+    if c.w == w && c.h == hh { return c.clone() }
+    let nw = std.num.max(w, 0).to_u64()
+    let nh = std.num.max(hh, 0).to_u64()
+    let out: Vec<u8> = Vec.filled<u8>(nw * nh * 3u64, 0u8)
+    let cw = std.num.max(c.w, 0).to_u64()
+    let ch = std.num.max(c.h, 0).to_u64()
+    if cw == 0u64 || ch == 0u64 || c.rgb.len() < cw * ch * 3u64 { return Canvas { w, h: hh, rgb: out } }
+    for y in 0u64..nh {
+        let y0 = y * ch / nh
+        let y1 = std.num.max((y + 1u64) * ch / nh, y0 + 1u64)
+        for x in 0u64..nw {
+            let x0 = x * cw / nw
+            let x1 = std.num.max((x + 1u64) * cw / nw, x0 + 1u64)
+            for k in 0u64..3u64 {
+                let sum: u64 = 0u64
+                for sy in y0..y1 {
+                    for sx in x0..x1 { sum += c.rgb[(sy * cw + sx) * 3u64 + k].to_u64() }
+                }
+                out[(y * nw + x) * 3u64 + k] = (sum / ((y1 - y0) * (x1 - x0))).to_u8()
+            }
+        }
+    }
+    Canvas { w, h: hh, rgb: out }
 }
 
 /// Sleeps for what is left of a frame that began at `started_ns` (0 fps = no pacing).

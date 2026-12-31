@@ -183,7 +183,7 @@ fn fire_effect_event(effect_name: str) needs { std.sys.Env, std.sys.Fs, std.sys.
     }
 }
 
-fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker, Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus, Desktop } fails { std.sys.IoError } {
+fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker, Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus, Desktop, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
     // Opened without a command (a double click): the window.
     let cmd = args.get_cloned(0) ?? "ui"
@@ -1878,7 +1878,7 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker } {
     try {
-        provide { Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus, Desktop } {
+        provide { Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus, Desktop, std.tasks.PoolTasks } {
             dispatch()?
         }
         0

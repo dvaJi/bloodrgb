@@ -8,37 +8,56 @@
 /// the given settings.json path; tests drive the same helpers with their own path.
 /// Continuous drags (sliders, hue dial, layout boxes) update state on every move
 /// and write to disk once, on release. Playback calls `ui_live_frame`, which
-/// keeps the plugin open; "send one frame" calls `ui_render_one`. Both need the same services as the `run` subcommand plus `Capture`.
+/// keeps every lit plugin open; "send one frame" calls
+/// `ui_send_once`. Lights that are not plugins are driven by `outputs_work`.
 namespace bloodrgb
 
 /// Effect choices offered by the window, in menu order: one per native EffectKind.
-pub const UI_EFFECT_LABELS: [str; 6] = [
+pub const UI_EFFECT_LABELS: [str; 12] = [
     "Solid Color",
     "Rainbow",
     "Wave",
     "Breathing",
     "Gradient",
     "Screen Ambience",
+    "Color Cycle",
+    "Radial Rainbow",
+    "Scanner",
+    "Twinkle",
+    "Audio Reactive",
+    "Audio Spectrum",
 ]
 
 /// One-line description of each effect choice.
-pub const UI_EFFECT_ABOUT: [str; 6] = [
+pub const UI_EFFECT_ABOUT: [str; 12] = [
     "one color on every device.",
     "a diagonal rainbow that scrolls across the canvas.",
     "bands of color that travel down the canvas.",
     "one color that fades in and out.",
     "a blend between two colors.",
     "mirrors the colors on your screen.",
+    "every light goes through the rainbow together.",
+    "rainbow rings that spread from the middle.",
+    "a bright band that sweeps from side to side.",
+    "lights that flicker on over a background.",
+    "a rainbow as bright as the sound that is recorded.",
+    "bars for eight bands of sound, bass to treble.",
 ]
 
 /// Effect specs handed to `parse_effect` for each choice.
-pub const UI_EFFECT_SPECS: [str; 6] = [
+pub const UI_EFFECT_SPECS: [str; 12] = [
     "solid:#ff0000",
     "rainbow",
     "wave",
     "breathing:#ff4040",
     "gradient:#ff0000:#0000ff",
     "ambience",
+    "colorcycle",
+    "radial",
+    "scanner:#ff0000",
+    "twinkle:#ffffff",
+    "audio",
+    "audio_spectrum",
 ]
 
 /// Choice index of "rainbow", the fallback for unknown saved specs (matching
@@ -116,6 +135,10 @@ pub struct UiHsv {
     pub v: f32 = 0.0
 }
 
+/// What the open Windows dialog is choosing.
+@derive(Copy, Eq, Show)
+pub enum UiPick { None, PluginFolder, PlaylistFile, MacroInput, MacroAction, HtmlEffect }
+
 /// What the window's controls send. `ParamField` carries a `ui.FieldChange` for
 /// the text fields (see `ui_text_field_apply`), so the enum owns heap text and is Clone + Storable
 /// (required by `ui.app.run`) but not Copy.
@@ -188,12 +211,42 @@ pub enum UiMsg {
     ToggleCloseToTray
     /// Start with Windows; `ui_on` does the registry part.
     ToggleAutostart
+    /// Opens the Windows dialog for a folder or file; `ui_picked` takes the answer.
+    Pick(UiPick)
+    /// Stops searching plugin folder `i`.
+    RemoveFolder(u64)
+    /// Switches the plugin, network light or lamp array `id` on or off.
+    SetLight { id: str, on: bool }
+    /// Protocol of the network light form (index into `UI_NET_KINDS`).
+    SetNetKind(u64)
+    ToggleNetRgbw
+    AddNetLed
+    RemoveNetLed(str)
+    SaveFusionLeds
+    /// Adds the active effect to the playlist, starting one when there is none.
+    PlaylistAdd
+    PlaylistRemove(u64)
+    PlaylistSeconds { i: u64, up: bool }
+    /// Stops using the playlist; its file stays.
+    PlaylistClose
+    AddMacro
+    /// Sets option `i` of the chosen action (or trigger) script.
+    SetMacroOpt { action: bool, i: u64, value: str }
+    /// Lets the macro bindings look at the machine once.
+    MacroTick
+    PlayHtml(str)
+    RemoveHtml(str)
 }
 
 /// Snapshot the window draws plus the selection and render counters.
 pub struct UiState {
-    /// The plugin kept open while playing; closed (all defaults) otherwise.
-    pub live: UiLive = UiLive {}
+    /// The plugins kept open while playing, one per device interface.
+    pub live: Vec<UiLive> = []
+    /// What `live` was opened for (`ui_live_key`, `ui_live_targets_key`), "" when closed.
+    pub live_key: str = ""
+    pub live_targets: str = ""
+    /// Raised by every rescan, so playback opens its devices again.
+    pub scan_seq: u64 = 0
     pub devices: Vec<HidDevice> = []
     pub plugins: Vec<PluginEntry> = []
     pub plugin_dirs: Vec<str> = []
@@ -207,7 +260,7 @@ pub struct UiState {
     pub settings: Settings = Settings {}
     pub page: UiPage = .Lighting
     pub layout_sel: u64 = 0
-    /// Exact effect spec kept when the active effect is not one of the six menu
+    /// Exact effect spec kept when the active effect is not one of the menu
     /// specs (empty when a menu choice owns the spec).
     pub custom_effect: str = ""
     /// Named presets cached from presets.json for the Main-page preset row.
@@ -267,7 +320,87 @@ pub struct UiState {
     pub tray: bool = false
     /// Windows starts bloodrgb at sign-in.
     pub autostart: bool = false
+    /// Folders used while `settings.plugin_dirs` is empty.
+    pub default_dirs: Vec<str> = []
+    /// The plugin folders changed; `ui_on` loads them again.
+    pub rescan: bool = false
+    pub pick: UiPick = .None
+
+    /// network.json, and why the last edit of it was refused ("" when it was not).
+    pub netleds: NetLedStore = NetLedStore {}
+    pub net_error: str = ""
+    pub net_name_f: ui.TextField = ui.TextField {}
+    pub net_address_f: ui.TextField = ui.TextField {}
+    pub net_leds_f: ui.TextField = ui.TextField {}
+    pub net_universe_f: ui.TextField = ui.TextField {}
+    pub net_kind: u64 = 0
+    pub net_rgbw: bool = false
+    pub fusion_boards: Vec<HidDevice> = []
+    pub fusion_f: ui.TextField = ui.TextField {}
+    pub fusion_error: str = ""
+    pub lamps: Vec<LampDevice> = []
+    /// The newest frame for `outputs_work`, and what it answered.
+    pub out_frame: Option<OutputFrame> = .None
+    pub out_seq: u64 = 0
+    pub out_failed: Vec<str> = []
+    pub sample: LiveSample = LiveSample {}
+
+    pub html: Vec<UiHtmlEffect> = []
+    /// The HTML effect being played (0 when none) and the spec it belongs to.
+    pub html_run: i64 = 0i64
+    pub html_spec: str = ""
+    /// What the active effect looks like now, for the ones made from the screen, sound
+    /// or a script; empty for the ones the preview can compute.
+    pub picture: Canvas = Canvas { w: 0, h: 0, rgb: [] }
+
+    /// Milliseconds the last frame took, and the clock when it began (0 = paused).
+    pub frame_ms: u64 = 33
+    pub frame_at_ns: u64 = 0
+
+    pub playlist_note: str = ""
+    /// Scripts chosen for the next macro binding.
+    pub macro_input: str = ""
+    pub macro_action: str = ""
+    /// The options those scripts have, as the form edits them.
+    pub macro_input_opts: Vec<UiMacroOpt> = []
+    pub macro_action_opts: Vec<UiMacroOpt> = []
+    /// The running bindings; `macro_dirty` asks for a restart after an edit and
+    /// `macro_armed` is true while a `.MacroTick` is on its way.
+    pub macro_run: DaemonRun = DaemonRun {}
+    pub macro_on: bool = false
+    pub macro_dirty: bool = true
+    pub macro_armed: bool = false
+    pub inputs_dir: str = ""
+    /// A macro asked for the window; `ui_main` brings it to the front.
+    pub raise: bool = false
 }
+
+/// An HTML effect file of the library: its title and a still picture.
+pub struct UiHtmlEffect {
+    pub path: str = ""
+    pub title: str = ""
+    pub thumb: Canvas = Canvas { w: 0, h: 0, rgb: [] }
+}
+
+/// One option of a macro script. `values` holds the choices of a "combobox"; every
+/// other kind but "boolean" is typed.
+pub struct UiMacroOpt {
+    pub property: str = ""
+    pub label: str = ""
+    pub kind: str = ""
+    pub values: Vec<str> = []
+    pub field: ui.TextField = ui.TextField {}
+}
+
+/// Protocols the network light form offers: label and `NetLedDevice.protocol`.
+pub const UI_NET_KINDS: [(str, str); 5] = [("WLED", "wled"), ("LIFX", "lifx"), ("Yeelight", "yeelight"), ("DDP", "ddp"), ("E1.31", "e131")]
+
+/// Seconds the playlist's - and + buttons change an item by, and its limits.
+pub const UI_PLAY_STEP: u32 = 5u32
+pub const UI_PLAY_MAX: u32 = 3600u32
+
+/// How often macro bindings look at the machine, in milliseconds.
+pub const UI_MACRO_MS: i64 = 100i64
 
 /// Clamps a brightness percentage to `0..=100`.
 pub fn clamp_brightness(percent: i32) -> i32 {
@@ -294,7 +427,7 @@ pub fn apply_brightness(canvas: Canvas, percent: i32) -> Canvas {
     Canvas { w: canvas.w, h: canvas.h, rgb: out }
 }
 
-/// Whether `spec` is one of the six menu effect specs (`UI_EFFECT_SPECS`).
+/// Whether `spec` is one of the menu effect specs (`UI_EFFECT_SPECS`).
 pub fn ui_effect_is_menu_spec(spec: str) -> bool {
     let i: u64 = 0
     while i < UI_EFFECT_SPECS.len() {
@@ -335,18 +468,29 @@ pub fn ui_effect_label_for_kind(kind: EffectKind) -> str {
     }
 }
 
-/// The menu label for the current effect: the custom spec's kind label when a
+/// The file of an "html:PATH" effect spec, "" for every other spec.
+pub fn ui_html_path(spec: str) -> str {
+    if spec.starts_with("html:") { spec[5u64..].clone() } else { "" }
+}
+
+/// Display label for any effect spec; an HTML effect goes by its title.
+pub fn ui_spec_label(s: UiState, spec: str) -> str {
+    let path = ui_html_path(spec)
+    if path.is_empty() { return ui_effect_label_for_kind(parse_effect(spec).kind) }
+    for h in s.html { if h.path == path { return h.title.clone() } }
+    ui_script_name(path)
+}
+
+/// The menu label for the current effect: the custom spec's own label when a
 /// custom override is set, else the selected menu choice's label.
 pub fn ui_effect_label(s: UiState) -> str {
-    if !s.custom_effect.is_empty() {
-        return ui_effect_label_for_kind(parse_effect(s.custom_effect).kind)
-    }
+    if !s.custom_effect.is_empty() { return ui_spec_label(s, s.custom_effect) }
     UI_EFFECT_LABELS[s.effect_choice % UI_EFFECT_LABELS.len()].clone()
 }
 
 /// Sets the active effect from a spec string: stores it in `s.settings.effect`,
 /// syncs `s.effect_choice` with `ui_effect_choice_for_spec`, and keeps it in
-/// `s.custom_effect` when it is not one of the six menu specs.
+/// `s.custom_effect` when it is not one of the menu specs.
 pub fn ui_set_effect_spec(mut s: UiState, spec: str) {
     s.settings.effect = spec.clone()
     s.effect_choice = ui_effect_choice_for_spec(spec)
@@ -355,8 +499,9 @@ pub fn ui_set_effect_spec(mut s: UiState, spec: str) {
 }
 
 /// Menu index of the active effect by kind, so an edited "solid:#00ff00" is still
-/// Solid Color; `.None` for a kind the menu does not offer (audio).
+/// Solid Color; `.None` for an HTML effect.
 pub fn ui_effect_tile(s: UiState) -> Option<u64> {
+    if !ui_html_path(ui_effect_spec(s)).is_empty() { return .None }
     match parse_effect(ui_effect_spec(s)).kind {
         .Solid => .Some(0u64),
         .Rainbow => .Some(1u64),
@@ -364,8 +509,12 @@ pub fn ui_effect_tile(s: UiState) -> Option<u64> {
         .Breathing => .Some(3u64),
         .Gradient => .Some(4u64),
         .Ambience => .Some(5u64),
-        .Audio => .None,
-        .ColorCycle | .RadialRainbow | .Scanner | .Twinkle | .AudioSpectrum => .None,
+        .ColorCycle => .Some(6u64),
+        .RadialRainbow => .Some(7u64),
+        .Scanner => .Some(8u64),
+        .Twinkle => .Some(9u64),
+        .Audio => .Some(10u64),
+        .AudioSpectrum => .Some(11u64),
     }
 }
 
@@ -421,8 +570,8 @@ pub fn ui_hex(r: u8, g: u8, b: u8) -> str {
 /// How many editable colors an effect kind has.
 pub fn ui_color_count(kind: EffectKind) -> u64 {
     match kind {
-        .Solid | .Breathing | .Scanner | .Twinkle => 1u64,
-        .Gradient => 2u64,
+        .Solid | .Breathing => 1u64,
+        .Gradient | .Scanner | .Twinkle | .AudioSpectrum => 2u64,
         _ => 0u64,
     }
 }
@@ -447,18 +596,15 @@ pub fn ui_set_color(mut s: UiState, which: u64, r: u8, g: u8, b: u8) {
     let e = parse_effect(ui_effect_spec(s))
     if which >= ui_color_count(e.kind) { return }
     let hex = ui_hex(r, g, b)
-    // One-color kinds may still carry a background; keep it.
-    let back: str = if e.r2 == 0u8 && e.g2 == 0u8 && e.b2 == 0u8 { "" } else { ":${ui_hex(e.r2, e.g2, e.b2)}" }
+    let first = if which == 0u64 { hex.clone() } else { ui_hex(e.r, e.g, e.b) }
+    let second = if which == 0u64 { ui_hex(e.r2, e.g2, e.b2) } else { hex.clone() }
     let spec: str = match e.kind {
         .Solid => "solid:${hex}",
         .Breathing => "breathing:${hex}",
-        .Scanner => "scanner:${hex}${back}",
-        .Twinkle => "twinkle:${hex}${back}",
-        _ => if which == 0u64 {
-            "gradient:${hex}:${ui_hex(e.r2, e.g2, e.b2)}"
-        } else {
-            "gradient:${ui_hex(e.r, e.g, e.b)}:${hex}"
-        },
+        .Scanner => "scanner:${first}:${second}",
+        .Twinkle => "twinkle:${first}:${second}",
+        .AudioSpectrum => "audio_spectrum:${first}:${second}",
+        _ => "gradient:${first}:${second}",
     }
     ui_set_effect_spec(mut s, spec)
 }
@@ -554,6 +700,7 @@ pub fn ui_persist_on(msg: UiMsg) -> bool {
         .AddParamFromFields => true,
         .FinishOnboarding => true,
         .ToggleCloseToTray => true,
+        .PlayHtml(_) => true,
         .EffectNext | .EffectPrev | .HexField { .. } => true,
         .SetColor { commit, .. } => commit,
         _ => false,
@@ -586,6 +733,9 @@ pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.
     s.smbus_plugin = ""
     s.smbus_note = ""
     s.smbus_gpu = -1
+    s.fusion_boards = fusion2_find_devices()
+    s.scan_seq += 1u64
+    s.rescan = false
     s.status = "refreshed"
 }
 
@@ -960,14 +1110,15 @@ pub fn ui_playlist_tick(mut s: UiState, pl: Playlist, settings_path: str, elapse
         s.play_elapsed_ms = 0
         return false
     }
+    if !s.play_started {
+        s.play_st = start_playback(pl, false, 0u64)
+        s.play_started = true
+        let _ = ui_playlist_apply_current(mut s, pl, settings_path)
+    }
     s.play_elapsed_ms += elapsed_ms
     let secs: u64 = s.play_elapsed_ms / 1000u64
     if secs == 0u64 { return false }
     s.play_elapsed_ms = s.play_elapsed_ms % 1000u64
-    if !s.play_started {
-        s.play_st = start_playback(pl, false, 0u64)
-        s.play_started = true
-    }
     let ps = s.play_st
     let changed = advance_playback(pl, mut ps, secs)
     s.play_st = ps
@@ -1207,7 +1358,404 @@ pub fn ui_apply_macro_edit(mut s: UiState, msg: UiMsg, settings_path: str) -> bo
         save_bindings_at(path, store)
     }
     s.macros = store
+    s.macro_dirty = true
     true
+}
+
+/// The file `name` next to a settings.json path.
+priv fn ui_beside(settings_path: str, name: str) -> str {
+    let dir = std.path.parent(settings_path) ?? ""
+    if dir.is_empty() { name.clone() } else { std.path.join(dir, name) }
+}
+
+/// Applies the edits of the lists the window keeps (folders, lights, network lights,
+/// Fusion 2 headers, playlist, new macros, HTML effects) and saves them next to
+/// `path`. False for every other message.
+pub fn ui_apply_list_edit(mut s: UiState, msg: UiMsg, path: str) -> bool needs { std.sys.Fs } {
+    match msg {
+        .RemoveFolder(i) => {
+            if i >= s.plugin_dirs.len() { return true }
+            let _ = s.plugin_dirs.try_remove(i)
+            s.settings.plugin_dirs = s.plugin_dirs.clone()
+            if s.plugin_dirs.is_empty() { s.plugin_dirs = s.default_dirs.clone() }
+            s.rescan = true
+        },
+        .SetLight { id, on } => ui_set_light(mut s, id, on),
+        .AddNetLed => { ui_add_netled(mut s, ui_beside(path, "network.json")); return true },
+        .RemoveNetLed(name) => {
+            let file = ui_beside(path, "network.json")
+            if load_netleds_checked(file) is .Some(found) {
+                let store = found
+                let _ = netled_remove(mut store, name)
+                s.net_error = if save_netleds_at(file, store) { "" } else { "could not write network.json." }
+                s.netleds = store
+            } else {
+                s.net_error = UI_NET_BROKEN.clone()
+            }
+            ui_forget_light(mut s, output_net_id(name))
+        },
+        .SaveFusionLeds => {
+            let text = s.fusion_f.value.trim()
+            if !text.is_empty() && fusion2_parse_leds(text) is .None {
+                s.fusion_error = "write one LED count per header, like 30,0,60."
+                return true
+            }
+            s.fusion_error = ""
+            s.settings.fusion_leds = text.clone()
+        },
+        .PlaylistAdd => ui_playlist_edit(mut s, path) { mut p, spec => p.items.push(PlayItem { effect: spec.clone(), seconds: 30u32 }) },
+        .PlaylistRemove(i) => {
+            ui_playlist_edit(mut s, path) { mut p, _spec => { let _ = p.items.try_remove(i) } }
+            // Positions moved, so playback starts over.
+            s.play_started = false
+            s.play_st = PlaybackState {}
+        },
+        .PlaylistSeconds { i, up } => ui_playlist_edit(mut s, path) { mut p, _spec =>
+            if i < p.items.len() {
+                let now = p.items[i].seconds
+                p.items[i].seconds = if up { std.num.min(now + UI_PLAY_STEP, UI_PLAY_MAX) } else if now > UI_PLAY_STEP * 2u32 { now - UI_PLAY_STEP } else { UI_PLAY_STEP }
+            }
+        },
+        .PlaylistClose => ui_use_playlist(mut s, "", Playlist {}),
+        .AddMacro => {
+            if s.macro_input.is_empty() || s.macro_action.is_empty() { return true }
+            let file = ui_macros_path_for(path)
+            let store = load_bindings_at(file)
+            let b = MacroBinding {
+                input: s.macro_input.clone(),
+                action: s.macro_action.clone(),
+                options: ui_macro_options_json(s.macro_input_opts),
+                action_options: ui_macro_options_json(s.macro_action_opts),
+            }
+            // The same trigger may run several things, and several keys the same one.
+            let known = false
+            for o in mut store.bindings {
+                if o.input == b.input && o.options == b.options && binding_action_key(o) == binding_action_key(b) {
+                    o.enabled = true
+                    known = true
+                }
+            }
+            if !known { store.bindings.push(b) }
+            save_bindings_at(file, store)
+            s.macros = store
+            s.macro_dirty = true
+            s.macro_input = ""
+            s.macro_action = ""
+            s.macro_input_opts = []
+            s.macro_action_opts = []
+            return true
+        },
+        .SetMacroOpt { action, i, value } => {
+            if action {
+                if i < s.macro_action_opts.len() { s.macro_action_opts[i].field.set(value) }
+            } else if i < s.macro_input_opts.len() { s.macro_input_opts[i].field.set(value) }
+            return true
+        },
+        .RemoveHtml(gone) => {
+            let files: Vec<str> = []
+            for h in s.settings.html_effects { if h != gone { files.push(h.clone()) } }
+            s.settings.html_effects = files
+            let kept: Vec<UiHtmlEffect> = []
+            for h in s.html { if h.path != gone { kept.push(h.clone()) } }
+            s.html = kept
+            if ui_html_path(ui_effect_spec(s)) == gone { ui_set_effect_spec(mut s, "rainbow") }
+        },
+        _ => return false,
+    }
+    ui_persist_settings_at(mut s, path)
+    true
+}
+
+pub const UI_NET_BROKEN: str = "network.json holds something this version cannot read, so it was left alone."
+
+/// Id of a plugin's on/off choice.
+pub fn ui_plugin_light_id(name: str) -> str { "plugin:${name}" }
+
+/// The saved on/off choice for light `id`, `.None` when it was never switched.
+pub fn ui_light_choice(s: UiState, id: str) -> Option<bool> {
+    for l in s.settings.lights { if l.id == id { return .Some(l.on) } }
+    .None
+}
+
+priv fn ui_set_light(mut s: UiState, id: str, on: bool) {
+    ui_forget_light(mut s, id)
+    s.settings.lights.push(LightChoice { id: id.clone(), on })
+}
+
+priv fn ui_forget_light(mut s: UiState, id: str) {
+    let kept: Vec<LightChoice> = []
+    for l in s.settings.lights { if l.id != id { kept.push(l.clone()) } }
+    s.settings.lights = kept
+}
+
+/// Adds the light described by the form to the network.json at `file`; `s.net_error`
+/// says why not when it was refused.
+priv fn ui_add_netled(mut s: UiState, file: str) needs { std.sys.Fs } {
+    let kind = UI_NET_KINDS[s.net_kind % UI_NET_KINDS.len()].1
+    let sized = kind == "ddp" || kind == "e131"
+    let d = NetLedDevice {
+        name: s.net_name_f.value.trim().clone(),
+        address: s.net_address_f.value.trim().clone(),
+        protocol: kind.clone(),
+        leds: if sized { ui_number(s.net_leds_f.value, 0u32) } else { 0u32 },
+        universe: if kind == "e131" { ui_number(s.net_universe_f.value, 1u32) } else { 1u32 },
+        rgbw: sized && s.net_rgbw,
+    }
+    if load_netleds_checked(file) is .Some(found) {
+        let store = found
+        if !netled_validate(d) {
+            s.net_error = if sized { "needs a name, a local IPv4 address such as 192.168.1.40, and an LED count." }
+                else { "needs a name and a local IPv4 address such as 192.168.1.40." }
+            return
+        }
+        if !netled_add(mut store, d) {
+            s.net_error = "that name or address is already in the list."
+            return
+        }
+        if !save_netleds_at(file, store) {
+            s.net_error = "could not write network.json."
+            return
+        }
+        s.netleds = store
+        s.net_error = ""
+        s.net_name_f.set("")
+        s.net_address_f.set("")
+        s.net_leds_f.set("")
+        s.net_universe_f.set("")
+    } else {
+        s.net_error = UI_NET_BROKEN.clone()
+    }
+}
+
+/// `text` as a whole number, `empty` when there is none, 0 when it is not one.
+priv fn ui_number(text: str, empty: u32) -> u32 {
+    let t = text.trim()
+    if t.is_empty() { return empty }
+    let n = std.num.parse_u64(t) ?? 0u64
+    if n > 1_000_000u64 { 0u32 } else { n.to_u32() }
+}
+
+/// Makes `list` (loaded from `file`) the playlist, from its beginning.
+priv fn ui_use_playlist(mut s: UiState, file: str, list: Playlist) {
+    s.settings.playlist = file.clone()
+    s.playlist = list.clone()
+    s.play_started = false
+    s.play_st = PlaybackState {}
+    s.play_elapsed_ms = 0u64
+    s.playlist_note = ""
+}
+
+/// Changes the playlist with `edit` (which also gets the active effect's spec) and
+/// saves it to its file, or to playlist.json when none is in use. A file that exists
+/// but is not a playlist is never overwritten.
+priv fn ui_playlist_edit(mut s: UiState, settings_path: str, edit: |mut Playlist, str| -> ()) needs { std.sys.Fs } {
+    let fresh = s.settings.playlist.is_empty()
+    let file = if fresh { ui_beside(settings_path, "playlist.json") } else { ui_playlist_file(s.settings.playlist) }
+    let old = std.sys.Fs.read_text(file) ?? ""
+    let list: Playlist = if old.is_empty() {
+        Playlist { name: "My playlist" }
+    } else {
+        match (try std.json.decode<Playlist>(old)) {
+            .Ok(p) => p,
+            .Err(_) => {
+                s.playlist_note = "\"${file}\" is not a playlist, so it was left alone."
+                return
+            },
+        }
+    }
+    edit(mut list, ui_effect_spec(s))
+    if !ui_write_playlist(file, list) {
+        s.playlist_note = "could not write \"${file}\"."
+        return
+    }
+    if fresh { ui_use_playlist(mut s, file, list) } else { s.playlist = list }
+    s.playlist_note = ""
+}
+
+priv fn ui_write_playlist(file: str, list: Playlist) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) ?? () }
+    match (try std.sys.write_text(file, std.json.encode<Playlist>(list))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// The file `ui_playlist_load` reads for a settings `playlist` value.
+priv fn ui_playlist_file(spec: str) -> str needs { std.sys.Fs } {
+    if spec.ends_with(".json") || (std.sys.Fs.exists(spec) ?? false) { spec.clone() } else { "${spec}.json" }
+}
+
+/// Uses the `path` chosen in the dialog for `s.pick`; "" (cancelled) changes nothing.
+pub fn ui_picked(mut s: UiState, path: str, settings_path: str) needs { std.sys.Fs, HtmlFx } {
+    let what = s.pick
+    s.pick = .None
+    if path.is_empty() { return }
+    match what {
+        .None => return,
+        .PluginFolder => {
+            let want = std.text.ascii_lower_str(path)
+            for d in s.plugin_dirs { if std.text.ascii_lower_str(d) == want { return } }
+            s.plugin_dirs.push(path.clone())
+            s.settings.plugin_dirs = s.plugin_dirs.clone()
+            s.rescan = true
+        },
+        .PlaylistFile => {
+            let list = ui_playlist_load(path)
+            if list.items.is_empty() {
+                s.playlist_note = "\"${path}\" has no playlist in it."
+                return
+            }
+            ui_use_playlist(mut s, path, list)
+        },
+        .MacroInput => { s.macro_input = path.clone(); return },
+        .MacroAction => { s.macro_action = path.clone(); return },
+        .HtmlEffect => {
+            if !s.settings.html_effects.contains(path) {
+                s.settings.html_effects.push(path.clone())
+                s.html.push(ui_html_load(path))
+            }
+            ui_set_effect_spec(mut s, "html:${path}")
+        },
+    }
+    ui_persist_settings_at(mut s, settings_path)
+}
+
+/// Reads the options of the macro script just chosen (`what`) into the form.
+pub fn ui_read_macro_options(mut s: UiState, what: UiPick) needs { Macro } {
+    let action = what is .MacroAction
+    let file = if action { s.macro_action.clone() } else { s.macro_input.clone() }
+    let name = std.text.ascii_lower_str(ui_script_name(file))
+    let dir = macro_script_dir(file)
+    let opts: Vec<UiMacroOpt> = []
+    for info in if action { list_actions(dir) } else { list_inputs(dir) } {
+        if std.text.ascii_lower_str(ui_script_name(info.file)) == name { opts = ui_macro_opts(info.options) }
+    }
+    if action { s.macro_action_opts = opts } else { s.macro_input_opts = opts }
+}
+
+/// The form of a script's `Options` array, filled with its defaults.
+pub fn ui_macro_opts(options: std.json.Value) -> Vec<UiMacroOpt> {
+    let out: Vec<UiMacroOpt> = []
+    if !options.is_array() { return out }
+    for i in 0u64..options.len() {
+        if options.at_view(i) is .Some(item) {
+            let o = UiMacroOpt { property: ui_value_text(item, "property"), label: ui_value_text(item, "label"), kind: ui_value_text(item, "type") }
+            if o.property.is_empty() { continue }
+            if o.label.is_empty() { o.label = o.property.clone() }
+            if item.get_first_view("values") is .Some(values) && values.is_array() {
+                for k in 0u64..values.len() {
+                    if values.at_view(k) is .Some(v) {
+                        o.values.push(if v.is_object() { ui_value_text(v, "key") } else { v.as_str() ?? "" })
+                    }
+                }
+            }
+            let start = ui_value_text(item, "default")
+            // Scripts use "None" for a key or button that was not chosen yet.
+            o.field.set(if start == "None" { "" } else { start })
+            out.push(o)
+            // More than fits the form, and more than any shipped script has.
+            if out.len() == UI_MACRO_OPTS_MAX { break }
+        }
+    }
+    out
+}
+
+pub const UI_MACRO_OPTS_MAX: u64 = 12u64
+
+/// Member `key` of a JSON object as text, "" when it has none.
+priv fn ui_value_text(o: std.json.Value, key: str) -> str {
+    if o.get_first_view(key) is .Some(v) {
+        if v.as_str() is .Some(t) { return t }
+        if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+        if v.as_i64() is .Some(n) { return "${n}" }
+        if v.as_f64() is .Some(x) { return "${x}" }
+    }
+    ""
+}
+
+/// The form's values as the flat JSON object a binding stores, "" without options.
+pub fn ui_macro_options_json(opts: Vec<UiMacroOpt>) -> str {
+    let out = ""
+    for o in opts {
+        let text = o.field.value.trim()
+        let number: Option<i64> = try std.num.parse_i64(text)
+        let value: str = if o.kind == "boolean" {
+            if text == "true" || text == "1" { "true" } else { "false" }
+        } else if o.kind == "number" && number is .Some(n) {
+            "${n}"
+        } else { std.json.encode<str>(text.clone()) }
+        out = "${out}${if out.is_empty() { "{" } else { "," }}${std.json.encode<str>(o.property)}:${value}"
+    }
+    if out.is_empty() { "" } else { "${out}}" }
+}
+
+/// What a binding's stored options say, for the list: "F13" or "Set, 40".
+pub fn ui_options_text(json: str) -> str {
+    let out = ""
+    if (try std.json.Value.parse(json)) is .Ok(v) {
+        if v is .Object { keys, values } {
+            for i in 0u64..values.len() {
+                // An off switch says nothing.
+                let t = ui_value_text(v, keys[i])
+                if t.is_empty() || t == "false" { continue }
+                let shown = if t == "true" { keys[i].clone() } else { t }
+                out = if out.is_empty() { shown } else { "${out}, ${shown}" }
+            }
+        }
+    }
+    out
+}
+
+/// The spec of the effect a macro names: a built-in effect, an HTML effect or a preset
+/// of the library, else what the CLI's `action_effect_spec` makes of it.
+priv fn ui_named_effect(s: UiState, name: str) -> str {
+    for i in 0..UI_EFFECT_LABELS.len() {
+        if std.text.eq_ignore_ascii_case(UI_EFFECT_LABELS[i], name) { return UI_EFFECT_SPECS[i].clone() }
+    }
+    for h in s.html { if std.text.eq_ignore_ascii_case(h.title, name) { return "html:${h.path}" } }
+    for p in s.presets { if std.text.eq_ignore_ascii_case(p.name, name) { return p.effect.clone() } }
+    action_effect_spec(name)
+}
+
+/// Title and still picture of an HTML effect file. The picture stays empty when the
+/// file is missing or cannot run.
+pub fn ui_html_load(path: str) -> UiHtmlEffect needs { std.sys.Fs, HtmlFx } {
+    let out = UiHtmlEffect { path: path.clone(), title: ui_script_name(path) }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { return out }
+    let e = parse_html_effect(text)
+    if !e.title.trim().is_empty() { out.title = e.title.trim().clone() }
+    let h = html_effect_open(e)
+    if h == 0i64 { return out }
+    // Many effects start from black, so let it run for a moment.
+    for _ in 0..30 { out.thumb = html_effect_frame(h, 16, 8) }
+    HtmlFx.free(h)
+    out
+}
+
+/// Applies what the macro bindings just did: `routes` in order plus the effect and
+/// brightness they left in `after`. True when playback should be toggled.
+pub fn ui_apply_routes(mut s: UiState, routes: Vec<ActionRoute>, after: ActionState, path: str) -> bool needs { std.sys.Fs } {
+    if routes.is_empty() { return false }
+    let toggle = false
+    let effects = false
+    for r in routes {
+        match r {
+            .ApplyEffect { name } => { ui_set_effect_spec(mut s, ui_named_effect(s, name)); effects = true },
+            .NextEffect => { ui_step_effect(mut s, 1u64); effects = true },
+            .PreviousEffect => { ui_step_effect(mut s, UI_EFFECT_SPECS.len() - 1u64); effects = true },
+            .RaiseWindow => { s.raise = true },
+            .SetDeviceEnabled { name, on } => ui_set_light(mut s, ui_plugin_light_id(name), on),
+            .ApplyLcdProfile { name } => { let _ = ui_apply_lcd_at(mut s, name, ui_beside(path, "lcd_profiles.json")) },
+            .PauseCanvas { paused } => { toggle = paused == s.running },
+            _ => {},
+        }
+    }
+    if !effects && after.effect != ui_effect_spec(s) { ui_set_effect_spec(mut s, after.effect) }
+    s.brightness = clamp_brightness(after.brightness)
+    ui_persist_settings_at(mut s, path)
+    toggle
 }
 
 /// One message dispatch with no window: applies `msg` to `s` (layout actions via
@@ -1218,7 +1766,7 @@ pub fn ui_apply_macro_edit(mut s: UiState, msg: UiMsg, settings_path: str) -> bo
 pub fn ui_dispatch(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>, path: str) -> bool needs { std.sys.Fs } {
     if msg is .Tick {
         let pl_tick = s.playlist.clone()
-        let _ = ui_playlist_tick(mut s, pl_tick, path, UI_FRAME_MS.to_u64())
+        let _ = ui_playlist_tick(mut s, pl_tick, path, s.frame_ms)
     }
     if ui_preset_on(msg) {
         let _ = ui_apply_preset_msg(mut s, msg, path)
@@ -1234,6 +1782,7 @@ pub fn ui_dispatch(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>, pa
     }
     if ui_apply_preset_edit_on(msg) { return !ui_apply_preset_edit(mut s, msg, path) }
     if ui_macro_edit_on(msg) { return !ui_apply_macro_edit(mut s, msg, path) }
+    if ui_apply_list_edit(mut s, msg, path) { return false }
     let persist = ui_persist_on(msg)
     let render = if ui_layout_edit_on(msg) {
         let _ = ui_apply_layout_msg(mut s, msg, path)
@@ -1370,6 +1919,12 @@ pub fn ui_apply(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> bo
         },
         .OpenSettings(t) => { s.settings_open = true; s.settings_tab = t; false },
         .CloseSettings => { s.settings_open = false; false },
+        .PlayHtml(p) => { ui_set_effect_spec(mut s, "html:${p}"); false },
+        .SetNetKind(i) => { s.net_kind = ui_clamp_choice(i, UI_NET_KINDS.len()); s.net_error = ""; false },
+        .ToggleNetRgbw => { s.net_rgbw = !s.net_rgbw; false },
+        .Pick(_) | .RemoveFolder(_) | .SetLight { .. } | .AddNetLed | .RemoveNetLed(_) | .SaveFusionLeds
+        | .PlaylistAdd | .PlaylistRemove(_) | .PlaylistSeconds { .. } | .PlaylistClose | .AddMacro | .MacroTick
+        | .RemoveHtml(_) | .SetMacroOpt { .. } => false,
         .PlaylistNext | .PlaylistPrev | .PlaylistRestart | .ApplyLcdProfile(_) | .RemoveLcdProfile(_)
         | .SavePreset | .RemovePreset(_) | .ToggleMacro(_) | .RemoveMacro(_) | .RefreshSensors => false,
     }
@@ -1381,6 +1936,14 @@ pub const UI_FIELD_PROPERTY: u64 = 1u64
 pub const UI_FIELD_VALUE: u64 = 2u64
 pub const UI_FIELD_PRESET: u64 = 3u64
 pub const UI_FIELD_SEARCH: u64 = 4u64
+pub const UI_FIELD_NET_NAME: u64 = 5u64
+pub const UI_FIELD_NET_ADDRESS: u64 = 6u64
+pub const UI_FIELD_NET_LEDS: u64 = 7u64
+pub const UI_FIELD_NET_UNIVERSE: u64 = 8u64
+pub const UI_FIELD_FUSION: u64 = 9u64
+/// First of the macro option fields: the trigger's, then the action's.
+pub const UI_FIELD_INPUT_OPT: u64 = 100u64
+pub const UI_FIELD_ACTION_OPT: u64 = 200u64
 
 /// Applies an edit to the text field `which` names.
 priv fn ui_text_field_apply(mut s: UiState, which: u64, change: ui.FieldChange) {
@@ -1394,180 +1957,22 @@ priv fn ui_text_field_apply(mut s: UiState, which: u64, change: ui.FieldChange) 
         let _ = s.preset_name_f.apply_change(change)
     } else if which == UI_FIELD_SEARCH {
         let _ = s.search_f.apply_change(change)
-    }
-}
-
-/// One-frame JS render of the effect at `tick`, dimmed with `apply_brightness`
-/// before the plugin's `Render` call. Same flow as
-/// `run_js_layout_params`: validate/defaults/params/bind/Initialize/Render/Shutdown.
-priv fn ui_js_frame(
-    path: str,
-    info: PluginInfo,
-    dev_path: str,
-    vid: i32,
-    pid: i32,
-    effect: Effect,
-    brightness: i32,
-    tick: u32,
-    sim: bool,
-    dev_iface: i32,
-    dev_usage: i32,
-    dev_usage_page: i32,
-    use_layout: bool,
-    layout: LayoutEntry,
-    layout_w: i32,
-    layout_h: i32,
-    params: Vec<ParamOverride>,
-) -> u64 needs { std.sys.Fs, Qjs, std.sys.Clock, Capture } {
-    let src: Vec<u8> = read_exact_bytes(path)
-    if src.len() == 0u64 { return 0u64 }
-    let h = Qjs.new_host()
-    if h == 0 { return 0u64 }
-    defer Qjs.free_host(h)
-    let rc = qjs_load_module_bytes(h, path, src.view_of())
-    if rc != 0 { return 0u64 }
-    if !sim {
-        let ok = qjs_validate(h, dev_iface, dev_usage, dev_usage_page)
-        if ok == 0 { return 0u64 }
-    }
-    let _ = qjs_defaults(h)
-    for p in params {
-        qjs_set_param_json(h, p.property, p.value)
-    }
-    let _ = qjs_bind_device(h, dev_path, vid, pid)
-    if info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
-    let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
-    let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
-    let interval: i64 = 1000i64 / 30i64
-    let base = if use_layout { frame_canvas(effect, layout_w, layout_h, tick) } else { frame_canvas(effect, w, hh, tick) }
-    let dimmed = apply_brightness(base, brightness)
-    let canvas = if use_layout { transform_canvas(dimmed, layout, w, hh) } else { dimmed }
-    qjs_set_canvas(h, canvas.rgb, w, hh)
-    if info.has_render { let _ = qjs_call_json(h, "Render") }
-    if interval > 0 { std.time.sleep(std.time.millis(interval)) }
-    if info.has_shutdown { let _ = qjs_call_json(h, "Shutdown") }
-    Qjs.write_count(h)
-}
-
-/// One-frame native render of the effect at `tick`, dimmed with `apply_brightness`
-/// before `Native.render`. Mirrors
-/// `run_native_layout`/`run_native`.
-priv fn ui_native_frame(
-    path: str,
-    info: PluginInfo,
-    dev_path: str,
-    effect: Effect,
-    brightness: i32,
-    tick: u32,
-    use_layout: bool,
-    layout: LayoutEntry,
-    layout_w: i32,
-    layout_h: i32,
-) -> u64 needs { Native, std.sys.Clock, Capture } {
-    provide { std.mem.Arena } {
-        let cp = std.ffi.CStr.from_str(path) ?? c""
-        let host = Native.load(cp)
-        if host == 0 { return 0u64 }
-        let dev = Native.open(host, dev_path)
-        let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
-        let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
-        let interval: i64 = 1000i64 / 30i64
-        let rendered: u64 = 0u64
-        let base = if use_layout { frame_canvas(effect, layout_w, layout_h, tick) } else { frame_canvas(effect, w, hh, tick) }
-        let dimmed = apply_brightness(base, brightness)
-        let canvas = if use_layout { transform_canvas(dimmed, layout, w, hh) } else { dimmed }
-        let _ = Native.render(host, dev, canvas.rgb, w, hh)
-        rendered += 1u64
-        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
-        let _ = Native.shutdown(host, dev)
-        rendered
-    }
-}
-
-/// One-frame JS ambience render with brightness dimming: samples the screen each
-/// frame (black when sampling fails), scales it with `apply_brightness`, then runs
-/// the same host flow as `run_js_ambience`.
-priv fn ui_js_ambience_frame(
-    path: str,
-    info: PluginInfo,
-    dev_path: str,
-    vid: i32,
-    pid: i32,
-    brightness: i32,
-    sim: bool,
-    dev_iface: i32,
-    dev_usage: i32,
-    dev_usage_page: i32,
-    monitor: i32,
-) -> u64 needs { std.sys.Fs, Qjs, Capture, std.sys.Clock } {
-    let src: Vec<u8> = read_exact_bytes(path)
-    if src.len() == 0u64 { return 0u64 }
-    let h = Qjs.new_host()
-    if h == 0 { return 0u64 }
-    defer Qjs.free_host(h)
-    let rc = qjs_load_module_bytes(h, path, src.view_of())
-    if rc != 0 { return 0u64 }
-    if !sim {
-        let ok = qjs_validate(h, dev_iface, dev_usage, dev_usage_page)
-        if ok == 0 { return 0u64 }
-    }
-    let _ = qjs_defaults(h)
-    let _ = qjs_bind_device(h, dev_path, vid, pid)
-    if info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
-    let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
-    let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
-    let interval: i64 = 1000i64 / 30i64
-    let black = Effect { kind: .Solid, r: 0, g: 0, b: 0 }
-    let tick: u32 = 0u32
-    while tick < 1u32 {
-        let base = match sample_screen(monitor, w, hh) {
-            .Some(c) => c,
-            .None => make_canvas(black, w, hh, tick),
-        }
-        let canvas = apply_brightness(base, brightness)
-        qjs_set_canvas(h, canvas.rgb, w, hh)
-        if info.has_render { let _ = qjs_call_json(h, "Render") }
-        if interval > 0 { std.time.sleep(std.time.millis(interval)) }
-        tick += 1u32
-    }
-    if info.has_shutdown { let _ = qjs_call_json(h, "Shutdown") }
-    Qjs.write_count(h)
-}
-
-/// One-frame native ambience render with brightness dimming: samples the screen
-/// each frame (black when sampling fails), scales it with `apply_brightness`, then
-/// renders it through the native plugin like `run_native_ambience`.
-priv fn ui_native_ambience_frame(
-    path: str,
-    info: PluginInfo,
-    dev_path: str,
-    brightness: i32,
-    monitor: i32,
-) -> u64 needs { Native, Capture, std.sys.Clock } {
-    provide { std.mem.Arena } {
-        let cp = std.ffi.CStr.from_str(path) ?? c""
-        let host = Native.load(cp)
-        if host == 0 { return 0u64 }
-        let dev = Native.open(host, dev_path)
-        let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
-        let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
-        let interval: i64 = 1000i64 / 30i64
-        let black = Effect { kind: .Solid, r: 0, g: 0, b: 0 }
-        let tick: u32 = 0u32
-        let rendered: u64 = 0u64
-        while tick < 1u32 {
-            let base = match sample_screen(monitor, w, hh) {
-                .Some(c) => c,
-                .None => make_canvas(black, w, hh, tick),
-            }
-            let canvas = apply_brightness(base, brightness)
-            let _ = Native.render(host, dev, canvas.rgb, w, hh)
-            rendered += 1u64
-            if interval > 0 { std.time.sleep(std.time.millis(interval)) }
-            tick += 1u32
-        }
-        let _ = Native.shutdown(host, dev)
-        rendered
+    } else if which == UI_FIELD_NET_NAME {
+        let _ = s.net_name_f.apply_change(change)
+    } else if which == UI_FIELD_NET_ADDRESS {
+        let _ = s.net_address_f.apply_change(change)
+    } else if which == UI_FIELD_NET_LEDS {
+        let _ = s.net_leds_f.apply_change(change)
+    } else if which == UI_FIELD_NET_UNIVERSE {
+        let _ = s.net_universe_f.apply_change(change)
+    } else if which >= UI_FIELD_ACTION_OPT {
+        let i = which - UI_FIELD_ACTION_OPT
+        if i < s.macro_action_opts.len() { let _ = s.macro_action_opts[i].field.apply_change(change) }
+    } else if which >= UI_FIELD_INPUT_OPT {
+        let i = which - UI_FIELD_INPUT_OPT
+        if i < s.macro_input_opts.len() { let _ = s.macro_input_opts[i].field.apply_change(change) }
+    } else if which == UI_FIELD_FUSION {
+        let _ = s.fusion_f.apply_change(change)
     }
 }
 
@@ -1635,85 +2040,71 @@ struct UiHidTarget {
     sim: bool = true
 }
 
-priv fn ui_hid_target(s: UiState, info: PluginInfo) -> UiHidTarget {
-    if ui_match_device_index(s.devices, info) is .Some(di) {
-        let d = s.devices[di]
-        return UiHidTarget {
-            path: d.path.clone(),
-            vid: d.vendor_id.to_i32(),
-            pid: d.product_id.to_i32(),
-            iface: d.interface,
-            usage: d.usage.to_i32(),
-            usage_page: d.usage_page.to_i32(),
-            sim: false,
+/// The devices `info` renders to: every interface that matches when the plugin can say
+/// which ones it wants (`Validate`), else the first; one simulated target when none does.
+priv fn ui_hid_targets(s: UiState, info: PluginInfo) -> Vec<UiHidTarget> {
+    let out: Vec<UiHidTarget> = []
+    for d in s.devices {
+        if info_matches_device(info, d) && (out.is_empty() || info.has_validate) {
+            out.push(UiHidTarget {
+                path: d.path.clone(),
+                vid: d.vendor_id.to_i32(),
+                pid: d.product_id.to_i32(),
+                iface: d.interface,
+                usage: d.usage.to_i32(),
+                usage_page: d.usage_page.to_i32(),
+                sim: false,
+            })
         }
     }
-    UiHidTarget {
-        vid: if info.vendor_ids.len() > 0 { info.vendor_ids[0].to_i32() } else { 0 },
-        pid: if info.product_ids.len() > 0 { info.product_ids[0].to_i32() } else { 0 },
+    if out.is_empty() {
+        out.push(UiHidTarget {
+            vid: if info.vendor_ids.len() > 0 { info.vendor_ids[0].to_i32() } else { 0 },
+            pid: if info.product_ids.len() > 0 { info.product_ids[0].to_i32() } else { 0 },
+        })
     }
+    out
 }
 
-/// Renders one frame for the selected plugin on its own: opens the plugin, draws the
-/// effect at `s.tick` scaled by `s.brightness`, and shuts it down again. A connected
-/// HID device matching the plugin gets the frame through the engine layout path;
-/// otherwise the render is simulated. Playback uses `ui_live_frame` instead.
-pub fn ui_render_one(mut s: UiState)
-    needs { std.sys.Fs, Qjs, Native, Capture, std.sys.Clock, Bus, NvBus } {
-    if s.plugins.len() == 0 {
-        s.status = "no plugin loaded"
-        return
-    }
-    let idx = ui_clamp_choice(s.plugin_choice, s.plugins.len())
-    let path = s.plugins[idx].path.clone()
-    let info = s.plugins[idx].info.clone()
-    let native = s.plugins[idx].native
-    let eff = parse_effect(ui_effect_spec(s))
-    let brightness = clamp_brightness(s.brightness)
-    if is_smbus_plugin(info.clone()) {
-        let t = ui_bus_target(mut s, path, info)
-        if t.is_gpu {
-            let _ = run_js_gpubus(path.clone(), t.gpu, t.addr, eff, 1u32, 30u32, !t.real)
-        } else {
-            let _ = run_js_smbus(path.clone(), t.addr, eff, 1u32, 30u32, !t.real)
+/// Whether playing lights plugin `i`: connected devices unless switched off, and
+/// memory or graphics card plugins when switched on or selected.
+pub fn ui_lit(s: UiState, i: u64) -> bool {
+    if i >= s.plugins.len() { return false }
+    let info = s.plugins[i].info
+    let choice = ui_light_choice(s, ui_plugin_light_id(info.name))
+    if is_smbus_plugin(info) { return choice ?? (i == ui_clamp_choice(s.plugin_choice, s.plugins.len())) }
+    ui_match_device_index(s.devices, info) is .Some(_) && (choice ?? true)
+}
+
+/// The plugins playing drives. A device with several plugins goes to the selected one,
+/// else the first. With nothing to light, the selected plugin runs simulated, unless it
+/// was switched off.
+pub fn ui_targets(s: UiState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.plugins.is_empty() { return out }
+    let sel = ui_clamp_choice(s.plugin_choice, s.plugins.len())
+    for d in ui_unique_devices(s) {
+        if d.plugin is .Some(first) {
+            let k = if ui_match_ids(s.plugins[sel].info, d.vendor_id, d.product_id) { sel } else { first }
+            if ui_lit(s, k) && !out.contains(k) { out.push(k) }
         }
-        s.frames += 1u64
-        return
     }
-    let t = ui_hid_target(s, info)
-    let entry = layout_entry_for(s.settings.layout, info)
-    let lw: i32 = s.settings.layout.global_w
-    let lh: i32 = s.settings.layout.global_h
-    let plugin_params = params_for(s.settings, info.name.clone())
-    let ambience = eff.kind is .Ambience
-    let monitor: i32 = eff.r.to_i32()
-    let use_layout = !t.sim
-    let writes: u64 = 0u64
-    if native {
-        if ambience {
-            writes = ui_native_ambience_frame(path, info, t.path, brightness, monitor)
-        } else {
-            writes = ui_native_frame(path, info, t.path, eff, brightness, s.tick, use_layout, entry, lw, lh)
-        }
-        s.status = if t.sim { "native frame rendered (simulated)" } else { "native frame rendered (device)" }
-    } else {
-        if ambience {
-            writes = ui_js_ambience_frame(path, info, t.path, t.vid, t.pid, brightness, t.sim, t.iface, t.usage, t.usage_page, monitor)
-        } else {
-            writes = ui_js_frame(path, info, t.path, t.vid, t.pid, eff, brightness, s.tick, t.sim, t.iface, t.usage, t.usage_page, use_layout, entry, lw, lh, plugin_params)
-        }
-        s.status = if t.sim { "js frame rendered (simulated)" } else { "js frame rendered (device)" }
+    for i in 0..s.plugins.len() {
+        if is_smbus_plugin(s.plugins[i].info) && ui_lit(s, i) { out.push(i) }
     }
-    s.frames += 1u64
-    s.writes += writes
+    if out.is_empty() && (ui_light_choice(s, ui_plugin_light_id(s.plugins[sel].info.name)) ?? true) { out.push(sel) }
+    out
+}
+
+priv fn ui_match_ids(info: PluginInfo, vid: u32, pid: u32) -> bool {
+    info_matches_device(info, HidDevice { path: "", vendor_id: vid, product_id: pid, usage_page: 0u32, usage: 0u32, interface: 0 })
 }
 
 /// A plugin kept open across the frames of one playback, so a frame costs only its
 /// own drawing: no reload, `Initialize` or `Shutdown` in between.
 pub struct UiLive {
-    /// What was opened (`ui_live_key`); empty when nothing is.
-    pub key: str = ""
-    /// JS host handle, 0 for a native plugin or when opening failed.
+    pub info: PluginInfo
+    /// JS host handle, 0 for a native plugin.
     pub js: i64 = 0i64
     /// Native host handle and its opened device.
     pub native: i64 = 0i64
@@ -1729,55 +2120,96 @@ pub struct UiLive {
     pub writes: u64 = 0u64
 }
 
-/// Identity of what playback should have open: the plugin, its device and its
-/// parameter overrides. A change reopens it.
-priv fn ui_live_key(s: UiState, path: str, info: PluginInfo) -> str {
-    let key = "${path}|${ui_hid_target(s, info).path}|${s.smbus_scanned}"
-    for p in params_for(s.settings, info.name.clone()) {
-        key = "${key}|${p.property}=${p.value}"
+/// Everything that can change which plugins should be open, cheap enough to compare
+/// on every frame.
+priv fn ui_live_key(s: UiState) -> str {
+    let key = "${s.plugin_choice}|${s.scan_seq}"
+    for l in s.settings.lights { key = "${key}|${l.id}=${l.on}" }
+    for p in s.settings.params { key = "${key}|${p.plugin}.${p.property}=${p.value}" }
+    key
+}
+
+/// Identity of what playback should have open: the plugins and their parameter
+/// overrides. A change reopens them all.
+priv fn ui_live_targets_key(s: UiState, targets: Vec<u64>) -> str {
+    let key = "${s.scan_seq}"
+    for i in targets {
+        let e = s.plugins[i]
+        key = "${key}|${e.path}"
+        for p in params_for(s.settings, e.info.name) { key = "${key}|${p.property}=${p.value}" }
     }
     key
 }
 
-/// Shuts the open plugin down and frees it; does nothing when none is open.
-pub fn ui_live_close(mut s: UiState) needs { Qjs, Native } {
-    if s.live.js != 0i64 {
-        if s.live.has_shutdown { let _ = qjs_call_json(s.live.js, "Shutdown") }
-        Qjs.free_host(s.live.js)
-    }
-    if s.live.native != 0i64 {
-        let _ = Native.shutdown(s.live.native, s.live.dev)
-        Native.free(s.live.native)
-    }
-    s.live = UiLive {}
+/// Shuts the open plugins down and frees them, and the open HTML effect; does nothing
+/// when none is open.
+pub fn ui_live_close(mut s: UiState) needs { Qjs, Native, HtmlFx } {
+    ui_live_close_plugins(mut s)
+    if s.html_run != 0i64 { HtmlFx.free(s.html_run) }
+    s.html_run = 0i64
+    s.html_spec = ""
 }
 
-/// Opens the selected plugin for playback into `s.live`. When it cannot be loaded or
-/// rejects its device, `s.live` keeps no handle, so later frames do not retry.
-priv fn ui_live_open(mut s: UiState, path: str, info: PluginInfo, native: bool)
-    needs { std.sys.Fs, Qjs, Native, Bus, NvBus } {
-    let bus = is_smbus_plugin(info.clone())
-    let live = UiLive { has_render: bus || info.has_render, has_shutdown: bus || info.has_shutdown }
-    if info.size.len() >= 2 {
-        live.w = info.size[0]
-        live.h = info.size[1]
-    }
-    let t = ui_hid_target(s, info)
-    if native {
-        provide { std.mem.Arena } {
-            live.native = Native.load(std.ffi.CStr.from_str(path) ?? c"")
+priv fn ui_live_close_plugins(mut s: UiState) needs { Qjs, Native } {
+    // All at once, so slow devices go dark together.
+    for l in s.live {
+        if l.js != 0i64 && l.has_shutdown {
+            Qjs.wait(l.js)
+            let _ = qjs_start(l.js, "Shutdown")
         }
-        if live.native != 0i64 { live.dev = Native.open(live.native, t.path) }
-        live.placed = !t.sim
-        s.status = if t.sim { "native frame rendered (simulated)" } else { "native frame rendered (device)" }
-    } else {
-        let src: Vec<u8> = read_exact_bytes(path)
+    }
+    for l in s.live {
+        if l.js != 0i64 { Qjs.free_host(l.js) }
+        if l.native != 0i64 {
+            let _ = Native.shutdown(l.native, l.dev)
+            Native.free(l.native)
+        }
+    }
+    s.live = []
+    s.live_key = ""
+    s.live_targets = ""
+}
+
+/// Opens plugin `i` for playback into `s.live`, once per device it accepts. One that
+/// cannot be loaded, or rejects its device, is left out and not retried.
+priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bus, NvBus } {
+    let path = s.plugins[i].path.clone()
+    let info = s.plugins[i].info.clone()
+    let bus = is_smbus_plugin(info)
+    let opened = false
+    let src: Vec<u8> = if s.plugins[i].native { [] } else { read_exact_bytes(path) }
+    for t in ui_hid_targets(s, info) {
+        let live = UiLive { info: info.clone(), has_render: bus || info.has_render, has_shutdown: bus || info.has_shutdown }
+        if info.size.len() >= 2 {
+            live.w = info.size[0]
+            live.h = info.size[1]
+        }
+        if s.plugins[i].native {
+            provide { std.mem.Arena } {
+                live.native = Native.load(std.ffi.CStr.from_str(path) ?? c"")
+            }
+            if live.native == 0i64 { continue }
+            live.dev = Native.open(live.native, t.path)
+            live.placed = !t.sim
+            s.status = if t.sim { "native frame rendered (simulated)" } else { "native frame rendered (device)" }
+            s.live.push(live)
+            opened = true
+            continue
+        }
         let h: i64 = if src.len() > 0u64 { Qjs.new_host() } else { 0i64 }
-        let ok = h != 0i64 && qjs_load_module_bytes(h, path, src.view_of()) == 0
+        if h == 0i64 { continue }
+        let ok = qjs_load_module_bytes(h, path, src.view_of()) == 0
         if ok && bus {
             let b = ui_bus_target(mut s, path, info)
             let _ = qjs_defaults(h)
-            if b.is_gpu { ok = qjs_bus_set_gpu(h, b.gpu, -1) == 0 }
+            if b.is_gpu && b.real { ok = qjs_bus_set_gpu(h, b.gpu, -1) == 0 }
+            // Its device is missing but the bus is there: running it anyway would write to
+            // address 0 of the real bus.
+            if !b.real && (b.is_gpu || bus_available()) {
+                Qjs.free_host(h)
+                s.status = "${info.name} was not found on this computer"
+                return
+            }
             let _ = qjs_bus_bind(h, b.addr)
             let _ = qjs_bind(h, "", 0, 0)
             let size: Vec<i32> = try { std.json.decode<Vec<i32>>(qjs_call_json(h, "Size"))? } catch { _ => [] }
@@ -1786,71 +2218,196 @@ priv fn ui_live_open(mut s: UiState, path: str, info: PluginInfo, native: bool)
                 live.h = size[1]
             }
         } else if ok {
-            if !t.sim { ok = qjs_validate(h, t.iface, t.usage, t.usage_page) != 0 }
-            let _ = qjs_defaults(h)
-            for p in params_for(s.settings, info.name.clone()) {
-                qjs_set_param_json(h, p.property, p.value)
+            if !t.sim { ok = qjs_validate(h, t.iface, t.usage, t.usage_page) > 0 }
+            if ok {
+                let _ = qjs_defaults(h)
+                for p in params_for(s.settings, info.name) { qjs_set_param_json(h, p.property, p.value) }
+                let _ = qjs_bind_device(h, t.path, t.vid, t.pid)
+                live.placed = !t.sim
+                s.status = if t.sim { "js frame rendered (simulated)" } else { "js frame rendered (device)" }
             }
-            let _ = qjs_bind_device(h, t.path, t.vid, t.pid)
-            live.placed = !t.sim
-            s.status = if t.sim { "js frame rendered (simulated)" } else { "js frame rendered (device)" }
         }
-        if ok {
-            if bus || info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
-            live.js = h
-        } else if h != 0i64 {
+        if !ok {
             Qjs.free_host(h)
+            continue
         }
+        if bus || info.has_initialize { let _ = qjs_start(h, "Initialize") }
+        live.js = h
+        s.live.push(live)
+        opened = true
+        if bus { break }
     }
-    if live.js == 0i64 && live.native == 0i64 { s.status = "could not open ${info.name}" }
-    s.live = live
-    // After opening: a bus scan above changes the key.
-    s.live.key = ui_live_key(s, path, info)
+    if !opened { s.status = "could not open ${info.name}" }
 }
 
-/// Renders one playback frame of the effect at `s.tick` and `s.brightness`, opening
-/// the selected plugin first when `s.live` holds another one. Never sleeps: the
-/// caller's timer paces playback, so the window stays responsive.
+/// The picture behind an effect that is not computed: the screen, the sound, or an
+/// HTML effect's next frame, at the global layout size. Empty for the others.
+priv fn ui_live_picture(mut s: UiState, spec: str, eff: Effect) -> Canvas needs { std.sys.Fs, Capture, HtmlFx } {
+    let w = s.settings.layout.global_w
+    let h = s.settings.layout.global_h
+    if s.html_spec != spec {
+        if s.html_run != 0i64 { HtmlFx.free(s.html_run) }
+        s.html_run = 0i64
+        s.html_spec = spec.clone()
+        let file = ui_html_path(spec)
+        if !file.is_empty() {
+            let text = std.sys.Fs.read_text(file) ?? ""
+            if !text.is_empty() { s.html_run = html_effect_open(parse_html_effect(text)) }
+        }
+    }
+    let black = Canvas { w, h, rgb: Vec.filled<u8>((w.to_i64() * h.to_i64() * 3i64).to_u64(), 0u8) }
+    if !ui_html_path(spec).is_empty() {
+        return if s.html_run != 0i64 { html_effect_frame(s.html_run, w, h) } else { black }
+    }
+    match eff.kind {
+        .Ambience => sample_screen(eff.r.to_i32(), w, h) ?? black,
+        .Audio | .AudioSpectrum => sampled_canvas(eff, s.sample, w, h, s.tick),
+        _ => Canvas { w: 0, h: 0, rgb: [] },
+    }
+}
+
+/// Renders one playback frame of the effect at `s.tick` and `s.brightness` on every lit
+/// device, opening them first when they changed (that frame only opens). Never waits:
+/// the caller's timer paces playback, and a JS plugin still busy with its last frame
+/// skips this one. The frame for `outputs_work` goes to `s.out_frame`.
 pub fn ui_live_frame(mut s: UiState)
-    needs { std.sys.Fs, Qjs, Native, Capture, Bus, NvBus } {
-    if s.plugins.len() == 0 {
-        s.status = "no plugin loaded"
-        return
+    needs { std.sys.Fs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
+    let spec = ui_effect_spec(s)
+    let eff = parse_effect(spec)
+    let brightness = clamp_brightness(s.brightness)
+    s.picture = ui_live_picture(mut s, spec, eff)
+    let html = !ui_html_path(spec).is_empty()
+    let drawn = html || eff.kind is .Ambience
+    s.out_frame = .Some(OutputFrame {
+        effect: eff,
+        tick: s.tick,
+        brightness,
+        strip: if drawn { canvas_resize(s.picture, OUTPUT_STRIP, 1).rgb } else { [] },
+    })
+    s.out_seq += 1u64
+
+    let key = ui_live_key(s)
+    if s.live_key != key {
+        let targets = ui_targets(s)
+        let full = ui_live_targets_key(s, targets)
+        if s.live_targets != full {
+            ui_live_close_plugins(mut s)
+            if targets.is_empty() { s.status = "no plugin loaded" }
+            for i in targets { ui_live_open(mut s, i) }
+            s.live_targets = full
+            s.live_key = key
+            return
+        }
+        s.live_key = key
     }
-    let idx = ui_clamp_choice(s.plugin_choice, s.plugins.len())
-    let path = s.plugins[idx].path.clone()
-    let info = s.plugins[idx].info.clone()
-    if s.live.key != ui_live_key(s, path, info) {
-        ui_live_close(mut s)
-        ui_live_open(mut s, path, info, s.plugins[idx].native)
-    }
-    if s.live.js == 0i64 && s.live.native == 0i64 { return }
-    let eff = parse_effect(ui_effect_spec(s))
-    let w = s.live.w
-    let h = s.live.h
-    // Ambience samples the screen at the plugin's own size, like the engine's loops.
-    let ambience = eff.kind is .Ambience
-    let placed = s.live.placed && !ambience
-    let base = if ambience {
-        sample_screen(eff.r.to_i32(), w, h) ?? make_canvas(Effect { kind: .Solid, r: 0, g: 0, b: 0 }, w, h, 0u32)
-    } else if placed {
-        frame_canvas(eff, s.settings.layout.global_w, s.settings.layout.global_h, s.tick)
-    } else {
-        frame_canvas(eff, w, h, s.tick)
-    }
-    let dimmed = apply_brightness(base, clamp_brightness(s.brightness))
-    let canvas = if placed { transform_canvas(dimmed, layout_entry_for(s.settings.layout, info), w, h) } else { dimmed }
-    if s.live.js != 0i64 {
-        qjs_set_canvas(s.live.js, canvas.rgb, w, h)
-        if s.live.has_render { let _ = qjs_call_json(s.live.js, "Render") }
-        let total = Qjs.write_count(s.live.js)
-        if total > s.live.writes { s.writes += total - s.live.writes }
-        s.live.writes = total
-    } else {
-        let _ = Native.render(s.live.native, s.live.dev, canvas.rgb, w, h)
-        s.writes += 1u64
+    if s.live.is_empty() { return }
+
+    let gw = s.settings.layout.global_w
+    let gh = s.settings.layout.global_h
+    // Placed devices all show a part of this one.
+    let whole = apply_brightness(if s.picture.w > 0 { s.picture.clone() } else { make_canvas(eff, gw, gh, s.tick) }, brightness)
+    for i in 0..s.live.len() {
+        let h = s.live[i].js
+        if h != 0i64 && Qjs.busy(h) == 1 { continue }
+        let lw = s.live[i].w
+        let lh = s.live[i].h
+        // The screen fills each device; everything else follows the layout.
+        let canvas = if s.live[i].placed && !(eff.kind is .Ambience) {
+            transform_canvas(whole, layout_entry_for(s.settings.layout, s.live[i].info), lw, lh)
+        } else if drawn {
+            canvas_resize(whole, lw, lh)
+        } else {
+            apply_brightness(sampled_canvas(eff, s.sample, lw, lh, s.tick), brightness)
+        }
+        if h != 0i64 {
+            let total = Qjs.write_count(h)
+            if total > s.live[i].writes { s.writes += total - s.live[i].writes }
+            s.live[i].writes = total
+            qjs_set_canvas(h, canvas.rgb, lw, lh)
+            if s.live[i].has_render { let _ = qjs_start(h, "Render") }
+        } else {
+            let _ = Native.render(s.live[i].native, s.live[i].dev, canvas.rgb, lw, lh)
+            s.writes += 1u64
+        }
     }
     s.frames += 1u64
+}
+
+/// Sends one frame to every lit device while paused, then closes them again.
+pub fn ui_send_once(mut s: UiState)
+    needs { std.sys.Fs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
+    ui_live_frame(mut s)
+    for l in s.live { if l.js != 0i64 { Qjs.wait(l.js) } }
+    ui_live_frame(mut s)
+    for l in s.live {
+        if l.js != 0i64 {
+            Qjs.wait(l.js)
+            s.writes += Qjs.write_count(l.js)
+        }
+    }
+    ui_live_close(mut s)
+}
+
+/// Whether light `id` of the outputs is on; `usual` when it was never switched.
+pub fn ui_output_on(s: UiState, id: str, usual: bool) -> bool { ui_light_choice(s, id) ?? usual }
+
+/// The lights `outputs_work` should drive while playing. Lamp arrays start switched
+/// off, since a plugin may be driving the same device.
+pub fn ui_output_plan(s: UiState) -> OutputPlan {
+    let plan = OutputPlan {}
+    for d in s.netleds.devices { if ui_output_on(s, output_net_id(d.name), true) { plan.net.push(d.clone()) } }
+    if fusion2_parse_leds(s.settings.fusion_leds) is .Some(leds) {
+        if ui_output_on(s, OUTPUT_FUSION_ID, true) {
+            plan.leds = leds
+            plan.fusion = s.fusion_boards.clone()
+        }
+    }
+    for d in s.lamps { if ui_output_on(s, output_lamp_id(d.id), false) { plan.lamps.push(d.clone()) } }
+    plan
+}
+
+/// How many lights playing drives, connected ones only.
+pub fn ui_light_count(s: UiState) -> u64 {
+    let plan = ui_output_plan(s)
+    let n = plan.net.len() + plan.fusion.len() + plan.lamps.len()
+    for i in ui_targets(s) { if ui_lit(s, i) { n += 1u64 } }
+    n
+}
+
+/// Identity of the output plan; "" when paused. A change opens the lights again.
+priv fn ui_output_key(s: UiState) -> str {
+    if !s.running { return "" }
+    let plan = ui_output_plan(s)
+    let key = "${s.scan_seq}|${s.settings.fusion_leds}"
+    for d in plan.net { key = "${key}|${d.name}@${d.address}/${d.protocol}" }
+    for d in plan.fusion { key = "${key}|${d.path}" }
+    for d in plan.lamps { key = "${key}|${d.id}" }
+    key
+}
+
+/// Hands the worker the newest plan and frame, and takes back what it heard and which
+/// lights failed. `sent` remembers the plan given last.
+priv fn ui_exchange(mut s: UiState, post: std.sync.Mutex<OutputPost>, mut sent: str) {
+    let key = ui_output_key(s)
+    let moved = key != sent
+    let plan = if moved && s.running { ui_output_plan(s) } else { OutputPlan {} }
+    let frame: Option<OutputFrame> = if s.running { s.out_frame.clone() } else { .None }
+    let seq = s.out_seq
+    let (sample, failed): (LiveSample, Vec<str>) = post.with { mut p =>
+        if moved {
+            p.plan = plan.clone()
+            p.plan_seq += 1u64
+            p.failed = []
+        }
+        if p.frame_seq != seq || frame is .None {
+            p.frame = frame.clone()
+            p.frame_seq = seq
+        }
+        (p.sample.clone(), p.failed.clone())
+    }
+    sent = key
+    s.sample = sample
+    s.out_failed = failed
 }
 
 /// Icon font: Segoe Fluent Icons on Windows 11, else Segoe MDL2 Assets (Windows 10).
@@ -1862,25 +2419,41 @@ priv fn ui_icon_font() -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Handles one window message with all its side effects: state, saved settings,
-/// devices, sensors, frames, the tray hint and the sign-in entry.
+/// devices, sensors, frames, macros, dialogs, the tray hint and the sign-in entry.
 priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, std.sys.Clock, Bus, NvBus, Sys, Providers, Tray, Desktop } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, HtmlFx, std.sys.Clock, Bus, NvBus, Sys, Providers, Tray, Desktop, WinRtLights, Macro, OsEvents } {
     if msg is .ToggleAutostart {
         let _ = autostart_set(AUTOSTART_KEY, !s.autostart)
         s.autostart = autostart_enabled(AUTOSTART_KEY)
         return
     }
-    let refresh_click = ui_refresh_on(msg, false)
+    if msg is .Pick(what) {
+        if s.pick is .None && ui_pick_start(what) { s.pick = what }
+        return
+    }
+    if msg is .MacroTick {
+        s.macro_armed = false
+        if ui_macro_step(mut s) { ui_on(mut s, .ToggleRun, mut cmds) }
+        ui_macro_arm(mut s, mut cmds)
+        return
+    }
+    if msg is .Tick { ui_frame_time(mut s) }
+    let refresh_click = msg is .Refresh
     let toggle = msg is .ToggleRun
     let sense = ui_sense_on(msg)
     let was_hidden = s.hidden
     let render = ui_dispatch(mut s, move msg, mut cmds, ui_settings_path())
-    if refresh_click || (toggle && s.running) { ui_refresh(mut s) }
+    if refresh_click || s.rescan || (toggle && s.running) { ui_refresh(mut s) }
+    if refresh_click { s.lamps = wdl_devices() }
     if sense { s.sensors = .Some(ui_read_sensors()) }
     if render {
-        if s.running { ui_live_frame(mut s) } else { ui_render_one(mut s) }
+        if s.running { ui_live_frame(mut s) } else { ui_send_once(mut s) }
     }
-    if !s.running { ui_live_close(mut s) }
+    if !s.running {
+        ui_live_close(mut s)
+        s.frame_at_ns = 0u64
+    }
+    ui_macro_arm(mut s, mut cmds)
     if s.hidden && !was_hidden && !s.settings.tray_hint_done {
         let _ = tray_hint("bloodrgb is still running", "Click the tray icon to open it again, or right-click it to exit.")
         s.settings.tray_hint_done = true
@@ -1888,12 +2461,76 @@ priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
     }
 }
 
+/// Measures the time since the last frame, so playlists follow the clock.
+priv fn ui_frame_time(mut s: UiState) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.frame_at_ns == 0u64 || now < s.frame_at_ns {
+        s.frame_ms = UI_FRAME_MS.to_u64()
+        s.frame_at_ns = now
+        return
+    }
+    let ms = (now - s.frame_at_ns) / 1_000_000u64
+    // What is left of a millisecond counts toward the next frame. A long gap is sleep.
+    if ms > 5000u64 {
+        s.frame_ms = UI_FRAME_MS.to_u64()
+        s.frame_at_ns = now
+    } else {
+        s.frame_ms = ms
+        s.frame_at_ns += ms * 1_000_000u64
+    }
+}
+
+priv fn ui_pick_start(what: UiPick) -> bool needs { Desktop } {
+    match what {
+        .None => false,
+        .PluginFolder => app_pick("Add a plugin folder", "", ""),
+        .PlaylistFile => app_pick("Open a playlist", "Playlists", "*.json"),
+        .MacroInput => app_pick("Choose what starts the macro", "Input scripts", "*.js"),
+        .MacroAction => app_pick("Choose what the macro does", "Action scripts", "*.js"),
+        .HtmlEffect => app_pick("Add an HTML effect", "HTML effects", "*.html"),
+    }
+}
+
+/// Whether some macro binding is switched on.
+priv fn ui_macros_wanted(s: UiState) -> bool {
+    for b in s.macros.bindings { if b.enabled { return true } }
+    false
+}
+
+/// Keeps one `.MacroTick` on its way while a binding is switched on.
+priv fn ui_macro_arm(mut s: UiState, mut cmds: ui.Cmds<UiMsg>) {
+    if s.macro_armed || !ui_macros_wanted(s) { return }
+    s.macro_armed = true
+    cmds.after(std.time.millis(UI_MACRO_MS), .MacroTick)
+}
+
+/// Runs the bindings whose trigger happened; true when playback should be toggled.
+priv fn ui_macro_step(mut s: UiState) -> bool needs { std.sys.Fs, std.sys.Env, Macro, Sys, OsEvents } {
+    if !ui_macros_wanted(s) {
+        s.macro_on = false
+        s.macro_dirty = true
+        return false
+    }
+    if s.macro_dirty || !s.macro_on {
+        s.macro_run = daemon_start(s.macros, s.inputs_dir)
+        s.macro_on = true
+        s.macro_dirty = false
+        return false
+    }
+    s.macro_run.state.action.effect = ui_effect_spec(s)
+    s.macro_run.state.action.brightness = clamp_brightness(s.brightness)
+    s.macro_run.state.action.paused = !s.running
+    let routes = daemon_step(mut s.macro_run)
+    let after = s.macro_run.state.action.clone()
+    ui_apply_routes(mut s, routes, after, ui_settings_path())
+}
+
 /// Runs the window until it quits: 0 after a normal exit (or when another bloodrgb is
 /// already running, which is brought to the front), 2 when it could not be opened.
 /// `plugin_dirs` are remembered; empty uses the remembered or default folders.
 /// `background` starts in the tray and resumes the lighting that was playing.
 pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, std.sys.Clock, ui.WindowHost, Tray, Splash, Bus, NvBus, Sys, Providers, Fonts, Desktop } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, Qjs, Native, Hid, Capture, HtmlFx, std.sys.Clock, ui.WindowHost, Tray, Splash, Bus, NvBus, Sys, Providers, Fonts, Desktop, WinRtLights, Macro, OsEvents, std.tasks.Tasks } {
     if !app_claim(!background) { return 0u8 }
     autostart_repair(AUTOSTART_KEY)
     let settings = load_settings_at(ui_settings_path())
@@ -1903,24 +2540,23 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         settings.plugin_dirs = full
         save_settings_at(ui_settings_path(), settings)
     }
-    let dirs: Vec<str> = if settings.plugin_dirs.len() > 0u64 {
-        settings.plugin_dirs.clone()
-    } else {
-        default_plugin_dirs(app_exe_dir(), config_dir())
-    }
+    let default_dirs = default_plugin_dirs(app_exe_dir(), config_dir())
+    let dirs: Vec<str> = if settings.plugin_dirs.len() > 0u64 { settings.plugin_dirs.clone() } else { default_dirs.clone() }
     if !background && splash_enabled() {
         let _ = splash_show(1200i32)
     }
     let devices = list_devices()
     let entries: Vec<PluginEntry> = []
     load_plugins_from(dirs, mut entries)
-    let tray_ok = tray_start()
-    let resume = background && settings.playing
+    let html: Vec<UiHtmlEffect> = []
+    for path in settings.html_effects { html.push(ui_html_load(path)) }
+    let netleds = load_netleds_checked(netleds_path())
     let state = UiState {
         devices,
         plugin_choice: ui_plugin_index(entries, settings.plugin),
         plugins: entries,
         plugin_dirs: dirs,
+        default_dirs,
         effect_choice: ui_effect_choice_for_spec(settings.effect),
         custom_effect: ui_custom_effect_for_spec(settings.effect),
         brightness: clamp_brightness(settings.brightness),
@@ -1928,12 +2564,36 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         playlist: ui_playlist_load(settings.playlist),
         lcd_store: ui_load_lcd_from(ui_lcd_path()),
         macros: load_bindings_at(bindings_path()),
+        inputs_dir: std.path.join(std.path.join(app_exe_dir(), "Macroscripts"), "Inputs"),
         welcome: !settings.onboarding_done,
+        net_error: if netleds is .None { UI_NET_BROKEN.clone() } else { "" },
+        netleds: netleds ?? NetLedStore {},
+        fusion_boards: fusion2_find_devices(),
+        lamps: wdl_devices(),
+        html,
         settings,
-        tray: tray_ok,
-        hidden: background && tray_ok,
         autostart: autostart_enabled(AUTOSTART_KEY),
     }
+    state.fusion_f.set(state.settings.fusion_leds)
+    let post = std.sync.Mutex.new(OutputPost {})
+    let code: u8 = 0u8
+    scope {
+        let worker = fork { outputs_work(post) }
+        code = ui_window(mut state, post, background)
+        post.with { mut p => { p.stop = true } }
+        std.tasks.Task.join_ok(move worker)
+    }
+    let _ = std.sync.Mutex.into_inner(move post)
+    code
+}
+
+/// Opens the window and handles it and the tray until it quits; see `ui_main`.
+priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, background: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, HtmlFx, std.sys.Clock, ui.WindowHost, Tray, Bus, NvBus, Sys, Providers, Fonts, Desktop, WinRtLights, Macro, OsEvents } {
+    let tray_ok = tray_start()
+    state.tray = tray_ok
+    state.hidden = background && tray_ok
+    let resume = background && state.settings.playing
     let runner = ui.app.Runner.open<ui.app.Main, UiMsg>()
     defer runner.close()
     let fonts = ui.app.FontSet.new()
@@ -1946,6 +2606,7 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     runner.set_fonts(move fonts)
     let opened = false
     let open = true
+    let sent = ""
     while open {
         open = runner.next(mut state,
             |s: UiState, mut sh: ui.app.Shell<ui.app.Main, UiMsg>| {
@@ -1968,11 +2629,27 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
                 let _ = runner.send(mut state, ui.app.MAIN, .ToggleRun,
                     |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
             }
+            // Starts the macro bindings, if any.
+            let _ = runner.send(mut state, ui.app.MAIN, .MacroTick,
+                |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
         }
-        // A tray event wakes this thread, so it is seen here at once.
+        ui_exchange(mut state, post, mut sent)
+        // The dialog and the tray wake this thread, so they are seen here at once.
+        if !(state.pick is .None) {
+            if app_picked() is .Some(path) {
+                let what = state.pick
+                ui_picked(mut state, path, ui_settings_path())
+                if !path.is_empty() && (what is .MacroInput || what is .MacroAction) { ui_read_macro_options(mut state, what) }
+                if state.rescan { ui_refresh(mut state) }
+                // Draws the change.
+                let _ = runner.send(mut state, ui.app.MAIN, .DragBrightness(state.brightness),
+                    |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
+            }
+        }
         let ev = tray_poll_event()
         if ev == TRAY_EVENT_EXIT { break }
-        if ev == TRAY_EVENT_SHOW {
+        if ev == TRAY_EVENT_SHOW || state.raise {
+            state.raise = false
             let front = !state.hidden
             let _ = runner.send(mut state, ui.app.MAIN, .ShowWindow,
                 |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })

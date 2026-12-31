@@ -725,9 +725,9 @@ pub fn fire_application_event(
             if !path.is_empty() && input_has_handler(path.clone(), "onApplication") {
                 let out = if b.options.is_empty() { input_application_event(path, event_json.clone()) } else { input_application_event_opts(path, b.options.clone(), event_json.clone()) }
                 if out.fired && out.error.is_empty() {
-                    if !ran.contains(b.action.clone()) {
-                        ran.push(b.action.clone())
-                        let produced = run_macro_action(b.action.clone(), mut action_state)
+                    if !ran.contains(binding_action_key(b)) {
+                        ran.push(binding_action_key(b))
+                        let produced = run_macro_action_opts(b.action, b.action_options, mut action_state)
                         for r in move produced {
                             routes.push(r)
                         }
@@ -775,10 +775,10 @@ pub fn fire_key_events(
                     let json = key_event_json(ev)
                     let out = if b.options.is_empty() { input_key_event(path.clone(), json) } else { input_key_event_opts(path.clone(), b.options.clone(), json) }
                     if out.fired && out.error.is_empty() {
-                        let mark = events_fire_mark(ei, b.action.clone())
+                        let mark = events_fire_mark(ei, binding_action_key(b))
                         if !ran.contains(mark.clone()) {
                             ran.push(mark)
-                            let produced = run_macro_action(b.action.clone(), mut action_state)
+                            let produced = run_macro_action_opts(b.action, b.action_options, mut action_state)
                             for r in move produced {
                                 routes.push(r)
                             }
@@ -827,10 +827,10 @@ pub fn fire_mouse_events(
                     let json = events_json.get_cloned(ei) ?? ""
                     let out = if b.options.is_empty() { input_mouse_event(path.clone(), json) } else { input_mouse_event_opts(path.clone(), b.options.clone(), json) }
                     if out.fired && out.error.is_empty() {
-                        let mark = events_fire_mark(ei, b.action.clone())
+                        let mark = events_fire_mark(ei, binding_action_key(b))
                         if !ran.contains(mark.clone()) {
                             ran.push(mark)
-                            let produced = run_macro_action(b.action.clone(), mut action_state)
+                            let produced = run_macro_action_opts(b.action, b.action_options, mut action_state)
                             for r in move produced {
                                 routes.push(r)
                             }
@@ -870,10 +870,10 @@ pub fn fire_lcd_events(
                     let json = events_json.get_cloned(ei) ?? ""
                     let out = if b.options.is_empty() { input_lcd_event(path.clone(), json) } else { input_lcd_event_opts(path.clone(), b.options.clone(), json) }
                     if out.fired && out.error.is_empty() {
-                        let mark = events_fire_mark(ei, b.action.clone())
+                        let mark = events_fire_mark(ei, binding_action_key(b))
                         if !ran.contains(mark.clone()) {
                             ran.push(mark)
-                            let produced = run_macro_action(b.action.clone(), mut action_state)
+                            let produced = run_macro_action_opts(b.action, b.action_options, mut action_state)
                             for r in move produced {
                                 routes.push(r)
                             }

@@ -60,6 +60,7 @@ const UI_ICON_MOUSE: u32 = 0xE962u32
 const UI_ICON_HEADSET: u32 = 0xE7F6u32
 const UI_ICON_CHIP: u32 = 0xE950u32
 const UI_ICON_USB: u32 = 0xE88Eu32
+const UI_ICON_NETWORK: u32 = 0xE774u32
 
 /// The window's colors.
 @derive(Copy)
@@ -427,14 +428,22 @@ const UI_MESH_EDGES: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.
 /// A `w` x `h` picture of `e` over a `gw` x `gh` canvas, as a shaded mesh in its
 /// own clipped box named `key`.
 fn ui_art(mut v: ui.View<UiMsg>, key: str, e: Effect, w: f32, h: f32, gw: u32, gh: u32, tick: u32, percent: i32) {
-    let flat = e.kind is .Solid || e.kind is .Breathing || e.kind is .ColorCycle
-    let cols: u32 = if flat || e.kind is .Wave { 1u32 } else if gw > 64u32 { 64u32 } else { gw }
-    let rows: u32 = if flat || e.kind is .Gradient || e.kind is .Audio || e.kind is .Scanner { 1u32 } else if gh > 16u32 { 16u32 } else { gh }
+    ui_art_of(mut v, key, e, Canvas { w: 0, h: 0, rgb: [] }, w, h, gw, gh, tick, percent)
+}
+
+/// `ui_art`, showing the finished `picture` instead of `e` unless it is empty.
+fn ui_art_of(mut v: ui.View<UiMsg>, key: str, e: Effect, picture: Canvas, w: f32, h: f32, gw: u32, gh: u32, tick: u32, percent: i32) {
+    let drawn = picture.w > 0 && picture.h > 0
+    let flat = !drawn && (e.kind is .Solid || e.kind is .Breathing || e.kind is .ColorCycle)
+    let cols: u32 = if flat || (!drawn && e.kind is .Wave) { 1u32 } else if gw > 64u32 { 64u32 } else { gw }
+    let rows: u32 = if flat || (!drawn && (e.kind is .Gradient || e.kind is .Audio || e.kind is .Scanner)) { 1u32 } else if gh > 16u32 { 16u32 } else { gh }
     let level: f32 = clamp_brightness(percent).to_f32() / 100.0
     let inks: Vec<ui.Color> = []
     for y in 0u32..rows + 1u32 {
         for x in 0u32..cols + 1u32 {
-            let (r, g, b) = ui_art_rgb(e, x * gw / cols, y * gh / rows, gw, gh, tick)
+            let (r, g, b) = if drawn {
+                ui_picture_rgb(picture, x, cols, y, rows)
+            } else { ui_art_rgb(e, x * gw / cols, y * gh / rows, gw, gh, tick) }
             inks.push(ui.Color.srgb(ui_scale_byte(r, level), ui_scale_byte(g, level), ui_scale_byte(b, level), 1.0))
         }
     }
@@ -460,6 +469,16 @@ fn ui_art(mut v: ui.View<UiMsg>, key: str, e: Effect, w: f32, h: f32, gw: u32, g
         ui_led_grid(mut v, w, h, w / gw.to_f32(), h / gh.to_f32())
     }
     v.decorative()
+}
+
+/// The pixel of `c` under mesh corner (x / cols, y / rows).
+fn ui_picture_rgb(c: Canvas, x: u32, cols: u32, y: u32, rows: u32) -> (u8, u8, u8) {
+    let w = c.w.to_u32()
+    let h = c.h.to_u32()
+    let px = std.num.min(x * w / cols, w - 1u32)
+    let py = std.num.min(y * h / rows, h - 1u32)
+    let at = (py * w + px).to_u64() * 3u64
+    if at + 2u64 < c.rgb.len() { (c.rgb[at], c.rgb[at + 1u64], c.rgb[at + 2u64]) } else { (0u8, 0u8, 0u8) }
 }
 
 /// Dark lines between the canvas pixels, so a picture reads as lights. Pixels
@@ -489,8 +508,21 @@ fn ui_scale_byte(c: u8, level: f32) -> u8 { std.f32.round(c.to_f32() * level).to
 
 /// Small still picture of an effect spec for cards and thumbnails.
 fn ui_thumb(mut v: ui.View<UiMsg>, key: str, spec: str, w: f32, h: f32) {
-    // Tick 31 is the bright peak of Breathing.
-    ui_art(mut v, key, parse_effect(spec), w, h, 16u32, 8u32, 31u32, 100)
+    // Tick 31 is the bright peak of Breathing; the Scanner is halfway at 8.
+    let e = parse_effect(spec)
+    ui_art(mut v, key, e, w, h, 16u32, 8u32, if e.kind is .Scanner { 8u32 } else { 31u32 }, 100)
+}
+
+/// `ui_thumb` for a spec that may be an HTML effect, which has a stored picture.
+fn ui_spec_thumb(s: UiState, mut v: ui.View<UiMsg>, key: str, spec: str, w: f32, h: f32) {
+    let path = ui_html_path(spec)
+    if path.is_empty() {
+        ui_thumb(mut v, key, spec, w, h)
+        return
+    }
+    let picture = Canvas { w: 1, h: 1, rgb: [0u8, 0u8, 0u8].to_vec() }
+    for fx in s.html { if fx.path == path && fx.thumb.w > 0 { picture = fx.thumb.clone() } }
+    ui_art_of(mut v, key, parse_effect("#000000"), picture, w, h, 16u32, 8u32, 31u32, 100)
 }
 
 // ---------------------------------------------------------------- shell
@@ -591,7 +623,7 @@ fn ui_draw_player(s: UiState, mut v: ui.View<UiMsg>) {
     let side = ui.Box { w: .Fill, h: .Hug, gap: 13.0, align: .Center }
     v.row("player", ui.Box { h: .Fixed(UI_PLAYER_H), align: .Center, style: bar }) { mut v =>
         v.row("now", side) { mut v =>
-            ui_thumb(mut v, "thumb", ui_effect_spec(s), 52.0, 52.0)
+            ui_spec_thumb(s, mut v, "thumb", ui_effect_spec(s), 52.0, 52.0)
             v.col("now_text", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
                 v.text("now_title", ui_effect_label(s), title)
                 let from: str = if has_list {
@@ -627,6 +659,13 @@ fn ui_draw_player(s: UiState, mut v: ui.View<UiMsg>) {
 
 /// What the window lights: the selected plugin and whether a device matches it.
 pub fn ui_target_line(s: UiState) -> str {
+    let lights = ui_light_count(s)
+    if lights > 1u64 { return "${lights} lights" }
+    if lights == 1u64 {
+        let targets = ui_targets(s)
+        if targets.len() == 1u64 && ui_lit(s, targets[0]) { return s.plugins[targets[0]].info.name.clone() }
+        return "1 light"
+    }
     if s.plugins.len() == 0u64 { return "no plugin loaded" }
     let i = ui_clamp_choice(s.plugin_choice, s.plugins.len())
     let info = s.plugins[i].info.clone()
@@ -720,7 +759,10 @@ fn ui_draw_library(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
         let (cols, card_w) = ui_columns(w - UI_PAD * 2.0, 230.0)
         v.scroll("body", ui_body_box(h)) { mut v =>
             if tab is .All || tab is .Presets { ui_draw_lib_presets(s, mut v, cols, card_w) }
-            if tab is .All || tab is .Effects { ui_draw_lib_effects(s, mut v, cols, card_w) }
+            if tab is .All || tab is .Effects {
+                ui_draw_lib_effects(s, mut v, cols, card_w)
+                ui_draw_lib_html(s, mut v, cols, card_w)
+            }
             if tab is .All || tab is .Playlist { ui_draw_lib_playlist(s, mut v) }
         }
     }
@@ -746,7 +788,7 @@ fn ui_draw_lib_presets(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32
                 for k in at..std.num.min(at + cols, shown.len()) {
                     let i = shown[k]
                     let pr = s.presets[i]
-                    ui_effect_card(mut v, "preset${i}", pr.name, ui_effect_label_for_kind(parse_effect(pr.effect).kind), pr.effect,
+                    ui_effect_card(s, mut v, "preset${i}", pr.name, ui_fit(ui_spec_label(s, pr.effect), 16u64), pr.effect,
                         card_w, pr.effect == spec_now, .ApplyPreset(pr.name.clone()), .Some(.RemovePreset(pr.name.clone())))
                 }
             }
@@ -776,7 +818,7 @@ fn ui_draw_lib_effects(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32
                     // The active effect keeps its edited colors: its card shows them and opens the editor.
                     let spec = if on { ui_effect_spec(s) } else { UI_EFFECT_SPECS[i].clone() }
                     let msg: UiMsg = if on { .ShowPage(.Lighting) } else { .SelectEffect(i) }
-                    ui_effect_card(mut v, "eff${i}", UI_EFFECT_LABELS[i], "built-in", spec, card_w, on, move msg, .None)
+                    ui_effect_card(s, mut v, "eff${i}", UI_EFFECT_LABELS[i], "built-in", spec, card_w, on, move msg, .None)
                 }
             }
             at += cols
@@ -784,13 +826,13 @@ fn ui_draw_lib_effects(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32
     }
 }
 
-fn ui_effect_card(mut v: ui.View<UiMsg>, key: str, name: str, tag: str, spec: str, w: f32, on: bool, move msg: UiMsg, move remove: Option<UiMsg>) {
+fn ui_effect_card(s: UiState, mut v: ui.View<UiMsg>, key: str, name: str, tag: str, spec: str, w: f32, on: bool, move msg: UiMsg, move remove: Option<UiMsg>) {
     let p = ui_pal()
     let st = ui_card_style(mut v, on)
     v.col(key, ui.Box { w: .Fixed(w), style: st, pad: ui.Insets.all(1.0) }) { mut v =>
         v.on_click(move msg)
         v.describe_label(if on { "${name}, active" } else { name })
-        ui_thumb(mut v, "art", spec, w - 2.0, std.f32.round(w * 0.56))
+        ui_spec_thumb(s, mut v, "art", spec, w - 2.0, std.f32.round(w * 0.56))
         v.row("info", ui.Box { h: .Fixed(50.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
             let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, p.text)
             let mark: u64 = if on { 8u64 } else { ui_chars(tag) }
@@ -805,14 +847,51 @@ fn ui_effect_card(mut v: ui.View<UiMsg>, key: str, name: str, tag: str, spec: st
     }
 }
 
+fn ui_draw_lib_html(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
+    let p = ui_pal()
+    v.row("html_top", ui.Box { align: .End, gap: 14.0 }) { mut v =>
+        ui_section(mut v, "html_head", "HTML Effects", "SignalRGB effect files (.html) you added.")
+        ui_fill_button(mut v, "html_add", "Add effect", p.field, .Pick(.HtmlEffect))
+    }
+    let shown: Vec<u64> = []
+    for i in 0..s.html.len() { if ui_found(s, s.html[i].title) { shown.push(i) } }
+    if shown.len() == 0u64 {
+        ui_note(mut v, "html_none", if s.html.len() == 0u64 { "none yet." } else { "no HTML effects match your search." })
+        return
+    }
+    let now = ui_html_path(ui_effect_spec(s))
+    v.col("html_cards", ui.Box { gap: UI_CARD_GAP }) { mut v =>
+        let at: u64 = 0
+        while at < shown.len() {
+            v.row_ix(at / cols, ui.Box { gap: UI_CARD_GAP }) { mut v =>
+                for k in at..std.num.min(at + cols, shown.len()) {
+                    let fx = s.html[shown[k]]
+                    let on = fx.path == now
+                    let msg: UiMsg = if on { .ShowPage(.Lighting) } else { .PlayHtml(fx.path.clone()) }
+                    ui_effect_card(s, mut v, "html${shown[k]}", fx.title, if fx.thumb.w > 0 { "html" } else { "not working" }, "html:${fx.path}",
+                        card_w, on, move msg, .Some(.RemoveHtml(fx.path.clone())))
+                }
+            }
+            at += cols
+        }
+    }
+}
+
 fn ui_draw_lib_playlist(s: UiState, mut v: ui.View<UiMsg>) {
     let p = ui_pal()
     let n = s.playlist.items.len()
-    ui_section(mut v, "playlist_head", "Playlist", if n > 0u64 { s.playlist.name } else { "" })
+    let used = !s.settings.playlist.is_empty()
+    v.row("playlist_top", ui.Box { align: .End, gap: 14.0 }) { mut v =>
+        ui_section(mut v, "playlist_head", "Playlist", if used { s.playlist.name } else { "effects that take turns while playing." })
+        ui_fill_button(mut v, "playlist_add", "Add current effect", p.field, .PlaylistAdd)
+        ui_fill_button(mut v, "playlist_open", "Open file", p.field, .Pick(.PlaylistFile))
+        if used { ui_fill_button(mut v, "playlist_close", "Stop using", p.field, .PlaylistClose) }
+    }
+    if !s.playlist_note.is_empty() { ui_note(mut v, "playlist_note", s.playlist_note) }
     if n == 0u64 {
-        ui_note(mut v, "playlist_none", if s.settings.playlist.is_empty() {
-            "no playlist loaded. set \"playlist\" in settings.json to a playlist file."
-        } else { "could not read the playlist \"${s.settings.playlist}\"." })
+        ui_note(mut v, "playlist_none", if used {
+            "the playlist \"${s.settings.playlist}\" is empty or could not be read."
+        } else { "no playlist. add the current effect to start one, or open a playlist file." })
         return
     }
     let now = active_index(s.play_st, n)
@@ -821,11 +900,18 @@ fn ui_draw_lib_playlist(s: UiState, mut v: ui.View<UiMsg>) {
             let it = s.playlist.items[i]
             let st = ui_card_style(mut v, s.play_started && i == now)
             v.row_ix(i, ui.Box { h: .Fixed(58.0), gap: 14.0, align: .Center, style: st, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
-                ui_thumb(mut v, "art", it.effect, 62.0, 40.0)
+                ui_spec_thumb(s, mut v, "art", it.effect, 62.0, 40.0)
                 let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, p.text)
-                v.text("name", ui_effect_label_for_kind(parse_effect(it.effect).kind), ink)
+                let name = ui_spec_label(s, it.effect)
+                v.text("name", ui_fit(name, 40u64), ink)
                 v.space()
-                ui_note(mut v, "secs", "${it.seconds} s")
+                ui_fill_button(mut v, "less", "-", p.field, .PlaylistSeconds { i, up: false })
+                v.describe_label("Play ${name} shorter")
+                let val = v.style(ui.Style { font: ui.Font.sized(13.0, UI_FACE_TEXT), color: .Some(p.muted), text_align: .Some(ui.TextAlign.Center) })
+                v.text_box("secs", "${it.seconds} s", .Fixed(58.0), .Hug, val)
+                ui_fill_button(mut v, "more", "+", p.field, .PlaylistSeconds { i, up: true })
+                v.describe_label("Play ${name} longer")
+                ui_icon_button(mut v, "gone", UI_ICON_DELETE, "Remove ${name} from the playlist", 30.0, 14.0, p.muted, .PlaylistRemove(i))
             }
         }
     }
@@ -836,13 +922,17 @@ fn ui_draw_lib_playlist(s: UiState, mut v: ui.View<UiMsg>) {
 fn ui_draw_lighting(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     let p = ui_pal()
     let left_w = w - UI_PANEL_W - 38.0
-    // Effect tiles too narrow for their names go in two rows of three.
+    // As few rows of effect tiles as leave room for their names.
     let n = UI_EFFECT_LABELS.len()
-    let one_row = (left_w - 8.0 * (n - 1u64).to_f32()) / n.to_f32() >= 96.0
-    let per_row = if one_row { n } else { 3u64 }
+    let per_row: u64 = n
+    for cols in [6u64, 4u64, 3u64] {
+        if (left_w - 8.0 * (per_row - 1u64).to_f32()) / per_row.to_f32() < 96.0 { per_row = cols }
+    }
+    let one_row = per_row == n
+    let rows = (n + per_row - 1u64) / per_row
     let tile_w = (left_w - 8.0 * (per_row - 1u64).to_f32()) / per_row.to_f32()
     let tile_h: f32 = if one_row { 78.0 } else { 46.0 }
-    let tiles_h: f32 = if one_row { 78.0 } else { 100.0 }
+    let tiles_h: f32 = tile_h * rows.to_f32() + 8.0 * (rows - 1u64).to_f32()
     let art_h = std.f32.max(h - tiles_h - 146.0, 120.0)
     v.row("lighting", ui.Box { h: .Fixed(h), gap: 14.0, pad: ui.Insets.all(12.0) }) { mut v =>
         v.col("stage", ui.Box { w: .Fixed(left_w), gap: 14.0 }) { mut v =>
@@ -857,7 +947,7 @@ fn ui_draw_lighting(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
                     v.text("target", if bus.is_empty() { "on ${ui_target_line(s)}" } else { "on ${ui_target_line(s)} - ${bus}" }, by)
                     let about: str = match ui_effect_tile(s) {
                         .Some(i) => UI_EFFECT_ABOUT[i].clone(),
-                        .None => "reacts to the sound that is playing.",
+                        .None => "an HTML effect from your library.",
                     }
                     ui_note(mut v, "text", about)
                 }
@@ -907,12 +997,12 @@ fn ui_effect_tile_button(s: UiState, mut v: ui.View<UiMsg>, i: u64, on: bool, w:
         }
         let spec = if on { ui_effect_spec(s) } else { UI_EFFECT_SPECS[i].clone() }
         ui_thumb(mut v, "art", spec, w, h)
-        v.col("label", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(6.0) }) { mut v =>
-            let name = ui_fit_w(UI_EFFECT_LABELS[i], w - 24.0, 12.0)
+        v.col("label", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
+            let name = ui_fit_w(UI_EFFECT_LABELS[i], w - 10.0, 12.0)
             if on {
                 ui_stamp(mut v, "text", name, 12.0)
             } else {
-                let plate = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(6.0, 2.0) })
+                let plate = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(4.0, 2.0) })
                 v.row("text", ui.Box { w: .Hug, h: .Hug, style: plate }) { mut v =>
                     let ink = ui_ink(mut v, 12.0, UI_FACE_MEDIUM, p.text)
                     v.text("words", name, ink)
@@ -933,8 +1023,16 @@ fn ui_draw_canvas(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     let tick: u32 = if s.running { s.tick } else if e.kind is .Breathing { 31u32 } else { s.tick }
     let box = v.style(ui.Style { bg: .Some(ui_c(0u8, 0u8, 0u8)), clip_children: true })
     v.stack("canvas", ui.Box { w: .Fixed(w), h: .Fixed(h), style: box }) { mut v =>
-        ui_art(mut v, "art", e, w, h, gw.to_u32(), gh.to_u32(), tick, s.brightness)
-        if e.kind is .Ambience && !(s.light_tab is .Layout) {
+        let path = ui_html_path(ui_effect_spec(s))
+        // The live picture, or an HTML effect's still one before it has played.
+        let live = !path.is_empty() || e.kind is .Ambience || e.kind is .Audio || e.kind is .AudioSpectrum
+        let picture = if live && s.running { s.picture.clone() } else { Canvas { w: 0, h: 0, rgb: [] } }
+        if picture.w == 0 && !path.is_empty() {
+            picture = Canvas { w: 1, h: 1, rgb: [0u8, 0u8, 0u8].to_vec() }
+            for fx in s.html { if fx.path == path && fx.thumb.w > 0 { picture = fx.thumb.clone() } }
+        }
+        ui_art_of(mut v, "art", e, picture, w, h, gw.to_u32(), gh.to_u32(), tick, s.brightness)
+        if e.kind is .Ambience && !s.running && !(s.light_tab is .Layout) {
             v.col("hint", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
                 let ink = v.style(ui.Style { font: ui.Font.sized(14.0, UI_FACE_MEDIUM), color: .Some(p.text), text_align: .Some(ui.TextAlign.Center) })
                 v.text_box("text", "your screen's colors go straight to the devices while playing.", .Fill, .Hug, ink)
@@ -1033,15 +1131,18 @@ fn ui_draw_effect_panel(s: UiState, mut v: ui.View<UiMsg>) {
             ui_icon_button(mut v, "preset_save", UI_ICON_SAVE, "Save preset", 30.0, 15.0, p.text, .SavePreset)
         }
     }
-    let kind = parse_effect(ui_effect_spec(s)).kind
-    let n = ui_color_count(kind)
+    let spec = ui_effect_spec(s)
+    let kind = parse_effect(spec).kind
+    let n = if ui_html_path(spec).is_empty() { ui_color_count(kind) } else { 0u64 }
     if n == 0u64 {
         v.col("no_colors", ui.Box { style: card }) { mut v =>
             ui_note(mut v, "text", "this effect picks its own colors.")
         }
     }
     for which in 0u64..n {
-        let title: str = if n == 1u64 { "color" } else if which == 0u64 { "first color" } else { "second color" }
+        let title: str = if n == 1u64 { "color" } else if kind is .Scanner || kind is .Twinkle {
+            if which == 0u64 { "color" } else { "background" }
+        } else if which == 0u64 { "first color" } else { "second color" }
         ui_draw_color_card(s, mut v, card, which, title)
     }
 }
@@ -1266,11 +1367,14 @@ fn ui_draw_devices(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
         }
         let (cols, card_w) = ui_columns(w - UI_PAD * 2.0, 310.0)
         v.scroll("body", ui_body_box(h)) { mut v =>
-            ui_section(mut v, "known_head", "Supported Devices", "connected devices a plugin can light. choose the one to light.")
+            ui_section(mut v, "known_head", "Supported Devices", "playing lights all of them. switch off the ones to leave alone.")
             if known.len() == 0u64 {
                 ui_note(mut v, "dev_none", if s.devices.len() == 0u64 { "no HID devices found." } else { "none of the connected devices has a plugin." })
             }
             ui_device_grid(s, mut v, "known", list, known, cols, card_w)
+            ui_draw_netleds(s, mut v)
+            ui_draw_fusion(s, mut v)
+            ui_draw_lamps(s, mut v)
             if other.len() > 0u64 {
                 ui_section(mut v, "other_head", "Other Hardware", "connected, but no loaded plugin supports it.")
                 ui_device_grid(s, mut v, "other", list, other, cols, card_w)
@@ -1327,6 +1431,11 @@ fn ui_hardware_card(s: UiState, mut v: ui.View<UiMsg>, key: str, name: str, kind
             v.spacer("gap", .Fixed(0.0), .Fill)
             if plugin is .Some(i) {
                 v.row("acts", ui.Box { justify: .End, gap: 6.0, align: .Center }) { mut v =>
+                    let light = ui_plugin_light_id(name)
+                    if ui_has_light(s, i) {
+                        let lit = ui_lit(s, i)
+                        ui_switch(mut v, "lit", "Light ${name}", lit, .SetLight { id: light, on: !lit })
+                    }
                     ui_icon_button(mut v, "place", UI_ICON_SETTINGS, "Place ${name} on the canvas", 30.0, 16.0, p.soft, .OpenLayoutFor(i))
                     let sun = v.style(ui.Style {
                         font: ui.Font.sized(12.0, UI_FACE_MEDIUM),
@@ -1347,6 +1456,7 @@ fn ui_hardware_card(s: UiState, mut v: ui.View<UiMsg>, key: str, name: str, kind
 }
 
 fn ui_draw_plugins(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
+    let p = ui_pal()
     let shown: Vec<u64> = []
     let total: u64 = 0
     for i in 0..s.plugins.len() {
@@ -1363,8 +1473,11 @@ fn ui_draw_plugins(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
     ui_section(mut v, "plug_head", "All Plugins (${s.plugins.len()})", about)
     if shown.len() == 0u64 {
         ui_note(mut v, "plug_none", if s.plugins.len() == 0u64 {
-            "no plugins found. check the folders in Settings."
+            "no plugins found. add the folder that holds yours."
         } else { "no plugins match your search." })
+        if s.plugins.len() == 0u64 {
+            v.row("plug_add", ui.Box {}) { mut v => ui_fill_button(mut v, "add_folder", "Add folder", p.red, .Pick(.PluginFolder)) }
+        }
         return
     }
     v.col("plug_list", ui.Box { gap: UI_CARD_GAP }) { mut v =>
@@ -1382,6 +1495,116 @@ fn ui_draw_plugins(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
     }
 }
 
+/// Whether plugin `i` has something to switch: a connected device, or a bus to look on.
+fn ui_has_light(s: UiState, i: u64) -> bool {
+    let info = s.plugins[i].info
+    is_smbus_plugin(info) || ui_match_device_index(s.devices, info) is .Some(_)
+}
+
+/// One light that is not a plugin: icon, name, detail and its switch. `id` is its
+/// `output_*_id`; a light that could not be reached says so.
+fn ui_light_row(s: UiState, mut v: ui.View<UiMsg>, key: str, icon: u32, name: str, detail: str, id: str, usual: bool, move remove: Option<UiMsg>) {
+    let p = ui_pal()
+    let on = ui_output_on(s, id, usual)
+    let lost = on && s.running && s.out_failed.contains(id)
+    let st = ui_card_style(mut v, false)
+    v.row(key, ui.Box { h: .Fixed(62.0), gap: 14.0, align: .Center, style: st, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        ui_glyph(mut v, "icon", icon, 18.0, if on { p.soft } else { p.muted })
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, if on { p.text } else { p.muted })
+            v.text("name", ui_fit(name, 48u64), ink)
+            if lost {
+                let red = ui_ink(mut v, 13.0, UI_FACE_TEXT, p.ink)
+                v.text("detail", "no answer. check that it is on, then press refresh.", red)
+            } else {
+                ui_note(mut v, "detail", detail)
+            }
+        }
+        v.space()
+        ui_switch(mut v, "on", "Light ${name}", on, .SetLight { id: id.clone(), on: !on })
+        if move remove is .Some(gone) {
+            ui_icon_button(mut v, "remove", UI_ICON_DELETE, "Remove ${name}", 32.0, 15.0, p.muted, move gone)
+        }
+    }
+}
+
+fn ui_draw_netleds(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    ui_section(mut v, "net_head", "Network Lights", "bulbs and LED strips on your local network.")
+    v.col("net_rows", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..s.netleds.devices.len() {
+            let d = s.netleds.devices[i]
+            let kind: str = d.protocol.clone()
+            for k in UI_NET_KINDS { if k.1 == d.protocol { kind = k.0.clone() } }
+            let leds: str = if d.leds > 0u32 { ", ${d.leds} LEDs" } else { "" }
+            ui_light_row(s, mut v, "net${i}", UI_ICON_NETWORK, d.name, "${kind} at ${d.address}${leds}", output_net_id(d.name), true, .Some(.RemoveNetLed(d.name.clone())))
+        }
+    }
+    let kind = UI_NET_KINDS[s.net_kind % UI_NET_KINDS.len()].1
+    let sized = kind == "ddp" || kind == "e131"
+    v.row("net_kinds", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        for i in 0..UI_NET_KINDS.len() {
+            let on = i == s.net_kind
+            ui_fill_button(mut v, "net_kind${i}", UI_NET_KINDS[i].0, if on { p.red } else { p.field }, .SetNetKind(i))
+            v.describe_label(if on { "${UI_NET_KINDS[i].0}, chosen" } else { UI_NET_KINDS[i].0 })
+        }
+        if sized {
+            v.spacer("gap", .Fixed(8.0), .Fixed(0.0))
+            ui_note(mut v, "rgbw_label", "has white LEDs")
+            ui_switch(mut v, "net_rgbw", "The strip has white LEDs", s.net_rgbw, .ToggleNetRgbw)
+        }
+    }
+    v.row("net_form", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let name = ui_field_box(mut v, .Fixed(200.0), 34.0, s.net_name_f.value.is_empty())
+        ui_text_input(mut v, "net_name", "name", s.net_name_f, UI_FIELD_NET_NAME, name)
+        let address = ui_field_box(mut v, .Fixed(180.0), 34.0, s.net_address_f.value.is_empty())
+        ui_text_input(mut v, "net_address", "IP address", s.net_address_f, UI_FIELD_NET_ADDRESS, address)
+        if sized {
+            let leds = ui_field_box(mut v, .Fixed(90.0), 34.0, s.net_leds_f.value.is_empty())
+            ui_text_input(mut v, "net_leds", "LEDs", s.net_leds_f, UI_FIELD_NET_LEDS, leds)
+        }
+        if kind == "e131" {
+            let universe = ui_field_box(mut v, .Fixed(110.0), 34.0, s.net_universe_f.value.is_empty())
+            ui_text_input(mut v, "net_universe", "universe 1", s.net_universe_f, UI_FIELD_NET_UNIVERSE, universe)
+        }
+        ui_fill_button(mut v, "net_add", "Add light", p.red, .AddNetLed)
+    }
+    if !s.net_error.is_empty() {
+        let red = ui_ink(mut v, 13.0, UI_FACE_TEXT, p.ink)
+        v.text("net_error", s.net_error, red)
+    }
+}
+
+/// The headers of a Gigabyte RGB Fusion 2 board; nothing without one.
+fn ui_draw_fusion(s: UiState, mut v: ui.View<UiMsg>) {
+    if s.fusion_boards.len() == 0u64 { return }
+    let p = ui_pal()
+    ui_section(mut v, "fusion_head", "Motherboard Headers", "Gigabyte RGB Fusion 2. write how many LEDs hang on each header, like 30,0,60.")
+    let ready = !s.settings.fusion_leds.is_empty()
+    ui_light_row(s, mut v, "fusion", UI_ICON_CHIP, "RGB Fusion 2", if ready { "LEDs per header: ${s.settings.fusion_leds}" } else { "not used until you save the LED counts" }, OUTPUT_FUSION_ID, true, .None)
+    v.row("fusion_form", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let box = ui_field_box(mut v, .Fixed(260.0), 34.0, s.fusion_f.value.is_empty())
+        ui_text_input(mut v, "fusion_leds", "LEDs per header", s.fusion_f, UI_FIELD_FUSION, box)
+        ui_fill_button(mut v, "fusion_save", "Save", p.red, .SaveFusionLeds)
+    }
+    if !s.fusion_error.is_empty() {
+        let red = ui_ink(mut v, 13.0, UI_FACE_TEXT, p.ink)
+        v.text("fusion_error", s.fusion_error, red)
+    }
+}
+
+/// Windows Dynamic Lighting devices; nothing without one.
+fn ui_draw_lamps(s: UiState, mut v: ui.View<UiMsg>) {
+    if s.lamps.len() == 0u64 { return }
+    ui_section(mut v, "lamps_head", "Windows Dynamic Lighting", "devices Windows can light by itself. switch on the ones no plugin supports.")
+    v.col("lamp_rows", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..s.lamps.len() {
+            let d = s.lamps[i]
+            ui_light_row(s, mut v, "lamp${i}", UI_ICON_LIGHT, if d.name.is_empty() { "Lamp array" } else { d.name }, "${d.led_count} ${if d.led_count == 1 { "lamp" } else { "lamps" }}", output_lamp_id(d.id), false, .None)
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Macros
 
 fn ui_draw_macros(s: UiState, mut v: ui.View<UiMsg>, h: f32) {
@@ -1389,9 +1612,9 @@ fn ui_draw_macros(s: UiState, mut v: ui.View<UiMsg>, h: f32) {
     v.col("macros", ui.Box { h: .Fixed(h) }) { mut v =>
         ui_header(mut v, "Macros") { mut _v => () }
         v.scroll("body", ui_body_box(h)) { mut v =>
-            ui_section(mut v, "macros_head", "Bindings", "each one runs an action when its trigger happens, while the macro daemon is running.")
+            ui_section(mut v, "macros_head", "Bindings", "each one runs an action when its trigger happens, while bloodrgb is open or in the tray.")
             if s.macros.bindings.len() == 0u64 {
-                ui_note(mut v, "macros_none", "no bindings yet. add one with: bloodrgb macro-bind INPUT ACTION")
+                ui_note(mut v, "macros_none", "no bindings yet.")
             }
             for i in 0..s.macros.bindings.len() {
                 let b = s.macros.bindings[i]
@@ -1401,10 +1624,59 @@ fn ui_draw_macros(s: UiState, mut v: ui.View<UiMsg>, h: f32) {
                     v.col("words", ui.Box { gap: 3.0 }) { mut v =>
                         let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, if b.enabled { p.text } else { p.muted })
                         v.text("input", ui_script_name(b.input), ink)
-                        ui_note(mut v, "action", "runs ${ui_script_name(b.action)}")
+                        let when = ui_options_text(b.options)
+                        let what = ui_options_text(b.action_options)
+                        let runs: str = if what.is_empty() { "runs ${ui_script_name(b.action)}" } else { "runs ${ui_script_name(b.action)}: ${what}" }
+                        ui_note(mut v, "action", ui_fit(if when.is_empty() { runs } else { "on ${when}, ${runs}" }, 90u64))
                     }
                     ui_switch(mut v, "on", "Enable ${ui_script_name(b.input)}", b.enabled, .ToggleMacro(i))
                     ui_icon_button(mut v, "remove", UI_ICON_DELETE, "Remove ${ui_script_name(b.input)}", 32.0, 15.0, p.muted, .RemoveMacro(i))
+                }
+            }
+            ui_section(mut v, "macro_new", "New Binding", "both are SignalRGB macro scripts, from its Macroscripts folder: one in Inputs, one in Actions.")
+            ui_draw_macro_script(s, mut v, "macro_input", false)
+            ui_draw_macro_script(s, mut v, "macro_action", true)
+            if !s.macro_input.is_empty() && !s.macro_action.is_empty() {
+                v.row("macro_done", ui.Box {}) { mut v => ui_fill_button(mut v, "macro_add", "Add binding", p.red, .AddMacro) }
+            }
+        }
+    }
+}
+
+/// One half of the new binding: the script button, then the options it has.
+fn ui_draw_macro_script(s: UiState, mut v: ui.View<UiMsg>, key: str, action: bool) {
+    let p = ui_pal()
+    let file = if action { s.macro_action } else { s.macro_input }
+    let opts = if action { s.macro_action_opts } else { s.macro_input_opts }
+    let base = if action { UI_FIELD_ACTION_OPT } else { UI_FIELD_INPUT_OPT }
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.row("script", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text_box("what", if action { "do this" } else { "when" }, .Fixed(64.0), .Hug, ui_ink(mut v, 13.0, UI_FACE_TEXT, p.muted))
+            let label: str = if !file.is_empty() { ui_fit(ui_script_name(file), 40u64) } else if action { "Choose action" } else { "Choose trigger" }
+            ui_fill_button(mut v, "choose", label, p.field, .Pick(if action { .MacroAction } else { .MacroInput }))
+        }
+        for i in 0..opts.len() {
+            let o = opts[i]
+            v.row("opt${i}", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 76.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("label", ui_fit(o.label, 28u64), .Fixed(230.0), .Hug, ui_ink(mut v, 13.0, UI_FACE_TEXT, p.soft))
+                if o.kind == "boolean" {
+                    let on = o.field.value == "true" || o.field.value == "1"
+                    ui_switch(mut v, "on", o.label, on, .SetMacroOpt { action, i, value: if on { "false" } else { "true" } })
+                } else if o.values.len() > 0u64 {
+                    for k in 0..o.values.len() {
+                        let on = o.values[k] == o.field.value
+                        ui_fill_button(mut v, "value${k}", o.values[k], if on { p.red } else { p.field }, .SetMacroOpt { action, i, value: o.values[k].clone() })
+                        v.describe_label(if on { "${o.values[k]}, chosen" } else { o.values[k].clone() })
+                    }
+                } else {
+                    let hint: str = match o.kind {
+                        "keycode" => "a key, like F9 or A",
+                        "mousecode" => "Left Click, Right Click...",
+                        "effectname" => "an effect in your library",
+                        _ => o.label.clone(),
+                    }
+                    let box = ui_field_box(mut v, .Fixed(260.0), 34.0, o.field.value.is_empty())
+                    ui_text_input(mut v, "value", hint, o.field, base + i, box)
                 }
             }
         }
@@ -1697,10 +1969,21 @@ fn ui_draw_set_params(s: UiState, mut v: ui.View<UiMsg>) {
 
 fn ui_draw_set_folders(s: UiState, mut v: ui.View<UiMsg>) {
     let p = ui_pal()
-    ui_note(mut v, "dirs_about", "folders searched for plugins. to use another one, start once with: bloodrgb ui --dir FOLDER")
-    for i in 0..s.plugin_dirs.len() {
-        let ink = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.text)
-        v.text("dir${i}", s.plugin_dirs[i], ink)
+    ui_note(mut v, "dirs_about", "folders searched for plugins. removing one here does not delete anything.")
+    v.col("dirs", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..s.plugin_dirs.len() {
+            let dir = s.plugin_dirs[i]
+            v.row("dir${i}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let ink = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.text)
+                v.text("path", ui_fit(dir, 78u64), ink)
+                v.space()
+                ui_icon_button(mut v, "dir_rm", UI_ICON_DELETE, "Remove ${dir}", 30.0, 14.0, p.muted, .RemoveFolder(i))
+            }
+        }
+    }
+    v.row("dir_acts", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        ui_fill_button(mut v, "add_folder", "Add folder", p.red, .Pick(.PluginFolder))
+        ui_note(mut v, "found", "plugins found: ${s.plugins.len()}")
     }
 }
 

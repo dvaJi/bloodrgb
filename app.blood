@@ -10,6 +10,8 @@ extern service Desktop {
     fn autostart_set(base: std.ffi.CStr, on: i32) -> i32 = "app_autostart_set"
     fn autostart_repair(base: std.ffi.CStr) -> i32 = "app_autostart_repair"
     fn claim(show: i32) -> i32 = "app_claim"
+    fn pick_start(title: std.ffi.CStr, kind: std.ffi.CStr, spec: std.ffi.CStr) -> i32 = "app_pick_start"
+    fn pick_poll(mut out: [u8]) -> i32 = "app_pick_poll"
     fn error(text: std.ffi.CStr) = "app_error"
 }
 
@@ -80,4 +82,21 @@ pub fn default_plugin_dirs(exe_dir: str, config: str) -> Vec<str> {
     if !exe_dir.is_empty() { out.push(std.path.join(exe_dir, "plugins")) }
     out.push(std.path.join(config, "plugins"))
     out
+}
+
+/// Opens the Windows dialog that chooses a folder, or a `kind` file matching `spec`
+/// ("*.json") when `spec` is not empty. It does not block: `app_picked` has the answer.
+/// False when a dialog is already open.
+pub fn app_pick(title: str, kind: str, spec: str) -> bool needs { Desktop } {
+    provide { std.mem.Arena } {
+        Desktop.pick_start(std.ffi.CStr.from_str(title) ?? c"", std.ffi.CStr.from_str(kind) ?? c"", std.ffi.CStr.from_str(spec) ?? c"") == 1
+    }
+}
+
+/// The answer of the open dialog, given once: the chosen path, "" when it was
+/// cancelled, `.None` while there is none.
+pub fn app_picked() -> Option<str> needs { Desktop } {
+    let buf = Vec.filled<u8>(12288u64, 0u8)
+    let n = Desktop.pick_poll(mut buf)
+    if n < 0 { .None } else { .Some(app_text(buf, n)) }
 }

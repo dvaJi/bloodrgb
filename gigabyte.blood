@@ -504,7 +504,7 @@ pub fn fusion2_parse_leds(list: str) -> Option<Vec<u32>> {
 
 /// One opened controller. `handle` is 0 when it was never opened, `owned` is true
 /// while it is in direct mode, `ok` turns false on the first failure.
-priv struct FusionSession {
+struct FusionSession {
     handle: i64 = 0i64,
     counts: Vec<u32> = [],
     orders: Vec<[u8; 3]> = [],
@@ -524,7 +524,7 @@ priv fn fusion2_session_send(mut s: FusionSession, packet: Vec<u8>) -> bool need
 
 /// Validates `leds`, opens the controller, reads its calibration and takes direct
 /// mode. The result has `ok == false` when any step failed.
-priv fn fusion2_session_open(path: str, vid: u32, pid: u32, leds: Vec<u32>, write_lengths: bool) -> FusionSession needs { Hid } {
+fn fusion2_session_open(path: str, vid: u32, pid: u32, leds: Vec<u32>, write_lengths: bool) -> FusionSession needs { Hid } {
     let s = FusionSession {}
     let channels = fusion2_channels(vid, pid)
     if channels == 0u32 || leds.len() > 6u64 { return s }
@@ -612,14 +612,27 @@ priv fn fusion2_session_frame(mut s: FusionSession, effect: Effect, sample: Live
         let count: u32 = s.counts[h]
         if count > 0u32 {
             let canvas = live_canvas(effect, sample, count.to_i32(), 1i32, tick)
-            let ord: [u8; 3] = s.orders[h]
-            let packets = fusion2_direct_packets(h.to_u32(), ord, canvas.rgb)
-            for p in packets {
-                if !fusion2_session_send(mut s, p) { return }
-            }
+            fusion2_session_pixels(mut s, h, canvas.rgb)
+            if !s.ok { return }
         }
         h += 1u64
     }
+}
+
+/// Sends header `h` its pixels; `s.ok` turns false when a report fails.
+fn fusion2_session_pixels(mut s: FusionSession, h: u64, rgb: Vec<u8>) needs { Hid } {
+    let ord: [u8; 3] = s.orders[h]
+    for p in fusion2_direct_packets(h.to_u32(), ord, rgb) {
+        if !fusion2_session_send(mut s, p) { return }
+    }
+}
+
+/// Closes the controller, giving the lights back to the board when `restore` is set or
+/// it failed while in direct mode.
+fn fusion2_session_close(mut s: FusionSession, restore: bool) needs { Hid } {
+    if s.owned && (restore || !s.ok) { let _ = fusion2_session_send(mut s, fusion2_mode_packet(0u8)) }
+    if s.handle != 0i64 { Hid.close(s.handle) }
+    s.handle = 0i64
 }
 
 /// Drives one Fusion 2 controller; see `fusion2_run_all`.
@@ -686,10 +699,7 @@ pub fn fusion2_run_all(
     let out: Vec<(u64, bool)> = []
     let k: u64 = 0u64
     while k < sessions.len() {
-        if sessions[k].owned && (restore || !sessions[k].ok) {
-            let _ = fusion2_session_send(mut sessions[k], fusion2_mode_packet(0u8))
-        }
-        if sessions[k].handle != 0i64 { Hid.close(sessions[k].handle) }
+        fusion2_session_close(mut sessions[k], restore)
         out.push((sessions[k].sent, sessions[k].ok))
         k += 1u64
     }

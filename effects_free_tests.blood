@@ -152,7 +152,7 @@ test "extra effect kinds report wire, UI and display names" {
     assert effect_display_name("scanner:#ff0000") == "Scanner"
     assert effect_display_name("twinkle:#ffffff") == "Twinkle"
     assert effect_display_name("audio_spectrum") == "Audio Spectrum"
-    assert ui_color_count(.Scanner) == 1u64 && ui_color_count(.Twinkle) == 1u64
+    assert ui_color_count(.Scanner) == 2u64 && ui_color_count(.Twinkle) == 2u64
     assert ui_color_count(.ColorCycle) == 0u64 && ui_color_count(.RadialRainbow) == 0u64
 }
 

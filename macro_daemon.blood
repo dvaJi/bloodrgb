@@ -25,6 +25,13 @@ pub struct MacroBinding {
     action: str = "",
     enabled: bool = true,
     options: str = "",
+    /// Values for the Action script's own options, a flat JSON object like `options`.
+    action_options: str = "",
+}
+
+/// What a binding runs: two bindings with the same key run it once per event.
+pub fn binding_action_key(b: MacroBinding) -> str {
+    if b.action_options.is_empty() { b.action.clone() } else { "${b.action}|${b.action_options}" }
 }
 
 /// The persisted binding list (`macros.json`).
@@ -187,8 +194,8 @@ priv fn daemon_same_event(a: InputEvent, b: InputEvent) -> bool {
 /// event the same action path runs at most once even if two bindings share it.
 /// Each binding matches through its resolved Input metadata (`match_input_info`)
 /// or, when no metadata exists for it, through `binding_matches_event`.
-priv fn daemon_action_runs(bindings: MacroBindings, infos: Vec<MacroInfo>, events: Vec<InputEvent>) -> Vec<str> {
-    let runs: Vec<str> = []
+priv fn daemon_action_runs(bindings: MacroBindings, infos: Vec<MacroInfo>, events: Vec<InputEvent>) -> Vec<MacroBinding> {
+    let runs: Vec<MacroBinding> = []
     let seen: Vec<InputEvent> = []
     for ev in events {
         let dup = false
@@ -204,9 +211,9 @@ priv fn daemon_action_runs(bindings: MacroBindings, infos: Vec<MacroInfo>, event
                         .Some(info) => binding_matches(b, info, ev),
                         .None => binding_matches_event(b, ev),
                     }
-                    if matched && !ran_here.contains(b.action.clone()) {
-                        ran_here.push(b.action.clone())
-                        runs.push(b.action.clone())
+                    if matched && !ran_here.contains(binding_action_key(b)) {
+                        ran_here.push(binding_action_key(b))
+                        runs.push(b.clone())
                     }
                 }
             }
@@ -220,8 +227,8 @@ priv fn apply_events_counted(bindings: MacroBindings, infos: Vec<MacroInfo>, eve
     let runs = daemon_action_runs(bindings, infos, events)
     let routes: Vec<ActionRoute> = []
     let ran: u64 = 0
-    for file in runs {
-        let produced = run_macro_action(file, mut action_state)
+    for b in runs {
+        let produced = run_macro_action_opts(b.action, b.action_options, mut action_state)
         ran += 1u64
         for r in move produced {
             routes.push(r)
@@ -285,90 +292,107 @@ pub fn partition_bindings(bindings: MacroBindings, inputs_dir: str) -> (MacroBin
     }
     (evs, polls)
 }
+/// A running daemon: the bindings split by kind and everything carried between steps.
+pub struct DaemonRun {
+    state: DaemonState = DaemonState {},
+    events: MacroBindings = MacroBindings {},
+    polls: MacroBindings = MacroBindings {},
+    infos: Vec<MacroInfo> = [],
+    inputs_dir: str = "",
+    keys: KeyStream = KeyStream {},
+    audio: AudioDebounce = AudioDebounce {},
+    power: PowerTracker = PowerTracker {},
+    hooks_on: bool = false,
+}
+
+/// Folder of a script path, "" for a bare name. `std.path.parent` only knows "/", and
+/// Windows dialogs answer with "\\".
+pub fn macro_script_dir(path: str) -> str { std.path.parent(path.replace("\\", "/")) ?? "" }
+
+/// Prepares `bindings` to run. Input scripts are looked up in `inputs_dir`, and next to
+/// each other for the ones bound by full path.
+pub fn daemon_start(bindings: MacroBindings, inputs_dir: str) -> DaemonRun needs { Macro, Sys, OsEvents, std.sys.Fs } {
+    let (events, polls) = partition_bindings(bindings, inputs_dir)
+    let infos = load_input_infos(inputs_dir)
+    let seen: Vec<str> = [inputs_dir.clone()]
+    for b in polls.bindings {
+        let dir = macro_script_dir(b.input)
+        if !dir.is_empty() && !seen.contains(dir) {
+            for info in load_input_infos(dir) { infos.push(info.clone()) }
+            seen.push(dir)
+        }
+    }
+    let _ = hooks_start()
+    DaemonRun { state: DaemonState { input: prime_input_state() }, events, polls, infos, inputs_dir: inputs_dir.clone(), hooks_on: hooks_running() }
+}
+
+/// Looks once at the machine and runs the actions whose triggers happened. Their
+/// effects land in `d.state.action`; returns every route they emitted.
+pub fn daemon_step(mut d: DaemonRun) -> Vec<ActionRoute> needs { Macro, Sys, OsEvents, std.sys.Fs } {
+    let events = input_step(mut d.state.input, DEFAULT_IDLE_THRESHOLD_MS)
+    d.state.ticks += 1u64
+    d.state.events_seen += events.len()
+    let jsons: Vec<str> = []
+    let mouse_jsons: Vec<str> = []
+    for ev in events {
+        let is_lock_ev = ev.kind is .SessionLock || ev.kind is .SessionUnlock
+        if !(d.hooks_on && is_lock_ev) {
+            jsons.push(input_event_to_application_json(ev.clone()))
+        }
+        let mj = input_event_to_mouse_json(ev.clone())
+        if !mj.is_empty() { mouse_jsons.push(mj) }
+    }
+    let (out, ran): (Vec<ActionRoute>, u64) = apply_events_counted(d.polls, d.infos, events, mut d.state.action)
+    d.state.actions_run += ran
+    for j in jsons {
+        if !j.is_empty() { daemon_ran(mut d.state, mut out, fire_application_event(d.events, d.inputs_dir, j, mut d.state.action)) }
+    }
+    for mj in mouse_jsons {
+        daemon_ran(mut d.state, mut out, fire_mouse_events(d.events, d.inputs_dir, [mj.clone()], mut d.state.action))
+    }
+    let kevs = key_stream_step(mut d.keys)
+    if kevs.len() > 0u64 {
+        daemon_ran(mut d.state, mut out, fire_key_events(d.events, d.inputs_dir, kevs, mut d.state.action))
+    }
+    let tr = audio_step(mut d.audio, wall_ms())
+    if tr == 1i32 || tr == 0i32 {
+        daemon_ran(mut d.state, mut out, fire_audio_event(d.events, d.inputs_dir, tr == 1i32, mut d.state.action))
+    }
+    if d.hooks_on {
+        for _ in 0u64..8u64 {
+            let hev = os_hook_event()
+            if hev is .None { break }
+            daemon_ran(mut d.state, mut out, fire_os_hook_event(d.events, d.inputs_dir, hev, mut d.state.action))
+        }
+    } else if power_step(mut d.power) == 1i32 {
+        daemon_ran(mut d.state, mut out, fire_resume_event(d.events, d.inputs_dir, mut d.state.action))
+    }
+    out
+}
+
+priv fn daemon_ran(mut s: DaemonState, mut out: Vec<ActionRoute>, routes: Vec<ActionRoute>) {
+    if routes.len() > 0u64 { s.actions_run += 1u64 }
+    for r in routes { out.push(r.clone()) }
+}
+
 
 /// Runs the macro daemon for `ticks` iterations (`ticks == 0` runs until the process is terminated).
 /// Starts OS notification hooks, polls inputs, fires event-driven bindings, drains hooks, and persists effect changes.
 pub fn run_daemon(ticks: u64, interval_ms: i32, bindings_path: str, inputs_dir: str, settings_path: str) -> DaemonState needs { Macro, Sys, OsEvents, std.sys.Fs, std.sys.Clock } {
-    let bindings = load_bindings_at(bindings_path)
-    let infos = load_input_infos(inputs_dir)
-    let (event_bindings, poll_bindings) = partition_bindings(bindings, inputs_dir)
-    let d = DaemonState { input: prime_input_state() }
-    let keys = KeyStream {}
-    let audio_deb = AudioDebounce {}
-    let power_pt = PowerTracker {}
-    let _ = hooks_start()
-    let hooks_on = hooks_running()
-    let prev_effect = d.action.effect.clone()
+    let d = daemon_start(load_bindings_at(bindings_path), inputs_dir)
+    let prev_effect = d.state.action.effect.clone()
     let i: u64 = 0
     while ticks == 0u64 || i < ticks {
-        let events = input_step(mut d.input, DEFAULT_IDLE_THRESHOLD_MS)
-        d.ticks += 1u64
-        d.events_seen += events.len()
-        let jsons: Vec<str> = []
-        let mouse_jsons: Vec<str> = []
-        for ev in events {
-            let is_lock_ev = ev.kind is .SessionLock || ev.kind is .SessionUnlock
-            if !(hooks_on && is_lock_ev) {
-                jsons.push(input_event_to_application_json(ev.clone()))
-            }
-            let mj = input_event_to_mouse_json(ev.clone())
-            if !mj.is_empty() {
-                mouse_jsons.push(mj)
-            }
-        }
-        let (routes, ran): (Vec<ActionRoute>, u64) = apply_events_counted(poll_bindings.clone(), infos.clone(), events, mut d.action)
-        let _ = routes
-        d.actions_run += ran
-        for j in jsons {
-            if !j.is_empty() {
-                let r2 = fire_application_event(event_bindings.clone(), inputs_dir.clone(), j, mut d.action)
-                if r2.len() > 0u64 { d.actions_run += 1u64 }
-            }
-        }
-        for mj in mouse_jsons {
-            let mevs: Vec<str> = []
-            mevs.push(mj.clone())
-            let r2m = fire_mouse_events(event_bindings.clone(), inputs_dir.clone(), mevs, mut d.action)
-            if r2m.len() > 0u64 { d.actions_run += 1u64 }
-        }
-        let kevs = key_stream_step(mut keys)
-        if kevs.len() > 0u64 {
-            let r3 = fire_key_events(event_bindings.clone(), inputs_dir.clone(), kevs, mut d.action)
-            if r3.len() > 0u64 { d.actions_run += 1u64 }
-        }
-        let tr = audio_step(mut audio_deb, wall_ms())
-        if tr == 1i32 || tr == 0i32 {
-            let r4 = fire_audio_event(event_bindings.clone(), inputs_dir.clone(), tr == 1i32, mut d.action)
-            if r4.len() > 0u64 { d.actions_run += 1u64 }
-        }
-        if hooks_on {
-            let hi: u64 = 0
-            let hdone = false
-            while hi < 8u64 && !hdone {
-                let hev = os_hook_event()
-                if hev is .None {
-                    hdone = true
-                } else {
-                    let hr = fire_os_hook_event(event_bindings.clone(), inputs_dir.clone(), hev, mut d.action)
-                    if hr.len() > 0u64 { d.actions_run += 1u64 }
-                    hi += 1u64
-                }
-            }
-        } else {
-            if power_step(mut power_pt) == 1i32 {
-                let r5 = fire_resume_event(event_bindings.clone(), inputs_dir.clone(), mut d.action)
-                if r5.len() > 0u64 { d.actions_run += 1u64 }
-            }
-        }
-        if persist_effect_if_changed(settings_path, d.action, prev_effect) {
-            prev_effect = d.action.effect.clone()
+        let _ = daemon_step(mut d)
+        if persist_effect_if_changed(settings_path, d.state.action, prev_effect) {
+            prev_effect = d.state.action.effect.clone()
         }
         if interval_ms > 0i32 && (ticks == 0u64 || i + 1u64 < ticks) {
             std.time.sleep(std.time.millis(interval_ms.to_i64()))
         }
         i += 1u64
     }
-    d
+    d.state
 }
 
 // ------------------------------------------------------------------ effect persistence

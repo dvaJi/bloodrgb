@@ -30,6 +30,19 @@ pub struct Settings {
     close_to_tray: bool = true,
     /// The "still running in the tray" hint was shown once.
     tray_hint_done: bool = false,
+    /// Lights switched on or off by hand; the rest follow `ui_lit`'s defaults.
+    lights: Vec<LightChoice> = [],
+    /// LEDs per Fusion 2 header, like "30,0,60"; empty leaves the board alone.
+    fusion_leds: str = "",
+    /// SignalRGB HTML effect files added to the library.
+    html_effects: Vec<str> = [],
+}
+
+/// Whether to light the plugin, network light or lamp array called `id`.
+@derive(std.Json)
+pub struct LightChoice {
+    id: str,
+    on: bool,
 }
 
 /// The per-user config directory: %LOCALAPPDATA%/bloodrgb, or ./bloodrgb when

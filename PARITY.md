@@ -206,7 +206,7 @@ Everything else is listed for later waves.
 - [x] playlist timer run: `bloodrgb playlist-run FILE [INTERVAL_SEC] [STEPS]` advances timed playback and
       persists each changed effect to settings.json (live: wave→rainbow→wave at 5 s steps); [x] UI playback
       controls (WS-U: Prev/Next/Restart + preset buttons); [x] UI timed auto-advance on `.Tick`
-      (`ui_playlist_tick`); [~] no always-on background daemon thread
+      (`ui_playlist_tick`), following the real clock; [x] playlist editor in the Library (add, remove, seconds, open file)
 - [x] Components JSON loader (`components.blood`: `ComponentDef`/`load_components`, 112 shipped
       components via `bloodrgb components [DIR]`); component channels not yet fed into plugins
 - [x] HTML effects (SignalRGB `Effects/*.html` format, WS-W): `vendor/html_effect_win.c` (dedicated
@@ -299,7 +299,9 @@ Everything else is listed for later waves.
       event dedupe), `partition_bindings` splits event-driven vs polling inputs, `MacroBinding.options`
       (per-binding Input option JSON, `upsert_binding_opts`), `run_daemon` ticks poll
       inputs + key stream + synthesized app events, persists effect to settings.json
-      (`bloodrgb macro-daemon`); [x] `ticks = 0` runs continuously until Ctrl+C (foreground process, not a Windows service); only effect persisted
+      (`bloodrgb macro-daemon`); [x] `ticks = 0` runs continuously until Ctrl+C (foreground process, not a Windows service); only effect persisted;
+      [x] the window runs the bindings itself, open or in the tray, and edits trigger and action options
+      (`action_options`); [~] playlist, view and layout routes of an action are ignored there
 - [x] Word Typed / Key Pressed via real onKey sessions (live: `macro-keys RGB` fires, `XYZ` doesn't);
       window title polling; Foreground App Match title + TriggerOnLeave via persistent JS state
 
@@ -310,7 +312,8 @@ Everything else is listed for later waves.
       interfaces merged per device), Macros (enable/remove bindings), Monitoring (GPU temperature, fans, system),
       LCD, Settings dialog. Not offered because bloodrgb has no such feature: Discover, Cooling, accounts, Pro
 - [x] playback keeps the plugin open between frames (one `Initialize`, `Shutdown` on pause) and advances the
-      effect's tick; a plugin's own `device.pause` still blocks the window for that long
+      effect's tick; [x] every matched device plays at once and JS plugins render on their own threads, so
+      `device.pause` no longer blocks the window; [~] native (DLL) plugins still render on the window's thread
 - [x] native `pkg/ui` window (`bloodrgb ui`): HID device list, plugin list, effect choice for all native kinds,
       Start/Stop toggle with `.Tick` timer, Render-frame button, Quit, status line; headless tests cover draw
 - [x] real device binding: renders to the matched HID device with saved layout/params, sim fallback
@@ -396,6 +399,8 @@ Reference: OpenRGB master (Documentation/OpenRGBSDK.md, Controllers/) and freeRG
       live loopback (`NETLEDS_RECV_OK`, independent Node receivers on all five protocols): probe WLED
       count=6 rgbw=false v0.15.0, `run --all --frames 2` -> 5 devices/13 packets, receiver validated
       ddp=4, e131=2 data + e131term=3, lifxPower=1/lifxColor=1, yeelight=2, wledInfo=2/wledDdp=4
+- [x] the window plays network lights, Fusion 2 headers and Dynamic Lighting devices from a background thread
+      (`outputs.blood`), off until added or switched on; [~] a light that stops answering is retried on Refresh only
 - [~] network LED gaps: no real strip/lamp hardware — loopback receivers only; explicit addresses (no mDNS/SSDP);
       WLED run path fetches info from fixed port 80 (probe allows a port); Yeelight replies not drained;
       no IPv6 targets; fixed "bloodrgb" E1.31 CID; LIFX unchanged colour repeats after a 5 s wall-clock check
@@ -421,7 +426,7 @@ Reference: OpenRGB master (Documentation/OpenRGBSDK.md, Controllers/) and freeRG
       (8-band Goertzel capture 60..3400 Hz returned packed u64, bottom-up bars coloured low->high, injected
       band canvas unit-tested), labels/wire names in UI/MCP/CLI display, CLI smoke all 5 specs via `run --sim`
       (32 writes each); full suite 382 tests; live audio probe returns 8 bands (machine input is silent)
-- [~] effect gaps: new kinds are custom-spec/CLI/MCP only (UI menu stays the original six tiles); no
+- [~] effect gaps: all 12 kinds are in the window; HTML effects are added in the Library, without editing their properties; no
       timeline/layers effects; audio capture opens the recording device per frame (40 ms burst probe, no
       continuous FFT thread); audio_spectrum output verifies structurally on a silent input
 

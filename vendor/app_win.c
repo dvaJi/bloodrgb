@@ -3,7 +3,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#define COBJMACROS
 #include <windows.h>
+#include <shobjidl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,4 +171,81 @@ void app_error(const char *text) {
     wchar_t w[512];
     if (text && MultiByteToWideChar(CP_UTF8, 0, text, -1, w, 512))
         MessageBoxW(NULL, w, L"bloodrgb", MB_OK | MB_ICONERROR);
+}
+
+// ---- choosing a folder or file ------------------------------------------------
+// The dialog runs on its own thread, so lighting keeps playing while it is open. One at
+// a time; the thread that opened it is woken when it closes and reads the answer.
+
+static const CLSID kFileOpenDialog = {0xdc1c5a9c, 0xe88a, 0x4dde, {0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7}};
+static const IID kIFileOpenDialog = {0xd57c7288, 0xd4ad, 0x4768, {0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60}};
+
+enum { PICK_IDLE = 0, PICK_OPEN = 1, PICK_DONE = 2 };
+static volatile LONG g_pick = PICK_IDLE;
+static HWND g_pick_owner = NULL;
+static DWORD g_pick_thread = 0;
+static wchar_t g_pick_title[128], g_pick_kind[64], g_pick_spec[64];
+static wchar_t g_picked[APP_PATH_CAP];
+
+static DWORD WINAPI app_pick_run(LPVOID arg) {
+    (void)arg;
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *d = NULL;
+    if (SUCCEEDED(CoCreateInstance(&kFileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &kIFileOpenDialog, (void **)&d))) {
+        DWORD opts = 0;
+        IFileOpenDialog_GetOptions(d, &opts);
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        if (g_pick_spec[0]) {
+            COMDLG_FILTERSPEC kind = {g_pick_kind, g_pick_spec};
+            IFileOpenDialog_SetFileTypes(d, 1, &kind);
+            opts |= FOS_FILEMUSTEXIST;
+        } else {
+            opts |= FOS_PICKFOLDERS;
+        }
+        IFileOpenDialog_SetOptions(d, opts);
+        IFileOpenDialog_SetTitle(d, g_pick_title);
+        IShellItem *item = NULL;
+        if (SUCCEEDED(IFileOpenDialog_Show(d, g_pick_owner)) && SUCCEEDED(IFileOpenDialog_GetResult(d, &item))) {
+            wchar_t *path = NULL;
+            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) {
+                if (wcslen(path) < APP_PATH_CAP) wcscpy_s(g_picked, APP_PATH_CAP, path);
+                CoTaskMemFree(path);
+            }
+            IShellItem_Release(item);
+        }
+        IFileOpenDialog_Release(d);
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    InterlockedExchange(&g_pick, PICK_DONE);
+    PostThreadMessageW(g_pick_thread, WM_NULL, 0, 0);
+    return 0;
+}
+
+// Opens the dialog over this thread's active window: a folder dialog when `spec` is
+// empty, else a file dialog for `kind` files matching `spec` ("*.json"). Returns 0 when
+// one is already open or it could not start.
+int32_t app_pick_start(const char *title, const char *kind, const char *spec) {
+    if (InterlockedCompareExchange(&g_pick, PICK_OPEN, PICK_IDLE) != PICK_IDLE) return 0;
+    g_picked[0] = 0;
+    g_pick_owner = GetActiveWindow();
+    g_pick_thread = GetCurrentThreadId();
+    HANDLE t = NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, title ? title : "", -1, g_pick_title, 128)
+        && MultiByteToWideChar(CP_UTF8, 0, kind ? kind : "", -1, g_pick_kind, 64)
+        && MultiByteToWideChar(CP_UTF8, 0, spec ? spec : "", -1, g_pick_spec, 64))
+        t = CreateThread(NULL, 0, app_pick_run, NULL, 0, NULL);
+    if (!t) {
+        InterlockedExchange(&g_pick, PICK_IDLE);
+        return 0;
+    }
+    CloseHandle(t);
+    return 1;
+}
+
+// -1 while nothing was answered; then once the chosen path's byte length, 0 when cancelled.
+int32_t app_pick_poll(uint8_t *out, size_t cap) {
+    if (InterlockedCompareExchange(&g_pick, PICK_DONE, PICK_DONE) != PICK_DONE) return -1;
+    int32_t n = g_picked[0] ? app_to_utf8(g_picked, out, cap) : 0;
+    InterlockedExchange(&g_pick, PICK_IDLE);
+    return n < 0 ? 0 : n;
 }

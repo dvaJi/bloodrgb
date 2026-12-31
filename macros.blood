@@ -9,7 +9,7 @@ namespace bloodrgb
 
 extern service Macro {
     fn list_json(dir: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_list_json"
-    fn execute_json(file: std.ffi.CStr, mut out: [u8]) -> i32 = "macro_execute_json"
+    fn execute_json(file: std.ffi.CStr, opts: std.ffi.CStr, paused: i32, mut out: [u8]) -> i32 = "macro_execute_json_opts"
     fn foreground_name(mut out: [u8]) -> i32 = "macro_foreground_name"
     fn idle_ms() -> u64 = "macro_idle_ms"
     fn key_down(vk: i32) -> i32 = "macro_key_down"
@@ -81,11 +81,15 @@ pub fn list_inputs(dir: str) -> Vec<MacroInfo> needs { Macro } {
 /// Runs an Action script and returns the action URLs it emitted, in call order:
 /// every `system.action(url)` argument plus the URL each `signalrgb.*` call maps to.
 /// Returns an empty list when the script fails (see `macro_error_text`) or has no onExecute.
-pub fn execute_action(file: str) -> Vec<str> needs { Macro } {
+pub fn execute_action(file: str) -> Vec<str> needs { Macro } { execute_action_opts(file, "", false) }
+
+/// `execute_action` with `options`, a flat JSON object that replaces the defaults of the
+/// script's own options ("" = none). `paused` is the pause state the script sees.
+pub fn execute_action_opts(file: str, options: str, paused: bool) -> Vec<str> needs { Macro } {
     provide { std.mem.Arena } {
         let cfile = std.ffi.CStr.from_str(file) ?? c""
         let buf = Vec.filled<u8>(262144, 0)
-        let n = Macro.execute_json(cfile, mut buf)
+        let n = Macro.execute_json(cfile, std.ffi.CStr.from_str(options) ?? c"", if paused { 1 } else { 0 }, mut buf)
         if n <= 0 { return [] }
         let s = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
         if s.is_empty() { return [] }
