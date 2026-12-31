@@ -32,6 +32,32 @@ A SignalRGB alternative written in **Blood** (https://github.com/anomalyco/blood
 
 Feature coverage and gaps: see [PARITY.md](./PARITY.md).
 
+## Device support
+
+| Status | Devices |
+| --- | --- |
+| Tested on real hardware, with a video | none yet |
+| Simulated tests only | everything else: SignalRGB plugins, network lights, Fusion 2 headers, Dynamic Lighting, memory and graphics cards |
+
+The Devices page says "tested" or "not tested yet" for each device. If you own one, please
+[tell us how it does](https://github.com/dvaJi/bloodrgb/issues/new?template=hardware-report.yml), working or not.
+
+## Safety
+
+- **At your own risk.** bloodrgb comes without any warranty and most of it was never tried on real hardware.
+- Close other RGB programs first. bloodrgb warns about the ones it knows but does not close them.
+- A device without a matching plugin is never written to. There are no firmware updates and no fan control.
+- Writes to memory data, memory write protection, DDR5 power controllers and monitor identity are blocked for
+  every JavaScript plugin.
+- If bloodrgb does not get through its first three minutes twice in a row, it starts without touching any
+  hardware until you allow it again.
+- Plugins are programs. JavaScript plugins only reach what bloodrgb gives them; native (`.dll`) plugins can do
+  anything you can, and none of these limits hold for them. Only add plugins you trust.
+
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md), including how to prove a hardware test.
+
 ## Build & test
 
 ```bat
@@ -103,6 +129,7 @@ bloodrgb fusion2-run --leds 1 --effect "solid:#000000" --frames 1 --fps 30
 - `run --plugin NAME ...` — bind the matched HID device (or `--sim` to count writes without hardware),
   call `Initialize`, then `Render` per frame with a canvas effect and the saved layout entry, then `Shutdown`.
   On a real device the plugin writes real HID reports.
+- `prove --plugin NAME --code COMMIT` / `proof-code COMMIT` — play or print the colours that prove a hardware test.
 - `netleds list|add|remove|probe|run` — manage network LED targets in `network.json`; `run NAME|--all` sends
   DDP/E1.31/LIFX/Yeelight frames (WLED reads `/json/info` then sends DDP).
 - `fusion2-info` / `fusion2-run --leds C1,C2,...` — probe Fusion 2 controllers read-only (product, channels,
@@ -170,6 +197,7 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `bus.blood` | SMBus API surface (reported unavailable in user mode) |
 | `macros.blood` | Macroscripts `list_actions`/`list_inputs`/`execute_action`, `parse_action_url`, probes (`Macro`) |
 | `ui.blood` | Window state, messages and playback of `bloodrgb ui`: effects and colors, brightness, presets, playlist, layout, params, macros, LCD profiles and their persistence; playback keeps one plugin open per device (`ui_live_frame`), "send one frame" is a one-shot (`ui_dispatch`, `ui_apply`, `ui_send_once`, `ui_main`) |
+| `hardware.blood` | Tested devices, the proof colours of a hardware test, known RGB programs, starting without hardware after failed starts |
 | `outputs.blood` | Background thread of the window (`outputs_work`) that sends the canvas to network lights, Fusion 2 headers and Dynamic Lighting devices, and samples audio for the effects that need it |
 | `ui_view.blood` | Window drawing (`ui_draw`), laid out like SignalRGB and styled like blood-lang.org (OpenMono, red ink stamps, underlined tabs, hatched bars): sidebar (Library, Lighting, Devices, Macros, Monitoring, LCD, Settings), bottom player bar with brightness, effect cards, live canvas with draggable devices, color cards, Settings and first-run dialogs |
 | `providers.blood` | Hardware providers (`Providers`): `gpu_names`, `temperatures`, `fan_rpms`, `motherboard` (DXGI/NVAPI/SMBIOS) |
@@ -190,7 +218,7 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `macro_runtime.blood` | input runtime (snapshot/diff events, key/mouse/idle/lock probes) + `ActionState`/`apply_route`/`run_macro_action` |
 | `components.blood` | `Components/**/*.json` loader (`ComponentDef`, `ComponentEntry`, `load_components`) |
 | `mcp.blood` | Streamable-HTTP MCP server on `/mcp` (default port 16037): tools `devices`/`plugins`/`effect`/`app`/`read`/`sensors`/`presets`, SSE GET pull pump (keepalives + `notifications/message` pushes), `run_mcp`, `claude_desktop_config_json`, `merge_mcp_config`/`install_mcp_config` |
-| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood`, `fonts_tests.blood`, `effects_free_tests.blood`, `gigabyte_tests.blood`, `netleds_tests.blood`, `app_tests.blood`, `ui_lights_tests.blood` | 398 tests |
+| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood`, `fonts_tests.blood`, `effects_free_tests.blood`, `gigabyte_tests.blood`, `netleds_tests.blood`, `app_tests.blood`, `ui_lights_tests.blood`, `hardware_tests.blood` | 404 tests |
 | `assets/` | The icon: `icon.svg` / `icon.png`, `icon-small.svg` (20-32 px) and `icon-16.svg` without the tile, and `bloodrgb.ico` made from the three (exe, window and tray icon) |
 | `vendor/*.c` | `rjs_host.c` (QuickJS host + service/UDP/WinHTTP XHR + real HID info/endpoints + `@SignalRGB/*` modules with real SMBIOS data + relative `./x.js` module loading), `hid_win.c` (enumeration, I/O, caps), `native_host.c`, `serial_win.c` (COM open_ex framing + port info) / `serial_win.h`, `rawusb_win.c`/`rawusb_win.h` (WinUSB enumeration + control/bulk transfers), `tray_win.c` (Shell_NotifyIcon tray), `app_win.c` (console, autostart, single window), `html_effect_win.c` (QuickJS HTML-effect canvas host), `splash_win.c` (animated GDI splash window), `fonts_win.c` (embeds `vendor/fonts/*.ttf`, both under the SIL Open Font License, see `vendor/fonts/*-OFL.txt`), `winrt_lights_win.c` (WinRT Dynamic Lighting LampArray), `mdns_win.c` (mDNS browse + DNS response parser), `nvbus_win.c` (NVAPI GPU PCI identity + public DDC I2C + private `NvAPI_I2CReadEx`/`I2CWriteEx` GPU-port transport with port/speed control), `bus_win.c` (PawnIO-backed SMBus backend), `sys_win.c`, `bus_win.c`, `macro_win.c` (Action/Input metadata + onApplication/onKey/onMouse/onLcdInput host + key names/send), `os_events_win.c` (WASAPI peak meter + interrupt clocks + OS notification hook window), `capture_win.c`, `providers_win.c` (DXGI/NVAPI/SMBIOS motherboard/BIOS/RAM) |
 | `testdata/` | Sample SignalRGB plugins + macroscripts + `gpubus/` synthetic GPU-bus plugins for tests |

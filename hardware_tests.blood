@@ -1,0 +1,108 @@
+/// Safety limits and proof of hardware tests. A change that makes one of these fail is a
+/// change to what bloodrgb may do to somebody's computer: fix the change, not the test.
+namespace bloodrgb
+
+test "writes that can harm memory or power never reach the bus" {
+    provide { Bus } {
+        // The answer comes before looking for a driver, so this holds on every machine.
+        let blocked: i32 = -6
+        for a in 0i32..128i32 {
+            let ends = a < 0x08 || a > 0x77
+            let lock = a >= 0x30 && a <= 0x35
+            let power = a >= 0x48 && a <= 0x4D
+            let data = a >= 0x50 && a <= 0x57
+            let page = a == 0x36 || a == 0x37
+            assert (Bus.write_blocked(a, 0) == 1) == (ends || lock || power)
+            assert (Bus.write_blocked(a, 2) == 1) == (ends || lock || power || data)
+            assert (Bus.write_blocked(a, 5) == 1) == (ends || lock || power || data || page)
+        }
+        for a in [0x00i32, 0x31i32, 0x48i32, 0x50i32, 0x57i32, 0x7Fi32, -1i32, 0x150i32] {
+            assert bus_write_byte(a, 0, 1u8) == blocked && bus_write_byte_value(a, 0, 1u8) == blocked
+            assert bus_write_word(a, 0, 1u16) == blocked
+            assert bus_write_block(a, 0, [1u8, 2u8]) == blocked && bus_write_block_noreg(a, [1u8, 2u8]) == blocked
+        }
+        // Addresses real plugins light: ENE, ASUS boards, Corsair, Crucial, Kingston, Patriot.
+        for a in [0x18i32, 0x27i32, 0x39i32, 0x40i32, 0x4Ei32, 0x4Fi32, 0x58i32, 0x5Fi32, 0x60i32, 0x66i32, 0x70i32, 0x77i32] {
+            assert Bus.write_blocked(a, 2) == 0 && Bus.write_blocked(a, 5) == 0
+        }
+    }
+}
+
+test "a monitor's identity cannot be overwritten through the graphics card" {
+    provide { NvBus } {
+        for a in 0i32..128i32 {
+            assert (NvBus.write_blocked(a, 1u64, 1) == 1) == (a >= 0x50 && a <= 0x57)
+            assert NvBus.write_blocked(a, 0u64, 0) == 0
+        }
+    }
+}
+
+test "after two starts that never finished, hardware stays closed until asked" {
+    provide { std.sys.SystemFs, Desktop, std.sys.SystemEnv } {
+        let base = std.test.TempDir.new_in(std.path.resolve("testdata") ?? "", "guard")?
+        defer std.test.TempDir.close_quiet(move base)
+        let path = std.test.TempDir.join(base, "new/starts")?
+        let long: i32 = 600000
+        assert !guard_begin(path, 2, long)
+        assert std.sys.Fs.read_text(path)? == "1"
+        // A clean end forgets it.
+        guard_end()
+        assert std.sys.Fs.read_text(path)? == "0"
+        assert !guard_begin(path, 2, long)
+        assert !guard_begin(path, 2, long)
+        assert std.sys.Fs.read_text(path)? == "2"
+        // The third start is safe, and ending it cleanly proves nothing.
+        assert guard_begin(path, 2, long)
+        guard_end()
+        assert std.sys.Fs.read_text(path)? == "2"
+        // Hardware on again: the count is only forgotten once this start holds.
+        guard_retry(long)
+        assert std.sys.Fs.read_text(path)? == "2"
+        guard_end()
+        assert std.sys.Fs.read_text(path)? == "0"
+    }
+}
+
+test "without hardware the window opens nothing and says why" {
+    provide { std.sys.MemFs } {
+        let st = UiState {
+            safe: true,
+            devices: [HidDevice { path: "p", vendor_id: 1u32, product_id: 1u32, usage_page: 0u32, usage: 0u32, interface: 0 }],
+            plugins: [PluginEntry { path: "a.js", native: false, info: PluginInfo { name: "Mouse", vendor_ids: [1u32], product_ids: [1u32] } }],
+        }
+        let cmds = ui.Cmds.new<UiMsg>()
+        assert !ui_dispatch(mut st, .ToggleRun, mut cmds, "/cfg/settings.json")
+        assert !st.running && ui_targets(st).is_empty() && ui_notice(st).contains("left your lights alone")
+        st.safe = false
+        assert ui_notice(st) == "" && ui_targets(st).len() == 1u64
+        st.rivals = rgb_programs_in(["explorer.exe", "ICUE.EXE", "signalrgb.exe"])
+        assert ui_notice(st).starts_with("SignalRGB, Corsair iCUE are running too")
+        let report = hardware_report_url("0.1.0", ui_report_devices(st))
+        assert report.ends_with("&version=0.1.0&device=Mouse%20%280001%3A0001%29")
+    }
+}
+
+test "a proof shows the colours of its commit" {
+    // check-pull-request.ps1 checks itself against the same line.
+    assert proof_text("0123abc") == "(dark) RED GREEN BLUE RED GREEN BLUE GREEN RED"
+    assert proof_text("0123ABC") == proof_text("0123abcdef") && proof_text("0123abd") != proof_text("0123abc")
+    assert proof_code_ok("0123abc") && !proof_code_ok("0123ab") && !proof_code_ok("0123abz") && !proof_code_ok("")
+    let e = parse_effect("proof:0123abc")
+    let steps = proof_steps(proof_seed("0123abc"))
+    let colors: [(u8, u8, u8); 4] = [(255u8, 0u8, 0u8), (0u8, 255u8, 0u8), (0u8, 0u8, 255u8), (255u8, 255u8, 255u8)]
+    assert effect_color(e, 3u32, 1u32, 59u32) == (0u8, 0u8, 0u8)
+    for i in 0..steps.len() {
+        assert effect_color(e, 9u32, 4u32, 60u32 + i.to_u32() * 30u32) == colors[steps[i].to_u64()]
+        if i > 0u64 { assert steps[i] != steps[i - 1u64] }
+    }
+}
+
+test "nothing counts as tested without a report" {
+    let row = HardwareReport { plugin: "Mouse", vendor_id: 1u32, product_id: 2u32, report: "${REPO_URL}/issues/12", code: "0123abc" }
+    assert hardware_report_ok(row) && hardware_tested([row.clone()], "Mouse", 1u32, 2u32) && !hardware_tested([row.clone()], "Mouse", 1u32, 3u32)
+    for bad in ["", "yes", "https://example.com/issues/1", "${REPO_URL}/issues/", "${REPO_URL}/issues/1x"] {
+        row.report = bad.clone()
+        assert !hardware_report_ok(row) && !hardware_tested([row.clone()], "Mouse", 1u32, 2u32)
+    }
+    for r in hardware_reports() { assert hardware_report_ok(r) }
+}

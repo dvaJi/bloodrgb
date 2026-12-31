@@ -535,7 +535,8 @@ pub fn ui_draw(s: UiState, mut v: ui.View<UiMsg>) {
     let vh = v.height()
     let side_w = if s.sidebar_collapsed { UI_SIDE_W_SMALL } else { UI_SIDE_W }
     let page_w = std.f32.max(vw - side_w - 1.0, 320.0)
-    let page_h = std.f32.max(vh - UI_PLAYER_H - 1.0, 240.0)
+    let notice = ui_notice(s)
+    let page_h = std.f32.max(vh - UI_PLAYER_H - 1.0 - (if notice.is_empty() { 0.0 } else { 44.0 }), 240.0)
     let root = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.text) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -550,6 +551,14 @@ pub fn ui_draw(s: UiState, mut v: ui.View<UiMsg>) {
                     .Macros => ui_draw_macros(s, mut v, page_h),
                     .Monitoring => ui_draw_monitoring(s, mut v, page_w, page_h),
                     .Lcd => ui_draw_lcd(s, mut v, page_h),
+                }
+                if !notice.is_empty() {
+                    let warn = v.style(ui.Style { bg: .Some(p.field) })
+                    v.row("notice", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, style: warn, pad: ui.Insets.xy(UI_PAD, 0.0) }) { mut v =>
+                        v.text("text", ui_fit_w(notice, page_w - UI_PAD * 2.0 - 170.0, 13.0), ui_ink(mut v, 13.0, UI_FACE_TEXT, p.text))
+                        v.space()
+                        if s.safe { ui_link(mut v, "use", "use them again", .UseHardware) } else { ui_link(mut v, "again", "check again", .Refresh) }
+                    }
                 }
                 v.rect("player_line", ui.Box { h: .Fixed(1.0), style: line })
                 ui_draw_player(s, mut v)
@@ -1368,6 +1377,12 @@ fn ui_draw_devices(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
         let (cols, card_w) = ui_columns(w - UI_PAD * 2.0, 310.0)
         v.scroll("body", ui_body_box(h)) { mut v =>
             ui_section(mut v, "known_head", "Supported Devices", "playing lights all of them. switch off the ones to leave alone.")
+            if known.len() > 0u64 {
+                v.row("report", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                    ui_note(mut v, "ask", "\"not tested yet\" means nobody told us how it does.")
+                    ui_link(mut v, "send", "report how your lights work", .ReportLights)
+                }
+            }
             if known.len() == 0u64 {
                 ui_note(mut v, "dev_none", if s.devices.len() == 0u64 { "no HID devices found." } else { "none of the connected devices has a plugin." })
             }
@@ -1402,7 +1417,7 @@ fn ui_device_grid(s: UiState, mut v: ui.View<UiMsg>, key: str, list: Vec<UiDevic
                         .Some(i) => s.plugins[i].info.device_type.clone(),
                         .None => "",
                     }
-                    ui_hardware_card(s, mut v, "dev${which[k]}", name, kind, "${ui_hex4(d.vendor_id)}:${ui_hex4(d.product_id)}", d.plugin, card_w)
+                    ui_hardware_card(s, mut v, "dev${which[k]}", name, kind, "${ui_hex4(d.vendor_id)}:${ui_hex4(d.product_id)}${if d.plugin is .None { "" } else if hardware_tested(s.reports, name, d.vendor_id, d.product_id) { ", tested" } else { ", not tested yet" }}", d.plugin, card_w)
                 }
             }
             at += cols

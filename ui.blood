@@ -230,6 +230,10 @@ pub enum UiMsg {
     /// Stops using the playlist; its file stays.
     PlaylistClose
     AddMacro
+    /// Opens hardware again after `UiState.safe`.
+    UseHardware
+    /// Opens the hardware report form in the browser.
+    ReportLights
     /// Sets option `i` of the chosen action (or trigger) script.
     SetMacroOpt { action: bool, i: u64, value: str }
     /// Lets the macro bindings look at the machine once.
@@ -325,6 +329,11 @@ pub struct UiState {
     /// The plugin folders changed; `ui_on` loads them again.
     pub rescan: bool = false
     pub pick: UiPick = .None
+    /// The last starts never finished, so no hardware is opened until `.UseHardware`.
+    pub safe: bool = false
+    /// Other RGB programs running now.
+    pub rivals: Vec<str> = []
+    pub reports: Vec<HardwareReport> = []
 
     /// network.json, and why the last edit of it was refused ("" when it was not).
     pub netleds: NetLedStore = NetLedStore {}
@@ -465,6 +474,7 @@ pub fn ui_effect_label_for_kind(kind: EffectKind) -> str {
         .RadialRainbow => "Radial Rainbow",
         .Scanner => "Scanner",
         .Twinkle => "Twinkle",
+        .Proof => "Hardware test",
     }
 }
 
@@ -515,6 +525,7 @@ pub fn ui_effect_tile(s: UiState) -> Option<u64> {
         .Twinkle => .Some(9u64),
         .Audio => .Some(10u64),
         .AudioSpectrum => .Some(11u64),
+        .Proof => .None,
     }
 }
 
@@ -668,6 +679,7 @@ pub fn ui_preview_rgb(s: UiState) -> (u8, u8, u8) {
         .RadialRainbow => effect_color(eff, 3u32, 1u32, 10u32),
         .Scanner => (eff.r, eff.g, eff.b),
         .Twinkle => (eff.r, eff.g, eff.b),
+        .Proof => (0u8, 0u8, 0u8),
     }
     let px = Canvas { w: 1, h: 1, rgb: [r, g, b].to_vec() }
     let dim = apply_brightness(px, s.brightness)
@@ -721,7 +733,7 @@ pub fn ui_refresh_on(msg: UiMsg, running_after: bool) -> bool {
 /// Re-lists HID devices and rescans the plugin directories stored in
 /// `s.plugin_dirs`. Called on Start and from the Refresh button.
 pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.Stdio } {
-    s.devices = list_devices()
+    s.devices = if s.safe { [] } else { list_devices() }
     if s.plugin_dirs.len() > 0 {
         let entries: Vec<PluginEntry> = []
         load_plugins_from(s.plugin_dirs, mut entries)
@@ -733,10 +745,31 @@ pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.
     s.smbus_plugin = ""
     s.smbus_note = ""
     s.smbus_gpu = -1
-    s.fusion_boards = fusion2_find_devices()
+    s.fusion_boards = if s.safe { [] } else { fusion2_find_devices() }
     s.scan_seq += 1u64
     s.rescan = false
     s.status = "refreshed"
+}
+
+/// What the strip over the player warns about, "" for nothing.
+pub fn ui_notice(s: UiState) -> str {
+    if s.safe { return "bloodrgb did not finish starting twice in a row, so it left your lights alone." }
+    if s.rivals.is_empty() { return "" }
+    let names = ""
+    for r in s.rivals { names = if names.is_empty() { r.clone() } else { "${names}, ${r}" } }
+    "${names} ${if s.rivals.len() == 1u64 { "is" } else { "are" }} running too. close it, or the lights may flicker or stop."
+}
+
+/// The connected lights for a hardware report: names and ids, nothing about the person.
+pub fn ui_report_devices(s: UiState) -> str {
+    let out = ""
+    for d in ui_unique_devices(s) {
+        if d.plugin is .Some(_) && out.len() < 600u64 {
+            let one = "${ui_device_name(s, d)} (${ui_hex4(d.vendor_id)}:${ui_hex4(d.product_id)})"
+            out = if out.is_empty() { one } else { "${out}, ${one}" }
+        }
+    }
+    out
 }
 
 /// SMBus status line for the selected plugin: "" when the selected plugin is
@@ -1812,6 +1845,11 @@ pub fn ui_apply(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> bo
         .SetBrightness(v) => { s.brightness = clamp_brightness(v); false },
         .Refresh => false,
         .ToggleRun => {
+            if s.safe {
+                s.running = false
+                s.status = "hardware is off"
+                return false
+            }
             s.running = !s.running
             if s.running {
                 cmds.after(std.time.millis(UI_FRAME_MS), .Tick)
@@ -1924,7 +1962,7 @@ pub fn ui_apply(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> bo
         .ToggleNetRgbw => { s.net_rgbw = !s.net_rgbw; false },
         .Pick(_) | .RemoveFolder(_) | .SetLight { .. } | .AddNetLed | .RemoveNetLed(_) | .SaveFusionLeds
         | .PlaylistAdd | .PlaylistRemove(_) | .PlaylistSeconds { .. } | .PlaylistClose | .AddMacro | .MacroTick
-        | .RemoveHtml(_) | .SetMacroOpt { .. } => false,
+        | .RemoveHtml(_) | .SetMacroOpt { .. } | .UseHardware | .ReportLights => false,
         .PlaylistNext | .PlaylistPrev | .PlaylistRestart | .ApplyLcdProfile(_) | .RemoveLcdProfile(_)
         | .SavePreset | .RemovePreset(_) | .ToggleMacro(_) | .RemoveMacro(_) | .RefreshSensors => false,
     }
@@ -2081,7 +2119,7 @@ pub fn ui_lit(s: UiState, i: u64) -> bool {
 /// was switched off.
 pub fn ui_targets(s: UiState) -> Vec<u64> {
     let out: Vec<u64> = []
-    if s.plugins.is_empty() { return out }
+    if s.safe || s.plugins.is_empty() { return out }
     let sel = ui_clamp_choice(s.plugin_choice, s.plugins.len())
     for d in ui_unique_devices(s) {
         if d.plugin is .Some(first) {
@@ -2427,6 +2465,19 @@ priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
         s.autostart = autostart_enabled(AUTOSTART_KEY)
         return
     }
+    if msg is .UseHardware {
+        if s.safe {
+            s.safe = false
+            guard_retry(GUARD_SETTLE_MS)
+            ui_refresh(mut s)
+            s.lamps = wdl_devices()
+        }
+        return
+    }
+    if msg is .ReportLights {
+        open_web(hardware_report_url(APP_VERSION, ui_report_devices(s)))
+        return
+    }
     if msg is .Pick(what) {
         if s.pick is .None && ui_pick_start(what) { s.pick = what }
         return
@@ -2444,8 +2495,9 @@ priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
     let was_hidden = s.hidden
     let render = ui_dispatch(mut s, move msg, mut cmds, ui_settings_path())
     if refresh_click || s.rescan || (toggle && s.running) { ui_refresh(mut s) }
-    if refresh_click { s.lamps = wdl_devices() }
-    if sense { s.sensors = .Some(ui_read_sensors()) }
+    if refresh_click && !s.safe { s.lamps = wdl_devices() }
+    if refresh_click || (toggle && s.running) { s.rivals = rgb_programs_in(process_names()) }
+    if sense && !s.safe { s.sensors = .Some(ui_read_sensors()) }
     if render {
         if s.running { ui_live_frame(mut s) } else { ui_send_once(mut s) }
     }
@@ -2545,13 +2597,17 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     if !background && splash_enabled() {
         let _ = splash_show(1200i32)
     }
-    let devices = list_devices()
+    let safe = guard_begin(std.path.join(config_dir(), "starts"), GUARD_LIMIT, GUARD_SETTLE_MS)
+    let devices: Vec<HidDevice> = if safe { [] } else { list_devices() }
     let entries: Vec<PluginEntry> = []
     load_plugins_from(dirs, mut entries)
     let html: Vec<UiHtmlEffect> = []
     for path in settings.html_effects { html.push(ui_html_load(path)) }
     let netleds = load_netleds_checked(netleds_path())
     let state = UiState {
+        safe,
+        rivals: rgb_programs_in(process_names()),
+        reports: hardware_reports(),
         devices,
         plugin_choice: ui_plugin_index(entries, settings.plugin),
         plugins: entries,
@@ -2568,8 +2624,8 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         welcome: !settings.onboarding_done,
         net_error: if netleds is .None { UI_NET_BROKEN.clone() } else { "" },
         netleds: netleds ?? NetLedStore {},
-        fusion_boards: fusion2_find_devices(),
-        lamps: wdl_devices(),
+        fusion_boards: if safe { [] } else { fusion2_find_devices() },
+        lamps: if safe { [] } else { wdl_devices() },
         html,
         settings,
         autostart: autostart_enabled(AUTOSTART_KEY),
@@ -2584,6 +2640,7 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         std.tasks.Task.join_ok(move worker)
     }
     let _ = std.sync.Mutex.into_inner(move post)
+    guard_end()
     code
 }
 

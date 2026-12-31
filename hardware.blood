@@ -1,0 +1,175 @@
+/// What keeps hardware safe and test results honest: which lights a person really tested,
+/// the colour sequence that proves a test, other RGB programs to watch for, and starting
+/// without hardware after starts that never finished. The memory bus limits are in
+/// `bus_write_blocked` (vendor/bus_win.c).
+namespace bloodrgb
+
+/// One light somebody tried on the real thing. `report` is the issue or pull request with
+/// the video; `code` is what the video proves (see `proof_steps`).
+pub struct HardwareReport {
+    pub plugin: str
+    pub vendor_id: u32
+    pub product_id: u32
+    pub report: str
+    pub code: str
+}
+
+/// Everything a person tested. Add a row only for a report whose video was checked;
+/// `hardware_report_ok` refuses rows without one. Everything else says "not tested yet".
+pub fn hardware_reports() -> Vec<HardwareReport> { [] }
+
+pub const REPO_URL: str = "https://github.com/dvaJi/bloodrgb"
+
+/// Whether a row names a device, a report in this repository and a proof code.
+pub fn hardware_report_ok(r: HardwareReport) -> bool {
+    let at: u64 = if r.report.starts_with("${REPO_URL}/issues/") { REPO_URL.len() + 8u64 }
+        else if r.report.starts_with("${REPO_URL}/pull/") { REPO_URL.len() + 6u64 }
+        else { return false }
+    let number = r.report[at..].clone()
+    for i in 0..number.len() { if number.byte(i) < 48u8 || number.byte(i) > 57u8 { return false } }
+    !number.is_empty() && !r.plugin.is_empty() && r.vendor_id > 0u32 && proof_code_ok(r.code)
+}
+
+/// Whether the plugin and device were tested together.
+pub fn hardware_tested(reports: Vec<HardwareReport>, plugin: str, vendor_id: u32, product_id: u32) -> bool {
+    for r in reports {
+        if r.plugin == plugin && r.vendor_id == vendor_id && r.product_id == product_id && hardware_report_ok(r) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- proof
+
+pub const PROOF_STEPS: u64 = 8u64
+/// Frames each colour stays, about a second.
+pub const PROOF_STEP_TICKS: u32 = 30u32
+/// Dark steps that mark where the sequence begins.
+pub const PROOF_DARK_STEPS: u32 = 2u32
+
+/// A proof code is the start of a commit id: 7 to 40 hex digits.
+pub fn proof_code_ok(code: str) -> bool {
+    if code.len() < 7u64 || code.len() > 40u64 { return false }
+    for i in 0..code.len() { if hex_val(code.byte(i)) < 0 { return false } }
+    true
+}
+
+/// FNV-1a of the first 7 digits, so short and long ids of a commit agree.
+/// `.github/scripts/check-pull-request.ps1` computes the same; keep them alike.
+pub fn proof_seed(code: str) -> u32 {
+    let h: u64 = 2166136261u64
+    let low = std.text.ascii_lower_str(code)
+    for i in 0..std.num.min(low.len(), 7u64) { h = ((h ^ low.byte(i).to_u64()) * 16777619u64) & 0xFFFFFFFFu64 }
+    h.to_u32()
+}
+
+/// The colours of a seed, each 0 red, 1 green, 2 blue or 3 white. No colour follows
+/// itself, so every step is visible.
+pub fn proof_steps(seed: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let h = seed.to_u64()
+    let last: u64 = 0u64
+    for i in 0u64..PROOF_STEPS {
+        h = ((h ^ i) * 16777619u64) & 0xFFFFFFFFu64
+        let pick = h >> 16u64
+        last = if i == 0u64 { pick % 4u64 } else { (last + 1u64 + pick % 3u64) % 4u64 }
+        out.push(last.to_u32())
+    }
+    out
+}
+
+/// "RED GREEN ..." for a person comparing it with a video.
+pub fn proof_text(code: str) -> str {
+    let names: [str; 4] = ["RED", "GREEN", "BLUE", "WHITE"]
+    let out = "(dark)"
+    for c in proof_steps(proof_seed(code)) { out = "${out} ${names[c.to_u64()]}" }
+    out
+}
+
+/// The colour a proof shows at `tick`.
+pub fn proof_rgb(seed: u32, tick: u32) -> (u8, u8, u8) {
+    let step = tick / PROOF_STEP_TICKS % (PROOF_DARK_STEPS + PROOF_STEPS.to_u32())
+    if step < PROOF_DARK_STEPS { return (0u8, 0u8, 0u8) }
+    let c = proof_steps(seed)[(step - PROOF_DARK_STEPS).to_u64()]
+    if c == 0u32 { (255u8, 0u8, 0u8) }
+    else if c == 1u32 { (0u8, 255u8, 0u8) }
+    else if c == 2u32 { (0u8, 0u8, 255u8) }
+    else { (255u8, 255u8, 255u8) }
+}
+
+// ---------------------------------------------------------------- other RGB programs
+
+/// Programs known to drive the same lights: process name, then what people call it.
+pub const RGB_PROGRAMS: [(str, str); 10] = [
+    ("SignalRgb.exe", "SignalRGB"),
+    ("OpenRGB.exe", "OpenRGB"),
+    ("iCUE.exe", "Corsair iCUE"),
+    ("RGBFusion.exe", "Gigabyte RGB Fusion"),
+    ("LightingService.exe", "ASUS Aura"),
+    ("MasterPlusApp.exe", "Cooler Master MasterPlus"),
+    ("XPG-Prime.exe", "XPG Prime"),
+    ("lghub.exe", "Logitech G HUB"),
+    ("SteelSeriesGG.exe", "SteelSeries GG"),
+    ("ORIOS.exe", "ORIOS"),
+]
+
+/// The names of the RGB programs among the running `processes`.
+pub fn rgb_programs_in(processes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (exe, name) in RGB_PROGRAMS {
+        for p in processes {
+            if std.text.eq_ignore_ascii_case(p, exe) { out.push(name.clone()); break }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- unfinished starts
+
+/// Starts in a row that may end before `GUARD_SETTLE_MS` until bloodrgb leaves the
+/// hardware alone.
+pub const GUARD_LIMIT: i32 = 2
+pub const GUARD_SETTLE_MS: i32 = 180000
+
+/// Counts this start in the file at `path` before any hardware is opened. True when the
+/// last starts all ended early (a freeze, a crash), so hardware must stay closed.
+pub fn guard_begin(path: str, limit: i32, settle_ms: i32) -> bool needs { Desktop } {
+    provide { std.mem.Arena } { Desktop.guard_begin(std.ffi.CStr.from_str(path) ?? c"", limit, settle_ms) == 1 }
+}
+
+/// The user wants hardware again: the count stays until this start proves itself.
+pub fn guard_retry(settle_ms: i32) needs { Desktop } { let _ = Desktop.guard_retry(settle_ms) }
+
+/// This start ended well.
+pub fn guard_end() needs { Desktop } { let _ = Desktop.guard_end() }
+
+// ---------------------------------------------------------------- reports
+
+/// The hardware report form with what bloodrgb knows filled in. Nothing is sent: the
+/// person reads and submits it.
+pub fn hardware_report_url(version: str, devices: str) -> str {
+    "${REPO_URL}/issues/new?template=hardware-report.yml&version=${url_text(version)}&device=${url_text(devices)}"
+}
+
+/// `text` with everything but letters, digits and "-._~" percent-encoded.
+pub fn url_text(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+        if plain { out.push(text[i..i + 1u64]) } else {
+            let hi = (c / 16u8).to_u64()
+            let lo = (c % 16u8).to_u64()
+            out.push("%")
+            out.push(digits[hi..hi + 1u64])
+            out.push(digits[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
+/// Opens an https page in the browser.
+pub fn open_web(url: str) needs { Desktop } {
+    provide { std.mem.Arena } { let _ = Desktop.open_url(std.ffi.CStr.from_str(url) ?? c"") }
+}

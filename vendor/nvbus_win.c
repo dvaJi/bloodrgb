@@ -112,6 +112,7 @@
 #define NVBUS_ERR_ARG (-9001)
 #define NVBUS_ERR_GPU (-9002)
 #define NVBUS_ERR_UNAVAILABLE (-9003)
+#define NVBUS_ERR_BLOCKED (-9004)
 
 #define NVBUS_NVAPI_OK 0
 #define NVBUS_NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)
@@ -521,6 +522,12 @@ int32_t nvbus_connected_outputs(int32_t gpu_index) {
 // NvAPI_I2CWriteEx entry points (used by third-party NVIDIA I2C tooling such as Precision X1).
 // `port_set != 0` sets portId/bIsPortIdSet (SignalRGB uses 1/1); `speed_khz`
 // is the NV_I2C_SPEED enum (0 = default). Ex uses i2cDevAddress = addr7 << 1.
+// 0x50-0x57 is where monitors keep their identity (EDID); writing there can break one.
+// Reads and empty writes are fine.
+int32_t nvbus_write_blocked(int32_t dev_addr7, size_t reg_len, int32_t data_len) {
+    return dev_addr7 >= 0x50 && dev_addr7 <= 0x57 && (reg_len > 0u || data_len > 0);
+}
+
 static int32_t nvbus_i2c_gpu_transfer(int32_t gpu_index, int32_t dev_addr7,
                                       const uint8_t *reg, size_t reg_len,
                                       uint8_t *data, int32_t data_len, int is_write,
@@ -531,6 +538,7 @@ static int32_t nvbus_i2c_gpu_transfer(int32_t gpu_index, int32_t dev_addr7,
     if (data_len < 0 || data_len > NVBUS_DATA_MAX) return NVBUS_ERR_ARG;
     if (is_write) {
         if (data_len > 0 && !data) return NVBUS_ERR_ARG;
+        if (nvbus_write_blocked(dev_addr7, reg_len, data_len)) return NVBUS_ERR_BLOCKED;
     } else {
         if (data_len <= 0 || !data) return NVBUS_ERR_ARG;
     }
@@ -579,6 +587,7 @@ static int32_t nvbus_i2c_transfer(int32_t gpu_index, int32_t dev_addr7, int32_t 
     if (data_len < 0 || data_len > NVBUS_DATA_MAX) return NVBUS_ERR_ARG;
     if (is_write) {
         if (data_len > 0 && !data) return NVBUS_ERR_ARG;
+        if (nvbus_write_blocked(dev_addr7, reg_len, data_len)) return NVBUS_ERR_BLOCKED;
     } else {
         if (data_len <= 0 || !data) return NVBUS_ERR_ARG;
     }

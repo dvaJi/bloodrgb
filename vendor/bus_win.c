@@ -54,6 +54,7 @@
 #define BUS_ERR_LOAD (-3)
 #define BUS_ERR_IOCTL (-4)
 #define BUS_ERR_BUSY (-5)
+#define BUS_ERR_BLOCKED (-6)
 
 #define BUS_KIND_NONE 0
 #define BUS_KIND_PIIX4 1
@@ -465,6 +466,24 @@ static void bus_ensure_ready_locked(void) {
 
 // ---------------------------------------------------------------- SMBus core
 
+// Addresses no light uses and where a write can do lasting harm. Reads are always fine.
+//   0x00-0x07, 0x78-0x7F  reserved by the bus (0x00 reaches every device at once)
+//   0x30-0x35             memory write-protect commands
+//   0x36-0x37             memory page select: byte writes only
+//   0x48-0x4D             DDR5 power controllers (0x4E/0x4F stay open: ASUS lighting)
+//   0x50-0x57             the memory's own data, which the PC needs to start. An empty
+//                         "is anything there" write stays allowed: it carries no data.
+// Do not loosen this to make a plugin work; hardware_tests.blood pins every address.
+int32_t bus_write_blocked(int32_t addr, int32_t protocol) {
+    if (addr < 0x08 || addr > 0x77) return 1;
+    if (addr >= 0x30 && addr <= 0x35) return 1;
+    if (addr == 0x36 || addr == 0x37)
+        return protocol != BUS_PROTO_QUICK && protocol != BUS_PROTO_BYTE && protocol != BUS_PROTO_BYTE_DATA;
+    if (addr >= 0x48 && addr <= 0x4D) return 1;
+    if (addr >= 0x50 && addr <= 0x57) return protocol != BUS_PROTO_QUICK;
+    return 0;
+}
+
 // Sends one ioctl_smbus_xfer. `blob` is the 40-byte packed in[4..8] area.
 static int32_t bus_xfer_raw_locked(int32_t addr, int32_t rw, int32_t cmd,
                                    int32_t protocol, const uint8_t *blob,
@@ -473,6 +492,7 @@ static int32_t bus_xfer_raw_locked(int32_t addr, int32_t rw, int32_t cmd,
     if (addr < 0 || addr > 0x7F) return BUS_ERR_BAD_ARG;
     if (rw != BUS_SMBUS_READ && rw != BUS_SMBUS_WRITE) return BUS_ERR_BAD_ARG;
     if (protocol < 0 || protocol > 8) return BUS_ERR_BAD_ARG;
+    if (rw == BUS_SMBUS_WRITE && bus_write_blocked(addr, protocol)) return BUS_ERR_BLOCKED;
     uint64_t cells[9];
     memset(cells, 0, sizeof cells);
     cells[0] = (uint64_t)(uint32_t)addr;
@@ -694,6 +714,7 @@ int32_t bus_read_byte(int32_t addr, int32_t reg, uint8_t *out, size_t len) {
 
 // Legacy write used by bus.blood's `bus_write_byte`: 0 on success, negative error.
 int32_t bus_write_byte(int32_t addr, int32_t reg, uint8_t val) {
+    if (bus_write_blocked(addr, BUS_PROTO_BYTE_DATA)) return BUS_ERR_BLOCKED;
     bus_lock();
     bus_ensure_ready_locked();
     if (!g_available) {
@@ -724,6 +745,7 @@ int32_t bus_read_byte_val(int32_t addr, int32_t reg) {
 }
 
 int32_t bus_write_byte_val(int32_t addr, int32_t reg, int32_t val) {
+    if (bus_write_blocked(addr, BUS_PROTO_BYTE_DATA)) return BUS_ERR_BLOCKED;
     bus_lock();
     bus_ensure_ready_locked();
     if (!g_available) {
@@ -754,6 +776,7 @@ int32_t bus_read_word_val(int32_t addr, int32_t reg) {
 }
 
 int32_t bus_write_word_val(int32_t addr, int32_t reg, int32_t val) {
+    if (bus_write_blocked(addr, BUS_PROTO_WORD_DATA)) return BUS_ERR_BLOCKED;
     bus_lock();
     bus_ensure_ready_locked();
     if (!g_available) {
@@ -769,6 +792,7 @@ int32_t bus_write_word_val(int32_t addr, int32_t reg, int32_t val) {
 }
 
 int32_t bus_quick_write(int32_t addr) {
+    if (bus_write_blocked(addr, BUS_PROTO_QUICK)) return BUS_ERR_BLOCKED;
     bus_lock();
     bus_ensure_ready_locked();
     if (!g_available) {
@@ -823,6 +847,7 @@ int32_t bus_block_read(int32_t addr, int32_t reg, uint8_t *out, size_t cap) {
 
 int32_t bus_block_write(int32_t addr, int32_t reg, const uint8_t *data,
                         size_t len) {
+    if (bus_write_blocked(addr, BUS_PROTO_BLOCK_DATA)) return BUS_ERR_BLOCKED;
     if (!data || len < 1 || len > BUS_MAX_BLOCK) return BUS_ERR_BAD_ARG;
     bus_lock();
     bus_ensure_ready_locked();
@@ -864,6 +889,7 @@ int32_t bus_block_read_noreg(int32_t addr, int32_t len, uint8_t *out,
 }
 
 int32_t bus_block_write_noreg(int32_t addr, const uint8_t *data, size_t len) {
+    if (bus_write_blocked(addr, BUS_PROTO_I2C_BLOCK_DATA)) return BUS_ERR_BLOCKED;
     if (!data || len < 1 || len > BUS_MAX_BLOCK) return BUS_ERR_BAD_ARG;
     bus_lock();
     bus_ensure_ready_locked();
