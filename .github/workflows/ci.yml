@@ -1,0 +1,83 @@
+name: CI
+
+# Checks, tests and packages bloodrgb on Windows. No secrets and no write access.
+# release.yml calls this workflow too, so a release is exactly what CI tested.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md"]
+  pull_request:
+    paths-ignore: ["**/*.md"]
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      version:
+        description: Version of the package
+        value: ${{ jobs.windows.outputs.version }}
+      sha256:
+        description: SHA-256 of the zip in the "package" artifact
+        value: ${{ jobs.windows.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # A newer push replaces a running check, but never a running release.
+  cancel-in-progress: ${{ github.workflow == 'CI' }}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Versions agree
+        run: .github/scripts/version.ps1
+
+      - name: No personal folders in the source
+        run: |
+          git grep -nIiE '[a-z]:[\\/]+users[\\/]+[a-z0-9._-]+[\\/]' -- . ':!vendor/quickjs' ':!*_tests.blood' ':!testdata' ':!.github/workflows/ci.yml'
+          if ($LASTEXITCODE -eq 0) { throw 'These lines name a personal folder.' }
+          if ($LASTEXITCODE -ne 1) { throw "git grep failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Install Blood
+        run: .github/scripts/install-toolchain.ps1
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build and pack
+        id: package
+        run: .github/scripts/package.ps1 -Out "$env:RUNNER_TEMP/package"
+
+      - name: Try the package
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+        run: .github/scripts/verify-package.ps1 -Dir "$env:RUNNER_TEMP/package" -Version $env:VERSION -Sha256 $env:SHA256 -Run
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+          if-no-files-found: error
+          retention-days: 14

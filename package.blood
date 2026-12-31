@@ -1,5 +1,6 @@
 Package {
     name: "bloodrgb"
+    version: "0.1.0"
     entry: "bloodrgb.main"
     windows: Windows { icon: "assets/bloodrgb.ico", product: "bloodrgb", description: "bloodrgb" }
     deps: [
