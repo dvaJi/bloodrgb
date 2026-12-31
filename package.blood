@@ -1,6 +1,7 @@
 Package {
     name: "bloodrgb"
     entry: "bloodrgb.main"
+    windows: Windows { icon: "assets/bloodrgb.ico", product: "bloodrgb", description: "bloodrgb" }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
@@ -14,7 +15,7 @@ Package {
         Grant { via: ["mcp.http", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["rjs_*", "hid_*", "nat_*", "serial_*", "sys_*", "bus_*", "macro_*", "capture_*", "prov_*", "osev_*", "rusb_*", "tray_*", "htmlfx_*", "splash_*", "wdl_*", "mdns_*", "nvbus_*"]
+        symbols: ["rjs_*", "hid_*", "nat_*", "serial_*", "sys_*", "bus_*", "macro_*", "capture_*", "prov_*", "osev_*", "rusb_*", "tray_*", "htmlfx_*", "splash_*", "wdl_*", "mdns_*", "nvbus_*", "font_*"]
         windows: Link {
             c_sources: [
                 "vendor/quickjs/quickjs.c",
@@ -37,7 +38,8 @@ Package {
                 "vendor/splash_win.c",
                 "vendor/winrt_lights_win.c",
                 "vendor/mdns_win.c"
-                , "vendor/nvbus_win.c"
+                , "vendor/nvbus_win.c",
+                "vendor/fonts_win.c"
             ]
             include_dirs: ["vendor", "vendor/quickjs"]
             c_flags: ["-D_GNU_SOURCE", "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0601", "-DQUICKJS_NG_BUILD"]

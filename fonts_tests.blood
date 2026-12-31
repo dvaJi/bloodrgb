@@ -1,0 +1,21 @@
+namespace bloodrgb
+
+test "embedded fonts are written once and repaired when damaged" {
+    provide { std.sys.SystemFs, Fonts } {
+        let base = std.path.resolve("testdata") ?? ""
+        let dir = std.test.TempDir.new_in(base, "fonts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.join(dir, "made")?
+        for i in 0..FONT_FILES.len() {
+            let path = font_file(root, i) ?? ""
+            assert path.ends_with(FONT_FILES[i])
+            assert (std.sys.Fs.exists(path) ?? false)
+        }
+        let first = font_file(root, 4u64) ?? ""
+        std.sys.write_text(first, "broken")?
+        assert font_file(root, 4u64) == .Some(first.clone())
+        // A repaired file is a font again, not the text above.
+        assert (std.sys.Fs.read_text(first) ?? "binary") != "broken"
+        assert font_file(root, FONT_FILES.len()) is .None
+    }
+}
