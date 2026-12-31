@@ -20,6 +20,16 @@ pub struct Settings {
     layout: Layout = Layout { global_w: 64, global_h: 32, entries: [] },
     params: Vec<ParamOverride> = [],
     onboarding_done: bool = false,
+    /// Plugin folders of the window (empty = `default_plugin_dirs`).
+    plugin_dirs: Vec<str> = [],
+    /// Name of the plugin selected last, and whether it was playing; a start with
+    /// Windows picks up from here.
+    plugin: str = "",
+    playing: bool = false,
+    /// Closing the window keeps bloodrgb running in the tray.
+    close_to_tray: bool = true,
+    /// The "still running in the tray" hint was shown once.
+    tray_hint_done: bool = false,
 }
 
 /// The per-user config directory: %LOCALAPPDATA%/bloodrgb, or ./bloodrgb when

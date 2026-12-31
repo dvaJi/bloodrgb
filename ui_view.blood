@@ -1638,6 +1638,10 @@ fn ui_set_item(mut v: ui.View<UiMsg>, key: str, label: str, on: bool, move msg: 
 }
 
 fn ui_draw_set_general(s: UiState, mut v: ui.View<UiMsg>) {
+    ui_setting(mut v, "autostart", "start with Windows", "opens in the tray and resumes your lighting", s.autostart, .ToggleAutostart)
+    ui_setting(mut v, "close_tray", "keep running when closed", if s.tray {
+        "the close button hides the window; exit from the tray icon"
+    } else { "no tray icon is available, so closing quits" }, s.settings.close_to_tray, .ToggleCloseToTray)
     ui_fact(mut v, "effect", "effect", "${ui_effect_label(s)} (${ui_effect_spec(s)})")
     ui_fact(mut v, "brightness", "brightness", "${clamp_brightness(s.brightness)}%")
     ui_fact(mut v, "canvas", "canvas", "${s.settings.layout.global_w} x ${s.settings.layout.global_h}, ${s.settings.layout.entries.len()} placed")
@@ -1645,6 +1649,20 @@ fn ui_draw_set_general(s: UiState, mut v: ui.View<UiMsg>) {
     ui_fact(mut v, "target", "lighting", ui_target_line(s))
     ui_fact(mut v, "status", "last frame", s.status)
     ui_fact(mut v, "counts", "frames sent", "${s.frames} (${s.writes} writes)")
+}
+
+/// One on/off setting: name and explanation on the left, the switch on the right.
+fn ui_setting(mut v: ui.View<UiMsg>, key: str, label: str, about: str, on: bool, move msg: UiMsg) {
+    let p = ui_pal()
+    v.row(key, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 4.0 }) { mut v =>
+            let ink = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.text)
+            v.text("name", label, ink)
+            ui_note(mut v, "about", about)
+        }
+        v.space()
+        ui_switch(mut v, "switch", label, on, move msg)
+    }
 }
 
 /// Parameter overrides: one row each with Edit and Remove, then the add form.
@@ -1679,7 +1697,7 @@ fn ui_draw_set_params(s: UiState, mut v: ui.View<UiMsg>) {
 
 fn ui_draw_set_folders(s: UiState, mut v: ui.View<UiMsg>) {
     let p = ui_pal()
-    ui_note(mut v, "dirs_about", "folders searched for plugins. change them by starting with: bloodrgb ui --dir FOLDER")
+    ui_note(mut v, "dirs_about", "folders searched for plugins. to use another one, start once with: bloodrgb ui --dir FOLDER")
     for i in 0..s.plugin_dirs.len() {
         let ink = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.text)
         v.text("dir${i}", s.plugin_dirs[i], ink)

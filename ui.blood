@@ -182,6 +182,12 @@ pub enum UiMsg {
     OpenLayoutFor(u64)
     OpenSettings(UiSettingsTab)
     CloseSettings
+    /// The window's close button: hides to the tray, or quits.
+    CloseWindow
+    ShowWindow
+    ToggleCloseToTray
+    /// Start with Windows; `ui_on` does the registry part.
+    ToggleAutostart
 }
 
 /// Snapshot the window draws plus the selection and render counters.
@@ -255,6 +261,12 @@ pub struct UiState {
     pub macros: MacroBindings = MacroBindings {}
     /// Sensor snapshot for the Monitoring page (`.None` until it is first opened).
     pub sensors: Option<SysReport> = .None
+    /// The window is hidden and bloodrgb runs in the tray.
+    pub hidden: bool = false
+    /// The tray icon exists, so hiding the window is safe.
+    pub tray: bool = false
+    /// Windows starts bloodrgb at sign-in.
+    pub autostart: bool = false
 }
 
 /// Clamps a brightness percentage to `0..=100`.
@@ -478,6 +490,12 @@ pub fn ui_effect_choice_for_spec(spec: str) -> u64 {
     UI_EFFECT_RAINBOW
 }
 
+/// Index of the plugin called `name`, 0 when there is none.
+pub fn ui_plugin_index(plugins: Vec<PluginEntry>, name: str) -> u64 {
+    for i in 0..plugins.len() { if plugins[i].info.name == name { return i } }
+    0u64
+}
+
 /// The chosen plugin's display name, or "(none)" when no plugin is loaded.
 pub fn ui_plugin_name(s: UiState) -> str {
     if s.plugins.len() == 0 { return "(none)" }
@@ -535,6 +553,7 @@ pub fn ui_persist_on(msg: UiMsg) -> bool {
         .RemoveParam(_) => true,
         .AddParamFromFields => true,
         .FinishOnboarding => true,
+        .ToggleCloseToTray => true,
         .EffectNext | .EffectPrev | .HexField { .. } => true,
         .SetColor { commit, .. } => commit,
         _ => false,
@@ -1043,6 +1062,8 @@ pub fn ui_layout_edit_on(msg: UiMsg) -> bool {
 pub fn ui_persist_settings_at(mut s: UiState, path: str) needs { std.sys.Fs } {
     s.settings.effect = ui_effect_spec(s)
     s.settings.brightness = clamp_brightness(s.brightness)
+    s.settings.playing = s.running
+    if s.plugins.len() > 0u64 { s.settings.plugin = ui_plugin_name(s) }
     save_settings_at(path, s.settings)
 }
 
@@ -1261,6 +1282,13 @@ pub fn ui_apply(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> bo
         }
         .RenderFrame => true,
         .Quit => { cmds.quit(); false },
+        .CloseWindow => {
+            if s.tray && s.settings.close_to_tray { s.hidden = true } else { cmds.quit() }
+            false
+        },
+        .ShowWindow => { s.hidden = false; false },
+        .ToggleCloseToTray => { s.settings.close_to_tray = !s.settings.close_to_tray; false },
+        .ToggleAutostart => false,
         .ShowPage(p) => { s.page = p; false },
         .LayoutSelect(i) => { s.layout_sel = ui_clamp_choice(i, s.settings.layout.entries.len()); false },
         .LayoutSelectPlugin => { let _ = ui_layout_ensure_plugin_entry(mut s); false },
@@ -1833,23 +1861,66 @@ priv fn ui_icon_font() -> str needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Fs.exists(fluent) ?? false { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }
 }
 
-/// Opens the bloodrgb window and runs it until it closes.
-///
-/// Restores effect, brightness, layout and parameters from settings.json, loads
-/// presets, playlist, macros and LCD profiles, and records the plugin directories
-/// for Refresh/Start rescans. Every message goes through `ui_dispatch`, which saves
-/// changes. Sensors are read when the Monitoring page opens or is refreshed.
-/// Returns `0` on a clean exit, `2` when the window could not be opened.
-pub fn ui_main(plugin_dirs: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, std.sys.Clock, ui.WindowHost, Tray, Splash, Bus, NvBus, Sys, Providers, Fonts } {
+/// Handles one window message with all its side effects: state, saved settings,
+/// devices, sensors, frames, the tray hint and the sign-in entry.
+priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, std.sys.Clock, Bus, NvBus, Sys, Providers, Tray, Desktop } {
+    if msg is .ToggleAutostart {
+        let _ = autostart_set(AUTOSTART_KEY, !s.autostart)
+        s.autostart = autostart_enabled(AUTOSTART_KEY)
+        return
+    }
+    let refresh_click = ui_refresh_on(msg, false)
+    let toggle = msg is .ToggleRun
+    let sense = ui_sense_on(msg)
+    let was_hidden = s.hidden
+    let render = ui_dispatch(mut s, move msg, mut cmds, ui_settings_path())
+    if refresh_click || (toggle && s.running) { ui_refresh(mut s) }
+    if sense { s.sensors = .Some(ui_read_sensors()) }
+    if render {
+        if s.running { ui_live_frame(mut s) } else { ui_render_one(mut s) }
+    }
+    if !s.running { ui_live_close(mut s) }
+    if s.hidden && !was_hidden && !s.settings.tray_hint_done {
+        let _ = tray_hint("bloodrgb is still running", "Click the tray icon to open it again, or right-click it to exit.")
+        s.settings.tray_hint_done = true
+        ui_persist_settings_at(mut s, ui_settings_path())
+    }
+}
+
+/// Runs the window until it quits: 0 after a normal exit (or when another bloodrgb is
+/// already running, which is brought to the front), 2 when it could not be opened.
+/// `plugin_dirs` are remembered; empty uses the remembered or default folders.
+/// `background` starts in the tray and resumes the lighting that was playing.
+pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, std.sys.Clock, ui.WindowHost, Tray, Splash, Bus, NvBus, Sys, Providers, Fonts, Desktop } {
+    if !app_claim(!background) { return 0u8 }
+    autostart_repair(AUTOSTART_KEY)
+    let settings = load_settings_at(ui_settings_path())
+    if plugin_dirs.len() > 0u64 {
+        let full: Vec<str> = []
+        for d in plugin_dirs { full.push(app_full_path(d)) }
+        settings.plugin_dirs = full
+        save_settings_at(ui_settings_path(), settings)
+    }
+    let dirs: Vec<str> = if settings.plugin_dirs.len() > 0u64 {
+        settings.plugin_dirs.clone()
+    } else {
+        default_plugin_dirs(app_exe_dir(), config_dir())
+    }
+    if !background && splash_enabled() {
+        let _ = splash_show(1200i32)
+    }
     let devices = list_devices()
     let entries: Vec<PluginEntry> = []
-    load_plugins_from(plugin_dirs, mut entries)
-    let settings = load_settings_at(ui_settings_path())
+    load_plugins_from(dirs, mut entries)
+    let tray_ok = tray_start()
+    let resume = background && settings.playing
     let state = UiState {
         devices,
+        plugin_choice: ui_plugin_index(entries, settings.plugin),
         plugins: entries,
-        plugin_dirs: plugin_dirs.clone(),
+        plugin_dirs: dirs,
         effect_choice: ui_effect_choice_for_spec(settings.effect),
         custom_effect: ui_custom_effect_for_spec(settings.effect),
         brightness: clamp_brightness(settings.brightness),
@@ -1859,11 +1930,10 @@ pub fn ui_main(plugin_dirs: Vec<str>) -> u8
         macros: load_bindings_at(bindings_path()),
         welcome: !settings.onboarding_done,
         settings,
+        tray: tray_ok,
+        hidden: background && tray_ok,
+        autostart: autostart_enabled(AUTOSTART_KEY),
     }
-    if splash_enabled() {
-        let _ = splash_show(1200i32)
-    }
-    let tray_ok = tray_start()
     let runner = ui.app.Runner.open<ui.app.Main, UiMsg>()
     defer runner.close()
     let fonts = ui.app.FontSet.new()
@@ -1878,32 +1948,36 @@ pub fn ui_main(plugin_dirs: Vec<str>) -> u8
     let open = true
     while open {
         open = runner.next(mut state,
-            |_s: UiState, mut sh: ui.app.Shell<ui.app.Main, UiMsg>| {
+            |s: UiState, mut sh: ui.app.Shell<ui.app.Main, UiMsg>| {
                 sh.window_with(ui.app.MAIN, "bloodrgb", ui.app.WindowSpec {
                     kind: .Standard {
                         initial_size: ui.Size { w: UI_WINDOW_W, h: UI_WINDOW_H },
                         min: .Some(ui.Size { w: UI_WINDOW_MIN_W, h: UI_WINDOW_MIN_H }),
+                        visible: !s.hidden,
                     },
                     capacity: 1024u64,
                 })
+                sh.on_close(.CloseWindow)
             },
             |_id: ui.app.Main, s: UiState, mut v: ui.View<UiMsg>| { ui_draw(s, mut v) },
-            |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| {
-                let refresh_click = ui_refresh_on(msg, false)
-                let toggle = msg is .ToggleRun
-                let sense = ui_sense_on(msg)
-                let render = ui_dispatch(mut s, move msg, mut cmds, ui_settings_path())
-                if refresh_click || (toggle && s.running) { ui_refresh(mut s) }
-                if sense { s.sensors = .Some(ui_read_sensors()) }
-                if render {
-                    if s.running { ui_live_frame(mut s) } else { ui_render_one(mut s) }
-                }
-                if !s.running { ui_live_close(mut s) }
-                if tray_poll_event() == TRAY_EVENT_EXIT { cmds.quit() }
-            })
+            |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
         if !opened {
             if !runner.is_open(ui.app.MAIN) { break }
             opened = true
+            if resume {
+                let _ = runner.send(mut state, ui.app.MAIN, .ToggleRun,
+                    |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
+            }
+        }
+        // A tray event wakes this thread, so it is seen here at once.
+        let ev = tray_poll_event()
+        if ev == TRAY_EVENT_EXIT { break }
+        if ev == TRAY_EVENT_SHOW {
+            let front = !state.hidden
+            let _ = runner.send(mut state, ui.app.MAIN, .ShowWindow,
+                |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
+            // Already visible, but maybe minimized or behind other windows.
+            if front { let _ = ui.WindowHost.set_visible(runner.window_handle(ui.app.MAIN), 1u64) }
         }
     }
     ui_live_close(mut state)

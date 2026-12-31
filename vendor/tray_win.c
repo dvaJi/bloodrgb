@@ -16,15 +16,31 @@ static HANDLE g_thread = NULL;
 static DWORD g_thread_id = 0;
 static HWND g_hwnd = NULL;
 static HICON g_icon = NULL;
-static HWND g_ready_event = NULL; // unused placeholder
+static DWORD g_owner = 0;            // thread whose message loop an event wakes
+static UINT g_msg_taskbar = 0;       // the taskbar was (re)created: add the icon again
+static UINT g_msg_show = 0;          // a second bloodrgb was started (app_win.c)
+static wchar_t g_tip[128] = L"bloodrgb";
 static volatile LONG g_ready = 0; // 1 running, 2 failed
 static volatile LONG g_event = 0; // 0 none, 1 show, 2 exit
 
 static void tray_push(int code) {
     InterlockedExchange(&g_event, (LONG)code);
+    if (g_owner) PostThreadMessageW(g_owner, WM_NULL, 0, 0);
 }
 
+static void tray_fill_nid(NOTIFYICONDATAW *nid, HWND hwnd, const wchar_t *tip);
+
 static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == g_msg_taskbar && g_msg_taskbar) {
+        NOTIFYICONDATAW nid;
+        tray_fill_nid(&nid, hwnd, g_tip);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        return 0;
+    }
+    if (msg == g_msg_show && g_msg_show) {
+        tray_push(1);
+        return 0;
+    }
     if (msg == TRAY_MSG) {
         UINT ev = (UINT)(lparam & 0xFFFF);
         if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
@@ -32,7 +48,8 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             GetCursorPos(&pt);
             HMENU menu = CreatePopupMenu();
             if (menu) {
-                AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, L"Show");
+                AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, L"Show bloodrgb");
+                SetMenuDefaultItem(menu, TRAY_CMD_SHOW, FALSE);
                 AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(menu, MF_STRING, TRAY_CMD_EXIT, L"Exit");
                 SetForegroundWindow(hwnd);
@@ -95,6 +112,8 @@ static DWORD WINAPI tray_thread(LPVOID param) {
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = TRAY_CLASS;
     RegisterClassExW(&wc);
+    g_msg_taskbar = RegisterWindowMessageW(L"TaskbarCreated");
+    g_msg_show = RegisterWindowMessageW(L"bloodrgb.show");
 
     g_hwnd = CreateWindowExW(0, TRAY_CLASS, L"bloodrgb", WS_OVERLAPPED, 0, 0, 0, 0,
                              NULL, NULL, wc.hInstance, NULL);
@@ -108,7 +127,8 @@ static DWORD WINAPI tray_thread(LPVOID param) {
     g_icon = own ? own : LoadIconA(NULL, IDI_APPLICATION);
     NOTIFYICONDATAW nid;
     tray_fill_nid(&nid, g_hwnd, L"bloodrgb");
-    if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
+    // At sign-in bloodrgb can be ahead of the taskbar; then TaskbarCreated adds the icon.
+    if (!Shell_NotifyIconW(NIM_ADD, &nid) && FindWindowW(L"Shell_TrayWnd", NULL)) {
         DestroyWindow(g_hwnd);
         g_hwnd = NULL;
         if (own) DestroyIcon(own);
@@ -137,6 +157,7 @@ int32_t tray_start(void) {
     if (InterlockedCompareExchange(&g_ready, 1, 1) == 1) return 1;
     InterlockedExchange(&g_ready, 0);
     InterlockedExchange(&g_event, 0);
+    g_owner = GetCurrentThreadId();
     g_thread = CreateThread(NULL, 0, tray_thread, NULL, 0, &g_thread_id);
     if (!g_thread) return 0;
     for (int i = 0; i < 100; i++) {
@@ -171,7 +192,22 @@ int32_t tray_set_tip(const char *tip) {
     nid.hWnd = g_hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_TIP;
+    tray_copy_w(g_tip, wtip, 128);
     tray_copy_w(nid.szTip, wtip, 128);
+    return Shell_NotifyIconW(NIM_MODIFY, &nid) ? 1 : 0;
+}
+
+int32_t tray_hint(const char *title, const char *text) {
+    if (!g_hwnd || InterlockedCompareExchange(&g_ready, 0, 0) != 1) return 0;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof nid);
+    nid.cbSize = sizeof nid;
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    if (title) MultiByteToWideChar(CP_UTF8, 0, title, -1, nid.szInfoTitle, 64);
+    if (text) MultiByteToWideChar(CP_UTF8, 0, text, -1, nid.szInfo, 256);
     return Shell_NotifyIconW(NIM_MODIFY, &nid) ? 1 : 0;
 }
 

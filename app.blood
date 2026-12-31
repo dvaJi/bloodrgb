@@ -1,0 +1,83 @@
+/// bloodrgb as a Windows desktop program (`Desktop` service): console output for CLI
+/// commands, starting with Windows, one running window, and the default plugin folders.
+namespace bloodrgb
+
+extern service Desktop {
+    fn console(attach: i32) -> i32 = "app_console"
+    fn exe_dir(mut out: [u8]) -> i32 = "app_exe_dir"
+    fn full_path(path: std.ffi.CStr, mut out: [u8]) -> i32 = "app_full_path"
+    fn autostart_get(base: std.ffi.CStr) -> i32 = "app_autostart_get"
+    fn autostart_set(base: std.ffi.CStr, on: i32) -> i32 = "app_autostart_set"
+    fn autostart_repair(base: std.ffi.CStr) -> i32 = "app_autostart_repair"
+    fn claim(show: i32) -> i32 = "app_claim"
+    fn error(text: std.ffi.CStr) = "app_error"
+}
+
+/// The per-user registry key whose `Run` subkey lists what starts at sign-in.
+pub const AUTOSTART_KEY: str = r"Software\Microsoft\Windows\CurrentVersion"
+
+/// Sends output to the console the program was started from (`attach`), or drops it.
+/// Redirected output is never touched.
+pub fn app_console(attach: bool) needs { Desktop } {
+    let _ = Desktop.console(if attach { 1 } else { 0 })
+}
+
+/// The folder the program is in, "" when unknown.
+pub fn app_exe_dir() -> str needs { Desktop } {
+    let buf = Vec.filled<u8>(12288u64, 0u8)
+    let n = Desktop.exe_dir(mut buf)
+    app_text(buf, n)
+}
+
+/// `path` made absolute against the current folder; unchanged when that fails.
+pub fn app_full_path(path: str) -> str needs { Desktop } {
+    let buf = Vec.filled<u8>(12288u64, 0u8)
+    let n: i32 = -1
+    provide { std.mem.Arena } {
+        n = Desktop.full_path(std.ffi.CStr.from_str(path) ?? c"", mut buf)
+    }
+    let full = app_text(buf, n)
+    if full.is_empty() { path.clone() } else { full }
+}
+
+priv fn app_text(buf: Vec<u8>, n: i32) -> str {
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) ?? ""
+}
+
+/// Whether Windows starts bloodrgb at sign-in (`key` is `AUTOSTART_KEY` outside tests).
+pub fn autostart_enabled(key: str) -> bool needs { Desktop } {
+    provide { std.mem.Arena } { Desktop.autostart_get(std.ffi.CStr.from_str(key) ?? c"") == 1 }
+}
+
+/// Turns starting at sign-in on or off; false when it could not be stored.
+pub fn autostart_set(key: str, on: bool) -> bool needs { Desktop } {
+    provide { std.mem.Arena } {
+        Desktop.autostart_set(std.ffi.CStr.from_str(key) ?? c"", if on { 1 } else { 0 }) == 1
+    }
+}
+
+/// Points the sign-in entry at this program when the one it names no longer exists.
+pub fn autostart_repair(key: str) needs { Desktop } {
+    provide { std.mem.Arena } { let _ = Desktop.autostart_repair(std.ffi.CStr.from_str(key) ?? c"") }
+}
+
+/// True when no other bloodrgb window is running for this user; otherwise, with `show`,
+/// brings that one to the front.
+pub fn app_claim(show: bool) -> bool needs { Desktop } {
+    Desktop.claim(if show { 1 } else { 0 }) == 1
+}
+
+/// Shows an error box; for failures of the window itself, which has no console.
+pub fn app_error(text: str) needs { Desktop } {
+    provide { std.mem.Arena } { Desktop.error(std.ffi.CStr.from_str(text) ?? c"") }
+}
+
+/// Plugin folders when none are given or saved: "plugins" next to the program and in
+/// the settings folder. Never the current folder, which at sign-in is a system one.
+pub fn default_plugin_dirs(exe_dir: str, config: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !exe_dir.is_empty() { out.push(std.path.join(exe_dir, "plugins")) }
+    out.push(std.path.join(config, "plugins"))
+    out
+}
