@@ -1,0 +1,1696 @@
+/// The bloodrgb window's drawing (`ui_draw`): SignalRGB's layout (collapsible
+/// sidebar, one page at a time, a player bar along the bottom, a Settings dialog
+/// over everything) in the look of blood-lang.org: near-black, OpenMono, square
+/// edges, underlined tabs, hatched bars and rough red ink stamps. Pure: reads `UiState`, sends `UiMsg`.
+///
+/// Node paths used by the tests start at "shell": "side/nav_<page>",
+/// "main/<page>/..." and "main/player/..."; dialogs are "settings" and "welcome".
+namespace bloodrgb
+
+pub const UI_WINDOW_W: f32 = 1280.0
+pub const UI_WINDOW_H: f32 = 820.0
+pub const UI_WINDOW_MIN_W: f32 = 1000.0
+pub const UI_WINDOW_MIN_H: f32 = 640.0
+
+/// Face slot `ui_main` registers the icon font in.
+pub const UI_FACE_ICON: u8 = 16u8
+/// Face slots of the condensed heading font (basic Latin only) and the wordmark font.
+pub const UI_FACE_COND: u8 = 17u8
+pub const UI_FACE_WORD: u8 = 18u8
+/// Face slots of OpenMono in its three weights.
+pub const UI_FACE_TEXT: u8 = 19u8
+pub const UI_FACE_MEDIUM: u8 = 20u8
+pub const UI_FACE_BOLD: u8 = 21u8
+
+/// Width of one OpenMono character over the font size.
+const UI_CH: f32 = 0.6
+
+const UI_SIDE_W: f32 = 196.0
+const UI_SIDE_W_SMALL: f32 = 60.0
+const UI_PLAYER_H: f32 = 76.0
+const UI_PAD: f32 = 26.0
+const UI_PANEL_W: f32 = 296.0
+const UI_CARD_GAP: f32 = 16.0
+
+/// Most plugin cards drawn at once; the search box narrows longer lists.
+pub const UI_PLUGIN_CARDS_MAX: u64 = 48u64
+
+// Segoe Fluent Icons / Segoe MDL2 Assets code points.
+const UI_ICON_LIBRARY: u32 = 0xF0E2u32
+const UI_ICON_LIGHT: u32 = 0xEA80u32
+const UI_ICON_KEYBOARD: u32 = 0xE765u32
+const UI_ICON_MACRO: u32 = 0xE945u32
+const UI_ICON_PULSE: u32 = 0xE9D9u32
+const UI_ICON_SCREEN: u32 = 0xE7F4u32
+const UI_ICON_SETTINGS: u32 = 0xE713u32
+const UI_ICON_MENU: u32 = 0xE700u32
+const UI_ICON_PLAY: u32 = 0xE768u32
+const UI_ICON_PAUSE: u32 = 0xE769u32
+const UI_ICON_PREV: u32 = 0xE892u32
+const UI_ICON_NEXT: u32 = 0xE893u32
+const UI_ICON_RESTART: u32 = 0xE777u32
+const UI_ICON_REFRESH: u32 = 0xE72Cu32
+const UI_ICON_SAVE: u32 = 0xE74Eu32
+const UI_ICON_DELETE: u32 = 0xE74Du32
+const UI_ICON_EDIT: u32 = 0xE70Fu32
+const UI_ICON_CLOSE: u32 = 0xE711u32
+const UI_ICON_SUN: u32 = 0xE706u32
+const UI_ICON_FRAME: u32 = 0xE722u32
+const UI_ICON_MOUSE: u32 = 0xE962u32
+const UI_ICON_HEADSET: u32 = 0xE7F6u32
+const UI_ICON_CHIP: u32 = 0xE950u32
+const UI_ICON_USB: u32 = 0xE88Eu32
+
+/// The window's colors.
+@derive(Copy)
+struct UiPal {
+    bg: ui.Color,
+    line: ui.Color,
+    edge: ui.Color,
+    text: ui.Color,
+    soft: ui.Color,
+    muted: ui.Color,
+    card: ui.Color,
+    field: ui.Color,
+    hover: ui.Color,
+    hatch: ui.Color,
+    red: ui.Color,
+    ink: ui.Color,
+    sand: ui.Color,
+}
+
+fn ui_c(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+
+fn ui_pal() -> UiPal {
+    UiPal {
+        bg: ui_c(10u8, 10u8, 10u8),
+        line: ui_c(38u8, 38u8, 38u8),
+        edge: ui_c(112u8, 112u8, 112u8),
+        text: ui_c(242u8, 242u8, 242u8),
+        soft: ui_c(190u8, 190u8, 190u8),
+        muted: ui_c(138u8, 138u8, 138u8),
+        card: ui_c(20u8, 19u8, 17u8),
+        field: ui_c(28u8, 27u8, 25u8),
+        hover: ui_c(38u8, 36u8, 34u8),
+        hatch: ui_c(58u8, 58u8, 58u8),
+        red: ui_c(220u8, 31u8, 58u8),
+        ink: ui_c(244u8, 71u8, 95u8),
+        sand: ui_c(217u8, 190u8, 130u8),
+    }
+}
+
+// ---------------------------------------------------------------- small parts
+
+fn ui_ink(mut v: ui.View<UiMsg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+/// `text` cut to at most `max` characters, ending in "…" when shortened.
+pub fn ui_fit(text: str, max: u64) -> str {
+    let i: u64 = 0
+    let chars: u64 = 0
+    let cut: u64 = 0
+    while i < text.len() {
+        if text.is_char_boundary(i) {
+            if chars + 1u64 == max { cut = i }
+            chars += 1u64
+        }
+        i += 1u64
+    }
+    if chars <= max { return text.clone() }
+    "${text[0u64..cut].trim_end()}…"
+}
+
+/// Padding that centers one line of `size` pt text in a button `h` high; buttons
+/// draw their label at the top of the padded box.
+fn ui_mid_pad(x: f32, h: f32, size: f32) -> ui.Insets {
+    ui.Insets.xy(x, std.f32.max(std.f32.round((h - size * 1.25) * 0.5), 0.0))
+}
+
+/// Width of `chars` characters of OpenMono at `size` pt.
+fn ui_mono_w(chars: u64, size: f32) -> f32 { std.f32.ceil(chars.to_f32() * size * UI_CH) }
+
+/// Characters in `text`.
+fn ui_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.is_char_boundary(i) { n += 1u64 }
+    }
+    n
+}
+
+/// `text` cut to one line of OpenMono at `size` pt in `w` points, with a little to spare.
+fn ui_fit_w(text: str, w: f32, size: f32) -> str {
+    let room = std.num.max(std.f32.floor(std.f32.max(w - 4.0, 0.0) / (size * UI_CH)).to_u64(), 4u64)
+    // OpenMono draws "…" two characters wide.
+    if ui_chars(text) <= room { text.clone() } else { ui_fit(text, room - 1u64) }
+}
+
+/// Depth of each nick along a stamped edge, as a share of the bite.
+const UI_NICKS: [f32; 29] = [
+    0.0, 0.0, 0.3, 0.0, 0.0, 0.0, 0.7, 1.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.4, 0.4,
+    0.0, 0.1, 0.0, 0.0, 0.9, 0.5, 0.0, 0.0, 0.0, 0.2, 0.0, 0.6, 0.0, 0.0,
+]
+
+/// A filled `w` x `h` bar whose long edges are ragged like stamped ink.
+fn ui_rough(mut c: ui.canvas.Ctx, w: f32, h: f32, bite: f32, ink: ui.Color) {
+    let step: f32 = 3.0
+    let n = std.f32.ceil(w / step).to_u64()
+    let sharp: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    for i in 0u64..n {
+        let x0 = i.to_f32() * step
+        let x1 = std.f32.min(x0 + step, w)
+        let top = UI_NICKS[i % 29u64] * bite
+        let low = h - UI_NICKS[(i * 2u64 + 11u64) % 29u64] * bite
+        let a = ui.canvas.Pt.new(x0, top)
+        let b = ui.canvas.Pt.new(x1, top)
+        let d = ui.canvas.Pt.new(x0, low)
+        let e = ui.canvas.Pt.new(x1, low)
+        c.tri_solid(a, b, d, ink, sharp)
+        c.tri_solid(b, e, d, ink, sharp)
+    }
+}
+
+/// Dark words on a rough red stamp, the page's one loud mark: what is active.
+fn ui_stamp(mut v: ui.View<UiMsg>, key: str, label: str, size: f32) {
+    let p = ui_pal()
+    let w = ui_mono_w(ui_chars(label), size) + 12.0
+    let h = std.f32.round(size * 1.6)
+    v.stack(key, ui.Box.fixed(w, h)) { mut v =>
+        v.canvas_static("plate", ui.Size { w, h }) { mut c => ui_rough(mut c, w, h, 1.5, p.red) }
+        v.decorative()
+        v.col("mid", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            let ink = v.style(ui.Style { font: ui.Font.sized(size, UI_FACE_BOLD), color: .Some(p.bg), text_align: .Some(ui.TextAlign.Center) })
+            v.text_box("text", label, .Fill, .Hug, ink)
+        }
+    }
+}
+
+/// Steps round a drop's belly: the mark's five drops take 5 * (steps + 4) of the 128
+/// triangles one canvas can hold.
+const UI_DROP_STEPS: u64 = 21u64
+
+/// The bloodrgb mark, `h` high: a red drop with a green and a blue one behind it
+/// (the shape of assets/icon.svg). Drawn for a `UiPal.bg` background.
+fn ui_mark(mut v: ui.View<UiMsg>, key: str, h: f32) {
+    let p = ui_pal()
+    let r = h / 2.95
+    let shift = r * 0.45
+    // Each gap is the next drop drawn slightly larger in the background color.
+    let gap = r * 0.09
+    v.canvas_static(key, ui.Size { w: r * 2.0 + shift * 2.0, h }) { mut c =>
+        ui_drop(mut c, r + shift * 2.0, h, r, ui_c(47u8, 107u8, 255u8))
+        ui_drop(mut c, r + shift, h + gap, r + gap, p.bg)
+        ui_drop(mut c, r + shift, h, r, ui_c(34u8, 197u8, 94u8))
+        ui_drop(mut c, r, h + gap, r + gap, p.bg)
+        ui_drop(mut c, r, h, r, p.red)
+    }
+    v.decorative()
+}
+
+/// A drop with a belly of radius `r` centered on `cx`, standing on `floor`.
+fn ui_drop(mut c: ui.canvas.Ctx, cx: f32, floor: f32, r: f32, ink: ui.Color) {
+    let mid = ui.canvas.Pt.new(cx, floor - r)
+    // The tip, then clockwise round the belly from where the straight sides meet it.
+    let edge: Vec<ui.canvas.Pt> = [
+        ui.canvas.Pt.new(cx - r * 0.11, floor - r * 2.87),
+        ui.canvas.Pt.new(cx, floor - r * 2.95),
+        ui.canvas.Pt.new(cx + r * 0.11, floor - r * 2.87),
+    ]
+    for i in 0u64..UI_DROP_STEPS + 1u64 {
+        let (sn, cs) = std.f32.sin_cos(-0.539 + (std.f32.PI + 1.078) * i.to_f32() / UI_DROP_STEPS.to_f32())
+        edge.push(ui.canvas.Pt.new(cx + r * cs, floor - r + r * sn))
+    }
+    for i in 0..edge.len() {
+        c.tri_solid(mid, edge[i], edge[(i + 1u64) % edge.len()], ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+    }
+}
+
+fn ui_glyph(mut v: ui.View<UiMsg>, key: str, icon: u32, size: f32, color: ui.Color) {
+    let st = ui_ink(mut v, size, UI_FACE_ICON, color)
+    v.text(key, std.text.from_scalar(icon), st)
+    v.decorative()
+}
+
+/// Square icon-only button; `label` is its accessible name.
+fn ui_icon_button(mut v: ui.View<UiMsg>, key: str, icon: u32, label: str, box: f32, size: f32, color: ui.Color, move msg: UiMsg) {
+    let p = ui_pal()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(size, UI_FACE_ICON),
+        text_align: .Some(ui.TextAlign.Center),
+        color: .Some(color),
+        hover_color: .Some(p.text),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.hover),
+        pad: ui.Insets.zero(),
+    })
+    v.button_box(key, std.text.from_scalar(icon), .Fixed(box), .Fixed(box), st, move msg)
+    v.describe_label(label)
+}
+
+/// Uppercase tab over a hairline; the open one is brighter, over a stroke of red ink.
+fn ui_tab(mut v: ui.View<UiMsg>, key: str, label: str, on: bool, move msg: UiMsg) {
+    let p = ui_pal()
+    let w = ui_mono_w(ui_chars(label), 13.0) + 2.0
+    v.stack(key, ui.Box.fixed(w, 32.0)) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(if on { "${label}, open" } else { label })
+        let ink = v.style(ui.Style { font: ui.Font.sized(13.0, UI_FACE_TEXT), color: .Some(if on { p.text } else { p.muted }), hover_color: .Some(p.text), inherit_hover: true })
+        v.col("words", ui.Box { w: .Fill, h: .Fixed(26.0), justify: .Center }) { mut v =>
+            v.text("text", std.text.ascii_upper_str(label), ink)
+        }
+        v.canvas_static("rule", ui.Size { w, h: 32.0 }) { mut c =>
+            if on {
+                // Torn on both sides: 3.5 pt at its thickest.
+                let step: f32 = 3.0
+                for i in 0u64..std.f32.ceil(w / step).to_u64() {
+                    let x = i.to_f32() * step
+                    let top = 27.0 + ((i / 2u64 * 3u64) % 3u64).to_f32() * 0.5
+                    let low = 30.5 - ((i / 3u64 * 5u64) % 4u64).to_f32() * 0.4
+                    let y = (top + low) * 0.5
+                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(std.f32.min(x + step, w), y), ui.canvas.StrokeStyle { width: low - top, ink: p.red, caps: 0u32 })
+                }
+            } else {
+                c.line(ui.canvas.Pt.new(0.0, 28.5), ui.canvas.Pt.new(w, 28.5), ui.canvas.StrokeStyle { width: 1.0, ink: p.hatch, caps: 0u32 })
+            }
+        }
+        v.decorative()
+    }
+}
+
+/// Red words that do something, like the site's links.
+fn ui_link(mut v: ui.View<UiMsg>, key: str, label: str, move msg: UiMsg) {
+    let p = ui_pal()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, UI_FACE_TEXT),
+        color: .Some(p.ink),
+        hover_color: .Some(p.text),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()),
+        pad: ui.Insets.xy(6.0, 8.0),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// Filled button in `bg`.
+fn ui_fill_button(mut v: ui.View<UiMsg>, key: str, label: str, bg: ui.Color, move msg: UiMsg) {
+    let p = ui_pal()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, UI_FACE_MEDIUM),
+        color: .Some(p.text),
+        bg: .Some(bg),
+        hover_bg: .Some(ui.Color.over_srgb(bg, p.text, 0.12)),
+        radius: 2.0,
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// Small uppercase words saying what a card is.
+fn ui_tag(mut v: ui.View<UiMsg>, key: str, label: str) {
+    let p = ui_pal()
+    let ink = ui_ink(mut v, 11.0, UI_FACE_TEXT, p.muted)
+    v.text(key, std.text.ascii_upper_str(label), ink)
+}
+
+/// Field look; an `empty` field shows its label as a muted hint.
+fn ui_field_box(mut v: ui.View<UiMsg>, w: ui.Sizing, h: f32, empty: bool) -> ui.FieldSpec {
+    let p = ui_pal()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, UI_FACE_TEXT),
+        color: .Some(if empty { p.muted } else { p.text }),
+        caret_ink: .Some(p.text),
+        bg: .Some(p.field),
+        border_w: 1.0,
+        border: .Some(p.line),
+        hover_border: .Some(p.edge),
+        pad: ui.Insets.xy(10.0, 0.0),
+    })
+    ui.FieldSpec { w, h: .Fixed(h), style: st }
+}
+
+fn ui_text_input(mut v: ui.View<UiMsg>, key: str, label: str, f: ui.TextField, which: u64, spec: ui.FieldSpec) {
+    v.text_field(key, label, f, spec, |move change| .ParamField { which, change: move change })
+}
+
+/// Horizontal slider over 0..=1. `send` gets the new ratio and whether to save it:
+/// false while dragging, true on release and on arrow keys.
+fn ui_slider(mut v: ui.View<UiMsg>, key: str, label: str, ratio: f32, w: f32, step: f32, fill: ui.Color, send: |f32, bool| -> UiMsg) {
+    let p = ui_pal()
+    let at = std.f32.clamp(ratio, 0.0, 1.0)
+    v.stack(key, ui.Box.fixed(w, 20.0)) { mut v =>
+        v.canvas_static("track", ui.Size { w, h: 20.0 }) { mut c =>
+            let x = 2.0 + (w - 4.0) * at
+            c.line(ui.canvas.Pt.new(0.0, 10.0), ui.canvas.Pt.new(x, 10.0), ui.canvas.StrokeStyle { width: 10.0, ink: fill, caps: 0u32 })
+            // Hatching: dark cuts through the filled part, faint lines after it.
+            let cut = ui.canvas.StrokeStyle { width: 1.0, ink: p.bg.with_alpha(0.4), caps: 0u32 }
+            let rest = ui.canvas.StrokeStyle { width: 1.0, ink: p.hatch, caps: 0u32 }
+            let at_x: f32 = 0.0
+            while at_x + 10.0 <= w {
+                if at_x + 10.0 <= x {
+                    c.line(ui.canvas.Pt.new(at_x, 15.0), ui.canvas.Pt.new(at_x + 10.0, 5.0), cut)
+                } else if at_x >= x {
+                    c.line(ui.canvas.Pt.new(at_x, 15.0), ui.canvas.Pt.new(at_x + 10.0, 5.0), rest)
+                }
+                at_x += 5.0
+            }
+            c.line(ui.canvas.Pt.new(x, 1.0), ui.canvas.Pt.new(x, 19.0), ui.canvas.StrokeStyle { width: 3.0, ink: p.text, caps: 0u32 })
+        }
+        v.decorative()
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let up = std.f32.clamp(at + step, 0.0, 1.0)
+        let down = std.f32.clamp(at - step, 0.0, 1.0)
+        v.button_box("grip", "", .Fill, .Fill, st, send(up, true))
+        v.describe_label(label)
+        v.describe_u64(0u8, std.f32.round(at * 100.0).to_u64())
+        v.on_drag(|ev: ui.DragEvent| -> Option<UiMsg> {
+            if ev.kind is .Cancel { return .None }
+            let r = std.f32.clamp((ev.x - ev.rect.x - 2.0) / (w - 4.0), 0.0, 1.0)
+            .Some(send(r, ev.kind is .End))
+        })
+        v.on_key(.Left, ui.Mods {}, send(down, true))
+        v.on_key(.Down, ui.Mods {}, send(down, true))
+        v.on_key(.Right, ui.Mods {}, send(up, true))
+        v.on_key(.Up, ui.Mods {}, send(up, true))
+    }
+}
+
+/// "-" / value / "+" row of the layout panel.
+fn ui_stepper(mut v: ui.View<UiMsg>, key: str, label: str, value: str, minus: (str, UiMsg), plus: (str, UiMsg)) {
+    let p = ui_pal()
+    let name = ui_ink(mut v, 13.0, UI_FACE_TEXT, p.soft)
+    let val = v.style(ui.Style { font: ui.Font.sized(13.0, UI_FACE_MEDIUM), color: .Some(p.text), text_align: .Some(ui.TextAlign.Center) })
+    v.row(key, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.text("name", label, name)
+        v.space()
+        ui_fill_button(mut v, minus.0, "-", p.field, minus.1.clone())
+        v.text_box("val", value, .Fixed(52.0), .Hug, val)
+        ui_fill_button(mut v, plus.0, "+", p.field, plus.1.clone())
+    }
+}
+
+// ---------------------------------------------------------------- effect art
+
+/// Color of the effect picture at canvas pixel (x, y). Screen Ambience and Audio
+/// have no fixed picture, so they get a stand-in.
+fn ui_art_rgb(e: Effect, x: u32, y: u32, tick: u32) -> (u8, u8, u8) {
+    match e.kind {
+        .Ambience => {
+            let band: u32 = (x * 7u32 + y * 3u32) % 120u32
+            let k: u32 = if band < 60u32 { band } else { 120u32 - band }
+            ((30u32 + k).to_u8(), (60u32 + k * 2u32).to_u8(), (150u32 + k).to_u8())
+        },
+        .Audio => hue_rgb(x * 10u32),
+        _ => effect_color(e, x, y, tick),
+    }
+}
+
+/// Cells of an art mesh share their edges, so they are drawn sharp: soft edges
+/// would let the background through as hairlines.
+const UI_MESH_EDGES: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+
+/// A `w` x `h` picture of `e` over a `gw` x `gh` canvas, as a shaded mesh in its
+/// own clipped box named `key`.
+fn ui_art(mut v: ui.View<UiMsg>, key: str, e: Effect, w: f32, h: f32, gw: u32, gh: u32, tick: u32, percent: i32) {
+    let flat = e.kind is .Solid || e.kind is .Breathing
+    let cols: u32 = if flat || e.kind is .Wave { 1u32 } else if gw > 64u32 { 64u32 } else { gw }
+    let rows: u32 = if flat || e.kind is .Gradient || e.kind is .Audio { 1u32 } else if gh > 16u32 { 16u32 } else { gh }
+    let level: f32 = clamp_brightness(percent).to_f32() / 100.0
+    let inks: Vec<ui.Color> = []
+    for y in 0u32..rows + 1u32 {
+        for x in 0u32..cols + 1u32 {
+            let (r, g, b) = ui_art_rgb(e, x * gw / cols, y * gh / rows, tick)
+            inks.push(ui.Color.srgb(ui_scale_byte(r, level), ui_scale_byte(g, level), ui_scale_byte(b, level), 1.0))
+        }
+    }
+    let tris: Vec<ui.engine.TriInst> = []
+    let cw = w / cols.to_f32()
+    let ch = h / rows.to_f32()
+    let stride: u64 = (cols + 1u32).to_u64()
+    for y in 0u64..rows.to_u64() {
+        for x in 0u64..cols.to_u64() {
+            let x0 = x.to_f32() * cw
+            let y0 = y.to_f32() * ch
+            let a = inks[y * stride + x]
+            let b = inks[y * stride + x + 1u64]
+            let c = inks[(y + 1u64) * stride + x]
+            let d = inks[(y + 1u64) * stride + x + 1u64]
+            tris.push(ui.engine.tri_inst(x0, y0, x0 + cw, y0, x0, y0 + ch, a, b, c, 1.0, ui.engine.NO_CLIP, UI_MESH_EDGES))
+            tris.push(ui.engine.tri_inst(x0 + cw, y0, x0 + cw, y0 + ch, x0, y0 + ch, b, d, c, 1.0, ui.engine.NO_CLIP, UI_MESH_EDGES))
+        }
+    }
+    let st = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
+        v.tris(tris.view_of())
+        ui_led_grid(mut v, w, h, w / gw.to_f32(), h / gh.to_f32())
+    }
+    v.decorative()
+}
+
+/// Dark lines between the canvas pixels, so a picture reads as lights. Pixels
+/// smaller than 8 pt are grouped, and so are more than one canvas can hold lines for.
+fn ui_led_grid(mut v: ui.View<UiMsg>, w: f32, h: f32, px: f32, py: f32) {
+    let p = ui_pal()
+    let dx = px
+    let dy = py
+    while dx < 8.0 || w / dx > 120.0 { dx *= 2.0 }
+    while dy < 8.0 || h / dy > 120.0 { dy *= 2.0 }
+    v.canvas_static("grid", ui.Size { w, h }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: p.bg.with_alpha(0.7), caps: 0u32 }
+        let x = dx
+        while x < w - 1.0 {
+            c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), st)
+            x += dx
+        }
+        let y = dy
+        while y < h - 1.0 {
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), st)
+            y += dy
+        }
+    }
+}
+
+fn ui_scale_byte(c: u8, level: f32) -> u8 { std.f32.round(c.to_f32() * level).to_u8() }
+
+/// Small still picture of an effect spec for cards and thumbnails.
+fn ui_thumb(mut v: ui.View<UiMsg>, key: str, spec: str, w: f32, h: f32) {
+    // Tick 31 is the bright peak of Breathing.
+    ui_art(mut v, key, parse_effect(spec), w, h, 16u32, 8u32, 31u32, 100)
+}
+
+// ---------------------------------------------------------------- shell
+
+/// Builds one frame: sidebar, current page and player bar, then the Settings or
+/// first-run dialog when open.
+pub fn ui_draw(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    let vw = v.width()
+    let vh = v.height()
+    let side_w = if s.sidebar_collapsed { UI_SIDE_W_SMALL } else { UI_SIDE_W }
+    let page_w = std.f32.max(vw - side_w - 1.0, 320.0)
+    let page_h = std.f32.max(vh - UI_PLAYER_H - 1.0, 240.0)
+    let root = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.text) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            ui_draw_sidebar(s, mut v, side_w)
+            let line = v.style(ui.Style { bg: .Some(p.line) })
+            v.rect("side_line", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+            v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                match s.page {
+                    .Library => ui_draw_library(s, mut v, page_w, page_h),
+                    .Lighting => ui_draw_lighting(s, mut v, page_w, page_h),
+                    .Devices => ui_draw_devices(s, mut v, page_w, page_h),
+                    .Macros => ui_draw_macros(s, mut v, page_h),
+                    .Monitoring => ui_draw_monitoring(s, mut v, page_w, page_h),
+                    .Lcd => ui_draw_lcd(s, mut v, page_h),
+                }
+                v.rect("player_line", ui.Box { h: .Fixed(1.0), style: line })
+                ui_draw_player(s, mut v)
+            }
+        }
+        if s.welcome {
+            ui_draw_welcome(mut v)
+        } else if s.settings_open {
+            ui_draw_settings(s, mut v, vw, vh)
+        }
+    }
+}
+
+fn ui_draw_sidebar(s: UiState, mut v: ui.View<UiMsg>, w: f32) {
+    let p = ui_pal()
+    let wide = !s.sidebar_collapsed
+    let st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 14.0 } })
+    v.col("side", ui.Box { w: .Fixed(w), h: .Fill, gap: 6.0, style: st }) { mut v =>
+        v.row("brand", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets { left: if wide { 6.0 } else { 5.0 }, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if wide {
+                v.row("logo", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    ui_mark(mut v, "mark", 24.0)
+                    let word = ui_ink(mut v, 24.0, UI_FACE_WORD, p.red)
+                    v.text("word", "BLOODRGB", word)
+                }
+                v.describe_label("bloodrgb")
+                v.space()
+            }
+            ui_icon_button(mut v, "collapse", UI_ICON_MENU, if wide { "Collapse sidebar" } else { "Expand sidebar" }, 34.0, 16.0, p.soft, .ToggleSidebar)
+        }
+        ui_nav(mut v, "nav_library", UI_ICON_LIBRARY, "Library", s.page is .Library, wide, .ShowPage(.Library))
+        ui_nav(mut v, "nav_lighting", UI_ICON_LIGHT, "Lighting", s.page is .Lighting, wide, .ShowPage(.Lighting))
+        ui_nav(mut v, "nav_devices", UI_ICON_KEYBOARD, "Devices", s.page is .Devices, wide, .ShowPage(.Devices))
+        ui_nav(mut v, "nav_macros", UI_ICON_MACRO, "Macros", s.page is .Macros, wide, .ShowPage(.Macros))
+        ui_nav(mut v, "nav_monitoring", UI_ICON_PULSE, "Monitoring", s.page is .Monitoring, wide, .ShowPage(.Monitoring))
+        ui_nav(mut v, "nav_lcd", UI_ICON_SCREEN, "LCD", s.page is .Lcd, wide, .ShowPage(.Lcd))
+        v.spacer("side_gap", .Fixed(0.0), .Fill)
+        ui_nav(mut v, "nav_settings", UI_ICON_SETTINGS, "Settings", s.settings_open, wide, .OpenSettings(.General))
+    }
+}
+
+fn ui_nav(mut v: ui.View<UiMsg>, key: str, icon: u32, label: str, on: bool, wide: bool, move msg: UiMsg) {
+    let p = ui_pal()
+    let w: f32 = if wide { UI_SIDE_W - 16.0 } else { UI_SIDE_W_SMALL - 16.0 }
+    let h: f32 = 34.0
+    let st = v.style(ui.Style { hover_bg: .Some(if on { ui.Color.clear() } else { p.card }) })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(if on { "${label}, open" } else { label })
+        if on {
+            v.canvas_static("plate", ui.Size { w, h }) { mut c => ui_rough(mut c, w, h, 2.0, p.red) }
+            v.decorative()
+        }
+        v.row("words", ui.Box { w: .Fill, h: .Fill, gap: 13.0, align: .Center, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
+            ui_glyph(mut v, "icon", icon, 17.0, if on { p.bg } else { p.soft })
+            if wide {
+                let ink = ui_ink(mut v, 14.0, if on { UI_FACE_BOLD } else { UI_FACE_TEXT }, if on { p.bg } else { p.soft })
+                v.text("label", std.text.ascii_upper_str(label), ink)
+            }
+        }
+    }
+}
+
+/// Bottom bar: what is active, transport controls and brightness.
+fn ui_draw_player(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    let has_list = s.playlist.items.len() > 0u64
+    let title = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, p.text)
+    let sub = ui_ink(mut v, 12.0, UI_FACE_TEXT, p.muted)
+    let bar = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(UI_PAD, 0.0) })
+    let side = ui.Box { w: .Fill, h: .Hug, gap: 13.0, align: .Center }
+    v.row("player", ui.Box { h: .Fixed(UI_PLAYER_H), align: .Center, style: bar }) { mut v =>
+        v.row("now", side) { mut v =>
+            ui_thumb(mut v, "thumb", ui_effect_spec(s), 52.0, 52.0)
+            v.col("now_text", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                v.text("now_title", ui_effect_label(s), title)
+                let from: str = if has_list {
+                    "${ui_fit(s.playlist.name, 20u64)} ${active_index(s.play_st, s.playlist.items.len()) + 1u64}/${s.playlist.items.len()}"
+                } else {
+                    ui_fit(ui_target_line(s), 42u64)
+                }
+                v.text("now_sub", from, sub)
+            }
+        }
+        v.row("transport", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            if has_list {
+                ui_icon_button(mut v, "pl_restart", UI_ICON_RESTART, "Restart playlist", 36.0, 16.0, p.soft, .PlaylistRestart)
+            }
+            let prev: UiMsg = if has_list { .PlaylistPrev } else { .EffectPrev }
+            ui_icon_button(mut v, "prev", UI_ICON_PREV, "Previous", 38.0, 18.0, p.soft, move prev)
+            ui_icon_button(mut v, "run", if s.running { UI_ICON_PAUSE } else { UI_ICON_PLAY }, if s.running { "Pause" } else { "Play" }, 48.0, 26.0, p.ink, .ToggleRun)
+            let next: UiMsg = if has_list { .PlaylistNext } else { .EffectNext }
+            ui_icon_button(mut v, "next", UI_ICON_NEXT, "Next", 38.0, 18.0, p.soft, move next)
+        }
+        v.row("right", ui.Box { justify: .End, ..side }) { mut v =>
+            ui_glyph(mut v, "sun", UI_ICON_SUN, 17.0, p.soft)
+            let pct = clamp_brightness(s.brightness)
+            ui_slider(mut v, "bright", "Brightness", pct.to_f32() / 100.0, 150.0, 0.1, p.red, |r, commit| {
+                let next = std.f32.round(r * 100.0).to_i32()
+                if commit { .SetBrightness(next) } else { .DragBrightness(next) }
+            })
+            let val = v.style(ui.Style { font: ui.Font.sized(12.0, UI_FACE_MEDIUM), color: .Some(p.soft), text_align: .Some(ui.TextAlign.Right) })
+            v.text_box("bval", "${pct}%", .Fixed(36.0), .Hug, val)
+        }
+    }
+}
+
+/// What the window lights: the selected plugin and whether a device matches it.
+pub fn ui_target_line(s: UiState) -> str {
+    if s.plugins.len() == 0u64 { return "no plugin loaded" }
+    let i = ui_clamp_choice(s.plugin_choice, s.plugins.len())
+    let info = s.plugins[i].info.clone()
+    if is_smbus_plugin(info.clone()) || ui_match_device_index(s.devices, info) is .Some(_) {
+        ui_plugin_name(s)
+    } else {
+        "${ui_plugin_name(s)} (simulated)"
+    }
+}
+
+// ---------------------------------------------------------------- page parts
+
+fn ui_page_title(mut v: ui.View<UiMsg>, text: str) {
+    let p = ui_pal()
+    let st = v.style(ui.Style { font: ui.Font.sized(23.0, UI_FACE_COND), color: .Some(p.text), pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 } })
+    v.text("title", std.text.ascii_upper_str(text), st)
+    v.describe_heading()
+}
+
+fn ui_section(mut v: ui.View<UiMsg>, key: str, title: str, about: str) {
+    let p = ui_pal()
+    v.col(key, ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let big = ui_ink(mut v, 18.0, UI_FACE_COND, p.text)
+        v.text("name", std.text.ascii_upper_str(title), big)
+        v.describe_heading()
+        if !about.is_empty() {
+            let small = ui_ink(mut v, 13.0, UI_FACE_TEXT, p.muted)
+            v.text("about", about, small)
+        }
+    }
+}
+
+fn ui_note(mut v: ui.View<UiMsg>, key: str, text: str) {
+    let p = ui_pal()
+    let st = ui_ink(mut v, 13.0, UI_FACE_TEXT, p.muted)
+    v.text(key, text, st)
+}
+
+/// Header strip of a page: title plus `body`, over a divider.
+fn ui_header(mut v: ui.View<UiMsg>, title: str, body: |mut ui.View<UiMsg>| -> ()) {
+    let p = ui_pal()
+    v.row("head", ui.Box { h: .Fixed(76.0), gap: 22.0, align: .Center, pad: ui.Insets.xy(UI_PAD, 0.0) }) { mut v =>
+        ui_page_title(mut v, title)
+        body(mut v)
+    }
+    let line = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect("head_line", ui.Box { h: .Fixed(1.0), style: line })
+}
+
+fn ui_body_box(h: f32) -> ui.Box {
+    ui.Box { h: .Fixed(h - 77.0), gap: 16.0, pad: ui.Insets { left: UI_PAD, top: 16.0, right: UI_PAD, bottom: 24.0 } }
+}
+
+fn ui_card_style(mut v: ui.View<UiMsg>, on: bool) -> ui.StyleId {
+    let p = ui_pal()
+    v.style(ui.Style {
+        bg: .Some(p.card),
+        border_w: 1.0,
+        border: .Some(if on { p.red } else { p.card }),
+        hover_border: .Some(if on { p.red } else { p.edge }),
+    })
+}
+
+/// Columns of cards at least `min_w` wide that fit in `w`, and each card's width.
+fn ui_columns(w: f32, min_w: f32) -> (u64, f32) {
+    let n = std.f32.floor((w + UI_CARD_GAP) / (min_w + UI_CARD_GAP)).to_u64()
+    let cols = if n == 0u64 { 1u64 } else { n }
+    (cols, std.f32.floor((w - UI_CARD_GAP * (cols - 1u64).to_f32()) / cols.to_f32()))
+}
+
+/// Case-insensitive match of the search box against `text`.
+fn ui_found(s: UiState, text: str) -> bool {
+    let q = std.text.ascii_lower_str(s.search_f.value.trim())
+    q.is_empty() || std.text.ascii_lower_str(text).contains(q)
+}
+
+// ---------------------------------------------------------------- Library
+
+fn ui_draw_library(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let tab = s.lib_tab
+    v.col("library", ui.Box { h: .Fixed(h) }) { mut v =>
+        ui_header(mut v, "Library") { mut v =>
+            ui_tab(mut v, "lib_all", "All", tab is .All, .SetLibTab(.All))
+            ui_tab(mut v, "lib_presets", "Presets", tab is .Presets, .SetLibTab(.Presets))
+            ui_tab(mut v, "lib_effects", "Effects", tab is .Effects, .SetLibTab(.Effects))
+            ui_tab(mut v, "lib_playlist", "Playlist", tab is .Playlist, .SetLibTab(.Playlist))
+            v.space()
+            let spec = ui_field_box(mut v, .Fixed(220.0), 40.0, s.search_f.value.is_empty())
+            ui_text_input(mut v, "search", "search your library", s.search_f, UI_FIELD_SEARCH, spec)
+        }
+        let (cols, card_w) = ui_columns(w - UI_PAD * 2.0, 230.0)
+        v.scroll("body", ui_body_box(h)) { mut v =>
+            if tab is .All || tab is .Presets { ui_draw_lib_presets(s, mut v, cols, card_w) }
+            if tab is .All || tab is .Effects { ui_draw_lib_effects(s, mut v, cols, card_w) }
+            if tab is .All || tab is .Playlist { ui_draw_lib_playlist(s, mut v) }
+        }
+    }
+}
+
+fn ui_draw_lib_presets(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
+    ui_section(mut v, "presets_head", "My Presets", "")
+    let shown: Vec<u64> = []
+    for i in 0..s.presets.len() {
+        if ui_found(s, s.presets[i].name) { shown.push(i) }
+    }
+    if shown.len() == 0u64 {
+        ui_note(mut v, "presets_none", if s.presets.len() == 0u64 {
+            "no presets yet. save one from the Effect panel on the Lighting page."
+        } else { "no presets match your search." })
+        return
+    }
+    let spec_now = ui_effect_spec(s)
+    v.col("presets", ui.Box { gap: UI_CARD_GAP }) { mut v =>
+        let at: u64 = 0
+        while at < shown.len() {
+            v.row_ix(at / cols, ui.Box { gap: UI_CARD_GAP }) { mut v =>
+                for k in at..std.num.min(at + cols, shown.len()) {
+                    let i = shown[k]
+                    let pr = s.presets[i]
+                    ui_effect_card(mut v, "preset${i}", pr.name, ui_effect_label_for_kind(parse_effect(pr.effect).kind), pr.effect,
+                        card_w, pr.effect == spec_now, .ApplyPreset(pr.name.clone()), .Some(.RemovePreset(pr.name.clone())))
+                }
+            }
+            at += cols
+        }
+    }
+}
+
+fn ui_draw_lib_effects(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
+    ui_section(mut v, "effects_head", "Built-in Effects", "")
+    let shown: Vec<u64> = []
+    for i in 0..UI_EFFECT_LABELS.len() {
+        if ui_found(s, UI_EFFECT_LABELS[i]) { shown.push(i) }
+    }
+    if shown.len() == 0u64 {
+        ui_note(mut v, "effects_none", "no effects match your search.")
+        return
+    }
+    let active = ui_effect_tile(s)
+    v.col("effects", ui.Box { gap: UI_CARD_GAP }) { mut v =>
+        let at: u64 = 0
+        while at < shown.len() {
+            v.row_ix(at / cols, ui.Box { gap: UI_CARD_GAP }) { mut v =>
+                for k in at..std.num.min(at + cols, shown.len()) {
+                    let i = shown[k]
+                    let on = active == .Some(i)
+                    // The active effect keeps its edited colors: its card shows them and opens the editor.
+                    let spec = if on { ui_effect_spec(s) } else { UI_EFFECT_SPECS[i].clone() }
+                    let msg: UiMsg = if on { .ShowPage(.Lighting) } else { .SelectEffect(i) }
+                    ui_effect_card(mut v, "eff${i}", UI_EFFECT_LABELS[i], "built-in", spec, card_w, on, move msg, .None)
+                }
+            }
+            at += cols
+        }
+    }
+}
+
+fn ui_effect_card(mut v: ui.View<UiMsg>, key: str, name: str, tag: str, spec: str, w: f32, on: bool, move msg: UiMsg, move remove: Option<UiMsg>) {
+    let p = ui_pal()
+    let st = ui_card_style(mut v, on)
+    v.col(key, ui.Box { w: .Fixed(w), style: st, pad: ui.Insets.all(1.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(if on { "${name}, active" } else { name })
+        ui_thumb(mut v, "art", spec, w - 2.0, std.f32.round(w * 0.56))
+        v.row("info", ui.Box { h: .Fixed(50.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, p.text)
+            let mark: u64 = if on { 8u64 } else { ui_chars(tag) }
+            let spare = w - 42.0 - mark.to_f32() * 6.6 - (if remove is .Some(_) { 34.0 } else { 0.0 })
+            v.text("name", ui_fit_w(name, spare, 14.0), ink)
+            v.space()
+            if on { ui_stamp(mut v, "on", "ACTIVE", 11.0) } else { ui_tag(mut v, "tag", tag) }
+            if move remove is .Some(gone) {
+                ui_icon_button(mut v, "remove", UI_ICON_DELETE, "Delete ${name}", 28.0, 14.0, p.muted, move gone)
+            }
+        }
+    }
+}
+
+fn ui_draw_lib_playlist(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    let n = s.playlist.items.len()
+    ui_section(mut v, "playlist_head", "Playlist", if n > 0u64 { s.playlist.name } else { "" })
+    if n == 0u64 {
+        ui_note(mut v, "playlist_none", if s.settings.playlist.is_empty() {
+            "no playlist loaded. set \"playlist\" in settings.json to a playlist file."
+        } else { "could not read the playlist \"${s.settings.playlist}\"." })
+        return
+    }
+    let now = active_index(s.play_st, n)
+    v.col("playlist", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..n {
+            let it = s.playlist.items[i]
+            let st = ui_card_style(mut v, s.play_started && i == now)
+            v.row_ix(i, ui.Box { h: .Fixed(58.0), gap: 14.0, align: .Center, style: st, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                ui_thumb(mut v, "art", it.effect, 62.0, 40.0)
+                let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, p.text)
+                v.text("name", ui_effect_label_for_kind(parse_effect(it.effect).kind), ink)
+                v.space()
+                ui_note(mut v, "secs", "${it.seconds} s")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Lighting
+
+fn ui_draw_lighting(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let p = ui_pal()
+    let left_w = w - UI_PANEL_W - 38.0
+    // Effect tiles too narrow for their names go in two rows of three.
+    let n = UI_EFFECT_LABELS.len()
+    let one_row = (left_w - 8.0 * (n - 1u64).to_f32()) / n.to_f32() >= 96.0
+    let per_row = if one_row { n } else { 3u64 }
+    let tile_w = (left_w - 8.0 * (per_row - 1u64).to_f32()) / per_row.to_f32()
+    let tile_h: f32 = if one_row { 78.0 } else { 46.0 }
+    let tiles_h: f32 = if one_row { 78.0 } else { 100.0 }
+    let art_h = std.f32.max(h - tiles_h - 146.0, 120.0)
+    v.row("lighting", ui.Box { h: .Fixed(h), gap: 14.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.col("stage", ui.Box { w: .Fixed(left_w), gap: 14.0 }) { mut v =>
+            ui_draw_canvas(s, mut v, left_w, art_h)
+            v.row("about", ui.Box { h: .Fixed(76.0), align: .Start }) { mut v =>
+                v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                    let big = ui_ink(mut v, 23.0, UI_FACE_COND, p.text)
+                    v.text("name", std.text.ascii_upper_str(ui_effect_label(s)), big)
+                    v.describe_heading()
+                    let by = ui_ink(mut v, 12.0, UI_FACE_TEXT, p.ink)
+                    let bus = ui_smbus_line(s)
+                    v.text("target", if bus.is_empty() { "on ${ui_target_line(s)}" } else { "on ${ui_target_line(s)} - ${bus}" }, by)
+                    let about: str = match ui_effect_tile(s) {
+                        .Some(i) => UI_EFFECT_ABOUT[i].clone(),
+                        .None => "reacts to the sound that is playing.",
+                    }
+                    ui_note(mut v, "text", about)
+                }
+                ui_icon_button(mut v, "frame", UI_ICON_FRAME, "Send one frame", 34.0, 16.0, p.soft, .RenderFrame)
+            }
+            let active = ui_effect_tile(s)
+            if one_row {
+                v.row("effects", ui.Box { gap: 8.0 }) { mut v =>
+                    for i in 0..n {
+                        ui_effect_tile_button(s, mut v, i, active == .Some(i), tile_w, tile_h)
+                    }
+                }
+            } else {
+                v.col("effects", ui.Box { gap: 8.0 }) { mut v =>
+                    let at: u64 = 0
+                    while at < n {
+                        v.row_ix(at / per_row, ui.Box { gap: 8.0 }) { mut v =>
+                            for i in at..std.num.min(at + per_row, n) {
+                                ui_effect_tile_button(s, mut v, i, active == .Some(i), tile_w, tile_h)
+                            }
+                        }
+                        at += per_row
+                    }
+                }
+            }
+        }
+        v.col("panel", ui.Box { w: .Fixed(UI_PANEL_W), h: .Fill, gap: 12.0 }) { mut v =>
+            v.row("tabs", ui.Box { h: .Fixed(34.0), gap: 22.0 }) { mut v =>
+                ui_tab(mut v, "tab_effect", "Effect", s.light_tab is .Effect, .SetLightTab(.Effect))
+                ui_tab(mut v, "tab_layout", "Layout", s.light_tab is .Layout, .SetLightTab(.Layout))
+            }
+            v.scroll("options", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                if s.light_tab is .Effect { ui_draw_effect_panel(s, mut v) } else { ui_draw_layout_panel(s, mut v) }
+            }
+        }
+    }
+}
+
+fn ui_effect_tile_button(s: UiState, mut v: ui.View<UiMsg>, i: u64, on: bool, w: f32, h: f32) {
+    let p = ui_pal()
+    let ring = v.style(ui.Style { border_w: 2.0, border: .Some(if on { p.red } else { ui.Color.clear() }), hover_border: .Some(if on { p.red } else { p.edge }), inherit_hover: true })
+    v.stack("eff${i}", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        // Pressing the active tile must not reset its edited colors.
+        if !on {
+            v.on_click(.SelectEffect(i))
+            v.describe_label(UI_EFFECT_LABELS[i])
+        }
+        let spec = if on { ui_effect_spec(s) } else { UI_EFFECT_SPECS[i].clone() }
+        ui_thumb(mut v, "art", spec, w, h)
+        v.col("label", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(6.0) }) { mut v =>
+            let name = ui_fit_w(UI_EFFECT_LABELS[i], w - 24.0, 12.0)
+            if on {
+                ui_stamp(mut v, "text", name, 12.0)
+            } else {
+                let plate = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(6.0, 2.0) })
+                v.row("text", ui.Box { w: .Hug, h: .Hug, style: plate }) { mut v =>
+                    let ink = ui_ink(mut v, 12.0, UI_FACE_MEDIUM, p.text)
+                    v.text("words", name, ink)
+                }
+            }
+        }
+        v.rect("ring", ui.Box { w: .Fill, h: .Fill, style: ring })
+    }
+}
+
+/// The big canvas: the effect at the live tick and brightness, with the draggable
+/// device boxes on top while the Layout panel is open.
+fn ui_draw_canvas(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let p = ui_pal()
+    let e = parse_effect(ui_effect_spec(s))
+    let gw = std.num.max(s.settings.layout.global_w, 1)
+    let gh = std.num.max(s.settings.layout.global_h, 1)
+    let tick: u32 = if s.running { s.tick } else if e.kind is .Breathing { 31u32 } else { s.tick }
+    let box = v.style(ui.Style { bg: .Some(ui_c(0u8, 0u8, 0u8)), clip_children: true })
+    v.stack("canvas", ui.Box { w: .Fixed(w), h: .Fixed(h), style: box }) { mut v =>
+        ui_art(mut v, "art", e, w, h, gw.to_u32(), gh.to_u32(), tick, s.brightness)
+        if e.kind is .Ambience && !(s.light_tab is .Layout) {
+            v.col("hint", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                let ink = v.style(ui.Style { font: ui.Font.sized(14.0, UI_FACE_MEDIUM), color: .Some(p.text), text_align: .Some(ui.TextAlign.Center) })
+                v.text_box("text", "your screen's colors go straight to the devices while playing.", .Fill, .Hug, ink)
+            }
+        }
+        if s.light_tab is .Layout {
+            let px = w / gw.to_f32()
+            let py = h / gh.to_f32()
+            for i in 0..s.settings.layout.entries.len() {
+                ui_draw_layout_box(s, mut v, i, px, py)
+            }
+        }
+    }
+}
+
+/// Size of a layout entry on the global canvas, in global pixels: its plugin's LED
+/// grid (16x8 when unknown, as the renderer assumes) scaled and rotated.
+pub fn ui_entry_size(s: UiState, e: LayoutEntry) -> (f32, f32) {
+    let lw: i32 = 16
+    let lh: i32 = 8
+    for en in s.plugins {
+        if en.info.name == e.device && en.info.size.len() >= 2u64 {
+            lw = en.info.size[0]
+            lh = en.info.size[1]
+        }
+    }
+    let sw = lw.to_f32() * e.scale.to_f32()
+    let sh = lh.to_f32() * e.scale.to_f32()
+    if e.rotation % 180 == 0 { (sw, sh) } else { (sh, sw) }
+}
+
+fn ui_draw_layout_box(s: UiState, mut v: ui.View<UiMsg>, i: u64, px: f32, py: f32) {
+    let p = ui_pal()
+    let e = s.settings.layout.entries[i]
+    let on = i == ui_layout_selected_index(s)
+    let (gw, gh) = ui_entry_size(s, e)
+    let left = std.f32.max(e.x.to_f32() * px, 0.0)
+    let top = std.f32.max(e.y.to_f32() * py, 0.0)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(10u8, 10u8, 10u8, if on { 0.55 } else { 0.35 })),
+        hover_bg: .Some(ui.Color.srgb(10u8, 10u8, 10u8, 0.7)),
+        border_w: 2.0,
+        border: .Some(if on { p.red } else { p.text.with_alpha(0.7) }),
+        clip_children: true,
+        pad: ui.Insets.xy(5.0, 3.0),
+    })
+    v.col("place${i}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("lbox", ui.Box { w: .Fixed(std.f32.max(gw * px, 22.0)), h: .Fixed(std.f32.max(gh * py, 22.0)), style: st }) { mut v =>
+            v.on_click(.LayoutSelect(i))
+            v.describe_label("${e.device} on the canvas")
+            v.on_drag(|ev: ui.DragEvent| -> Option<UiMsg> {
+                let dx = std.f32.round(ev.dx / px).to_i32()
+                let dy = std.f32.round(ev.dy / py).to_i32()
+                match ev.kind {
+                    .Start => .Some(.LayoutGrab(i)),
+                    .Move => .Some(.LayoutDrag { dx, dy }),
+                    .End => .Some(.LayoutDrop { dx, dy }),
+                    .Cancel => .Some(.LayoutDrop { dx: 0, dy: 0 }),
+                }
+            })
+            let ink = ui_ink(mut v, 11.5, UI_FACE_MEDIUM, p.text)
+            v.text("name", ui_fit_w(e.device, std.f32.max(gw * px, 22.0) - 14.0, 11.5), ink)
+        }
+    }
+}
+
+fn ui_panel_style(mut v: ui.View<UiMsg>) -> ui.StyleId {
+    let p = ui_pal()
+    v.style(ui.Style { bg: .Some(p.card), pad: ui.Insets.all(13.0) })
+}
+
+fn ui_draw_effect_panel(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    let card = ui_panel_style(mut v)
+    let head = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.soft)
+    v.col("presets", ui.Box { gap: 9.0, style: card }) { mut v =>
+        v.text("preset_label", "effect presets", head)
+        let labels = ui_preset_labels(s)
+        if labels.len() == 0u64 {
+            ui_note(mut v, "preset_none", "save the current settings to reuse them.")
+        }
+        for i in 0..labels.len() {
+            let nm = labels[i].clone()
+            v.row("prow${i}", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, UI_FACE_MEDIUM), color: .Some(p.text), bg: .Some(p.field),
+                    hover_bg: .Some(p.hover), pad: ui_mid_pad(10.0, 30.0, 13.0),
+                })
+                v.button_box("preset${i}", ui_fit(nm, 26u64), .Fill, .Fixed(30.0), st, .ApplyPreset(nm.clone()))
+                ui_icon_button(mut v, "gone${i}", UI_ICON_DELETE, "Delete ${nm}", 30.0, 14.0, p.muted, .RemovePreset(nm.clone()))
+            }
+        }
+        v.row("save_row", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            let spec = ui_field_box(mut v, .Fill, 30.0, s.preset_name_f.value.is_empty())
+            ui_text_input(mut v, "preset_name", "new preset name", s.preset_name_f, UI_FIELD_PRESET, spec)
+            ui_icon_button(mut v, "preset_save", UI_ICON_SAVE, "Save preset", 30.0, 15.0, p.text, .SavePreset)
+        }
+    }
+    let kind = parse_effect(ui_effect_spec(s)).kind
+    let n = ui_color_count(kind)
+    if n == 0u64 {
+        v.col("no_colors", ui.Box { style: card }) { mut v =>
+            ui_note(mut v, "text", "this effect picks its own colors.")
+        }
+    }
+    for which in 0u64..n {
+        let title: str = if n == 1u64 { "color" } else if which == 0u64 { "first color" } else { "second color" }
+        ui_draw_color_card(s, mut v, card, which, title)
+    }
+}
+
+/// Hue dial, saturation and brightness sliders and a hex field for one color.
+fn ui_draw_color_card(s: UiState, mut v: ui.View<UiMsg>, card: ui.StyleId, which: u64, title: str) {
+    let p = ui_pal()
+    let (r, g, b) = ui_color_rgb(s, which)
+    let c = ui_color_hsv(s, which)
+    let ink = ui.Color.srgb(r, g, b, 1.0)
+    // Dark colors would vanish against the rail.
+    let lit = if c.v < 0.25 { p.soft } else { ink }
+    v.col("color${which}", ui.Box { gap: 9.0, style: card }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let head = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.soft)
+            v.text("name", title, head)
+            v.space()
+            let chip = v.style(ui.Style { bg: .Some(ink), border_w: 1.0, border: .Some(p.muted) })
+            v.rect("chip", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: chip })
+            let typing = !s.hex_draft.is_empty() && s.hex_which == which
+            let spec = ui_field_box(mut v, .Fixed(84.0), 28.0, false)
+            v.field("hex", "${title} hex", if typing { s.hex_draft.clone() } else { ui_hex(r, g, b) }, spec,
+                |move text| .HexField { which, text: move text })
+        }
+        v.row("mix", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+            ui_hue_dial(mut v, "hue", which, c)
+            v.col("bars", ui.Box { gap: 2.0 }) { mut v =>
+                let small = ui_ink(mut v, 11.5, UI_FACE_TEXT, p.soft)
+                v.text("sat_name", "saturation", small)
+                ui_slider(mut v, "sat", "${title} saturation", c.s, 180.0, 0.05, lit, |x, commit|
+                    .SetColor { which, hsv: UiHsv { h: c.h, s: x, v: c.v }, commit })
+                v.text("val_name", "brightness", small)
+                ui_slider(mut v, "val", "${title} brightness", c.v, 180.0, 0.05, lit, |x, commit|
+                    .SetColor { which, hsv: UiHsv { h: c.h, s: c.s, v: x }, commit })
+            }
+        }
+    }
+}
+
+const UI_DIAL: f32 = 74.0
+const UI_DIAL_STEPS: u64 = 40u64
+
+/// Hue in degrees for a point (dx, dy) from the dial's center: the dial sweeps 270
+/// degrees clockwise from the bottom left, and the gap snaps to the nearer end.
+pub fn ui_dial_hue(dx: f32, dy: f32) -> f32 {
+    let deg = std.f32.atan2(dy, dx) * 180.0 / std.f32.PI
+    let along = std.f32.rem_euclid(deg - 135.0, 360.0)
+    if along > 315.0 { return 0.0 }
+    std.f32.min(along / 270.0 * 360.0, 359.0)
+}
+
+fn ui_hue_dial(mut v: ui.View<UiMsg>, key: str, which: u64, c: UiHsv) {
+    let p = ui_pal()
+    let mid = UI_DIAL * 0.5
+    let start: f32 = 0.75 * std.f32.PI
+    let sweep: f32 = 1.5 * std.f32.PI
+    v.stack(key, ui.Box.fixed(UI_DIAL, UI_DIAL)) { mut v =>
+        v.canvas_static("ring", ui.Size { w: UI_DIAL, h: UI_DIAL }) { mut cx =>
+            let step = sweep / UI_DIAL_STEPS.to_f32()
+            for i in 0u64..UI_DIAL_STEPS {
+                let (r, g, b) = hue_rgb((i * 360u64 / UI_DIAL_STEPS).to_u32())
+                let st = ui.canvas.StrokeStyle { width: 8.0, ink: ui.Color.srgb(r, g, b, 1.0) }
+                let a = start + step * i.to_f32()
+                cx.arc(ui.canvas.Pt.new(mid, mid), mid - 7.0, a, a + step * 0.8, st)
+            }
+            let (sn, cs) = std.f32.sin_cos(start + sweep * std.f32.clamp(c.h / 360.0, 0.0, 1.0))
+            let at = ui.canvas.Pt.new(mid + cs * (mid - 7.0), mid + sn * (mid - 7.0))
+            cx.arc(at, 3.5, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 7.0, ink: p.text })
+        }
+        v.decorative()
+        v.col("cap", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            let ink = v.style(ui.Style { font: ui.Font.sized(12.0, UI_FACE_TEXT), color: .Some(p.soft), text_align: .Some(ui.TextAlign.Center) })
+            v.text_box("text", "hue", .Fill, .Hug, ink)
+        }
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Circle, pad: ui.Insets.zero() })
+        v.button_box("grip", "", .Fill, .Fill, st, ui_turn(which, c, c.h + 5.0, true))
+        v.describe_label("Hue")
+        v.describe_u64(0u8, std.f32.round(c.h).to_u64())
+        v.on_drag(|ev: ui.DragEvent| -> Option<UiMsg> {
+            if ev.kind is .Cancel { return .None }
+            let h = ui_dial_hue(ev.x - ev.rect.x - mid, ev.y - ev.rect.y - mid)
+            .Some(ui_turn(which, c, h, ev.kind is .End))
+        })
+        v.on_key(.Left, ui.Mods {}, ui_turn(which, c, c.h - 5.0, true))
+        v.on_key(.Down, ui.Mods {}, ui_turn(which, c, c.h - 5.0, true))
+        v.on_key(.Right, ui.Mods {}, ui_turn(which, c, c.h + 5.0, true))
+        v.on_key(.Up, ui.Mods {}, ui_turn(which, c, c.h + 5.0, true))
+    }
+}
+
+/// Message setting the hue of color `which`, keeping its saturation and brightness.
+fn ui_turn(which: u64, c: UiHsv, h: f32, commit: bool) -> UiMsg {
+    .SetColor { which, hsv: UiHsv { h: std.f32.clamp(h, 0.0, 359.0), s: c.s, v: c.v }, commit }
+}
+
+fn ui_draw_layout_panel(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    let card = ui_panel_style(mut v)
+    let entries = s.settings.layout.entries
+    let sel = ui_layout_selected_index(s)
+    let head = ui_ink(mut v, 13.5, UI_FACE_MEDIUM, p.text)
+    v.col("layout_devices", ui.Box { gap: 7.0, style: card }) { mut v =>
+        v.text("name", "devices on the canvas", head)
+        if entries.len() == 0u64 {
+            ui_note(mut v, "layout_none", "none yet.")
+        }
+        for i in 0..entries.len() {
+            let st = v.style(ui.Style {
+                font: ui.Font.sized(13.0, UI_FACE_MEDIUM), color: .Some(if i == sel { p.bg } else { p.text }),
+                bg: .Some(if i == sel { p.red } else { p.field }), hover_bg: .Some(if i == sel { p.red } else { p.hover }),
+                pad: ui_mid_pad(10.0, 30.0, 13.0),
+            })
+            v.button_box("lentry${i}", ui_fit(entries[i].device, 32u64), .Fill, .Fixed(30.0), st, .LayoutSelect(i))
+        }
+        if s.plugins.len() > 0u64 && !ui_plugin_placed(s) {
+            ui_fill_button(mut v, "layout_use_plugin", "Add ${ui_fit(ui_plugin_name(s), 24u64)}", p.red, .LayoutSelectPlugin)
+        }
+    }
+    if ui_layout_selected_entry(s) is .Some(e) {
+        v.col("layout_entry", ui.Box { gap: 7.0, style: card }) { mut v =>
+            v.text("name", ui_fit(e.device, 30u64), head)
+            ui_note(mut v, "tip", "drag its box on the canvas, or step it here.")
+            ui_stepper(mut v, "x", "X", "${e.x}", ("lx_minus", .LayoutXMinus), ("lx_plus", .LayoutXPlus))
+            ui_stepper(mut v, "y", "Y", "${e.y}", ("ly_minus", .LayoutYMinus), ("ly_plus", .LayoutYPlus))
+            ui_stepper(mut v, "scale", "scale", std.text.show(e.scale), ("ls_minus", .LayoutScaleDown), ("ls_plus", .LayoutScaleUp))
+            v.row("turn", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                ui_fill_button(mut v, "lrot", "Rotate ${e.rotation}°", p.field, .LayoutRotate)
+                ui_fill_button(mut v, "lfliph", "Flip H", if e.flip_h { p.red } else { p.field }, .LayoutFlipH)
+                ui_fill_button(mut v, "lflipv", "Flip V", if e.flip_v { p.red } else { p.field }, .LayoutFlipV)
+            }
+        }
+    }
+    v.col("layout_global", ui.Box { gap: 7.0, style: card }) { mut v =>
+        v.text("name", "canvas size", head)
+        ui_stepper(mut v, "gw", "width", "${s.settings.layout.global_w}", ("gw_minus", .GlobalWMinus), ("gw_plus", .GlobalWPlus))
+        ui_stepper(mut v, "gh", "height", "${s.settings.layout.global_h}", ("gh_minus", .GlobalHMinus), ("gh_plus", .GlobalHPlus))
+    }
+}
+
+/// Whether the selected plugin already has a layout entry.
+fn ui_plugin_placed(s: UiState) -> bool {
+    let name = ui_plugin_name(s)
+    for e in s.settings.layout.entries {
+        if e.device == name { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- Devices
+
+/// One physical HID device: HID lists a device once per interface, so rows are
+/// merged by vendor and product id.
+pub struct UiDevice {
+    pub name: str
+    pub vendor_id: u32
+    pub product_id: u32
+    /// Index of the first plugin that supports it, `.None` when none does.
+    pub plugin: Option<u64>
+}
+
+/// The connected HID devices, one per vendor/product id, in list order.
+pub fn ui_unique_devices(s: UiState) -> Vec<UiDevice> {
+    let out: Vec<UiDevice> = []
+    for d in s.devices {
+        let seen = false
+        for i in 0..out.len() {
+            if out[i].vendor_id == d.vendor_id && out[i].product_id == d.product_id {
+                seen = true
+                if out[i].name.is_empty() { out[i].name = d.product.clone() }
+            }
+        }
+        if !seen {
+            let plugin: Option<u64> = .None
+            let k: u64 = 0
+            while k < s.plugins.len() && plugin is .None {
+                if info_matches_device(s.plugins[k].info, d) { plugin = .Some(k) }
+                k += 1u64
+            }
+            out.push(UiDevice { name: d.product.trim(), vendor_id: d.vendor_id, product_id: d.product_id, plugin })
+        }
+    }
+    out
+}
+
+/// Four lowercase hex digits, as USB ids are written.
+pub fn ui_hex4(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for shift in [4096u32, 256u32, 16u32, 1u32] {
+        out.push_byte(digits.byte(((n / shift) % 16u32).to_u64()))
+    }
+    out
+}
+
+/// Icon for a SignalRGB `DeviceType` / product name.
+fn ui_device_icon(kind: str) -> u32 {
+    let k = std.text.ascii_lower_str(kind)
+    if k.contains("mouse") { UI_ICON_MOUSE }
+    else if k.contains("keyboard") || k.contains("keypad") { UI_ICON_KEYBOARD }
+    else if k.contains("head") || k.contains("audio") { UI_ICON_HEADSET }
+    else if k.contains("lcd") || k.contains("monitor") { UI_ICON_SCREEN }
+    else if k.contains("gpu") || k.contains("ram") || k.contains("motherboard") || k.contains("controller") { UI_ICON_CHIP }
+    else if k.contains("light") || k.contains("lamp") || k.contains("led") { UI_ICON_LIGHT }
+    else { UI_ICON_USB }
+}
+
+fn ui_draw_devices(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let list = ui_unique_devices(s)
+    let known: Vec<u64> = []
+    let other: Vec<u64> = []
+    for i in 0..list.len() {
+        if ui_found(s, ui_device_name(s, list[i])) {
+            if list[i].plugin is .Some(_) { known.push(i) } else { other.push(i) }
+        }
+    }
+    v.col("devices", ui.Box { h: .Fixed(h) }) { mut v =>
+        ui_header(mut v, "Devices") { mut v =>
+            v.space()
+            ui_link(mut v, "refresh", "refresh", .Refresh)
+            let spec = ui_field_box(mut v, .Fixed(220.0), 40.0, s.search_f.value.is_empty())
+            ui_text_input(mut v, "search", "search devices and plugins", s.search_f, UI_FIELD_SEARCH, spec)
+        }
+        let (cols, card_w) = ui_columns(w - UI_PAD * 2.0, 310.0)
+        v.scroll("body", ui_body_box(h)) { mut v =>
+            ui_section(mut v, "known_head", "Supported Devices", "connected devices a plugin can light. choose the one to light.")
+            if known.len() == 0u64 {
+                ui_note(mut v, "dev_none", if s.devices.len() == 0u64 { "no HID devices found." } else { "none of the connected devices has a plugin." })
+            }
+            ui_device_grid(s, mut v, "known", list, known, cols, card_w)
+            if other.len() > 0u64 {
+                ui_section(mut v, "other_head", "Other Hardware", "connected, but no loaded plugin supports it.")
+                ui_device_grid(s, mut v, "other", list, other, cols, card_w)
+            }
+            ui_draw_plugins(s, mut v, cols, card_w)
+        }
+    }
+}
+
+fn ui_device_name(s: UiState, d: UiDevice) -> str {
+    if d.plugin is .Some(k) { return s.plugins[k].info.name.clone() }
+    if d.name.is_empty() { "HID device" } else { d.name.clone() }
+}
+
+fn ui_device_grid(s: UiState, mut v: ui.View<UiMsg>, key: str, list: Vec<UiDevice>, which: Vec<u64>, cols: u64, card_w: f32) {
+    if which.len() == 0u64 { return }
+    v.col(key, ui.Box { gap: UI_CARD_GAP }) { mut v =>
+        let at: u64 = 0
+        while at < which.len() {
+            v.row_ix(at / cols, ui.Box { gap: UI_CARD_GAP }) { mut v =>
+                for k in at..std.num.min(at + cols, which.len()) {
+                    let d = list[which[k]]
+                    let name = ui_device_name(s, d)
+                    let kind: str = match d.plugin {
+                        .Some(i) => s.plugins[i].info.device_type.clone(),
+                        .None => "",
+                    }
+                    ui_hardware_card(s, mut v, "dev${which[k]}", name, kind, "${ui_hex4(d.vendor_id)}:${ui_hex4(d.product_id)}", d.plugin, card_w)
+                }
+            }
+            at += cols
+        }
+    }
+}
+
+/// Card with an icon, a name and, when `plugin` can light it, layout and select buttons.
+fn ui_hardware_card(s: UiState, mut v: ui.View<UiMsg>, key: str, name: str, kind: str, detail: str, plugin: Option<u64>, w: f32) {
+    let p = ui_pal()
+    let on = match plugin {
+        .Some(i) => s.plugins.len() > 0u64 && i == ui_clamp_choice(s.plugin_choice, s.plugins.len()),
+        .None => false,
+    }
+    let st = ui_card_style(mut v, on)
+    let tile = v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line) })
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(98.0), gap: 13.0, style: st, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.row("tile", ui.Box { w: .Fixed(82.0), h: .Fixed(82.0), align: .Center, justify: .Center, style: tile }) { mut v =>
+            ui_glyph(mut v, "icon", ui_device_icon("${kind} ${name}"), 32.0, if plugin is .Some(_) { p.soft } else { p.muted })
+        }
+        v.col("words", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+            let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, p.text)
+            v.text("name", ui_fit_w(name, w - 113.0, 14.0), ink)
+            let small = ui_ink(mut v, 12.0, UI_FACE_TEXT, p.muted)
+            v.text("detail", ui_fit_w(if kind.is_empty() { detail } else { "${kind} ${detail}" }, w - 113.0, 12.0), small)
+            v.spacer("gap", .Fixed(0.0), .Fill)
+            if plugin is .Some(i) {
+                v.row("acts", ui.Box { justify: .End, gap: 6.0, align: .Center }) { mut v =>
+                    ui_icon_button(mut v, "place", UI_ICON_SETTINGS, "Place ${name} on the canvas", 30.0, 16.0, p.soft, .OpenLayoutFor(i))
+                    let sun = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, UI_FACE_MEDIUM),
+                        text_align: .Some(ui.TextAlign.Center),
+                        color: .Some(if on { p.ink } else { p.text }),
+                        bg: .Some(if on { p.card } else { p.field }),
+                        hover_bg: .Some(p.hover),
+                        border_w: 1.0,
+                        border: .Some(if on { p.red } else { p.line }),
+                        pad: ui_mid_pad(0.0, 30.0, 12.0),
+                    })
+                    v.button_box("pick", if on { "Selected" } else { "Select" }, .Fixed(76.0), .Fixed(30.0), sun, .SelectPlugin(i))
+                    v.describe_label(if on { "${name} is selected" } else { "Select ${name}" })
+                }
+            }
+        }
+    }
+}
+
+fn ui_draw_plugins(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
+    let shown: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..s.plugins.len() {
+        if ui_found(s, s.plugins[i].info.name) {
+            if total < UI_PLUGIN_CARDS_MAX { shown.push(i) }
+            total += 1u64
+        }
+    }
+    let about: str = if total > shown.len() {
+        "showing ${shown.len()} of ${total}. search to find the rest."
+    } else {
+        "every plugin that is loaded. without its device, a plugin runs simulated."
+    }
+    ui_section(mut v, "plug_head", "All Plugins (${s.plugins.len()})", about)
+    if shown.len() == 0u64 {
+        ui_note(mut v, "plug_none", if s.plugins.len() == 0u64 {
+            "no plugins found. check the folders in Settings."
+        } else { "no plugins match your search." })
+        return
+    }
+    v.col("plug_list", ui.Box { gap: UI_CARD_GAP }) { mut v =>
+        let at: u64 = 0
+        while at < shown.len() {
+            v.row_ix(at / cols, ui.Box { gap: UI_CARD_GAP }) { mut v =>
+                for k in at..std.num.min(at + cols, shown.len()) {
+                    let i = shown[k]
+                    let e = s.plugins[i]
+                    ui_hardware_card(s, mut v, "plug${i}", e.info.name, e.info.device_type, if e.native { "Native plugin" } else { "JS plugin" }, .Some(i), card_w)
+                }
+            }
+            at += cols
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Macros
+
+fn ui_draw_macros(s: UiState, mut v: ui.View<UiMsg>, h: f32) {
+    let p = ui_pal()
+    v.col("macros", ui.Box { h: .Fixed(h) }) { mut v =>
+        ui_header(mut v, "Macros") { mut _v => () }
+        v.scroll("body", ui_body_box(h)) { mut v =>
+            ui_section(mut v, "macros_head", "Bindings", "each one runs an action when its trigger happens, while the macro daemon is running.")
+            if s.macros.bindings.len() == 0u64 {
+                ui_note(mut v, "macros_none", "no bindings yet. add one with: bloodrgb macro-bind INPUT ACTION")
+            }
+            for i in 0..s.macros.bindings.len() {
+                let b = s.macros.bindings[i]
+                let st = ui_card_style(mut v, false)
+                v.row("mrow${i}", ui.Box { h: .Fixed(62.0), gap: 14.0, align: .Center, style: st, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    ui_glyph(mut v, "icon", UI_ICON_MACRO, 18.0, if b.enabled { p.soft } else { p.muted })
+                    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                        let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, if b.enabled { p.text } else { p.muted })
+                        v.text("input", ui_script_name(b.input), ink)
+                        ui_note(mut v, "action", "runs ${ui_script_name(b.action)}")
+                    }
+                    ui_switch(mut v, "on", "Enable ${ui_script_name(b.input)}", b.enabled, .ToggleMacro(i))
+                    ui_icon_button(mut v, "remove", UI_ICON_DELETE, "Remove ${ui_script_name(b.input)}", 32.0, 15.0, p.muted, .RemoveMacro(i))
+                }
+            }
+        }
+    }
+}
+
+/// File name of a macro script path without its ".js".
+pub fn ui_script_name(path: str) -> str {
+    let clean = path.replace("\\", "/")
+    let at = clean.rfind("/") ?? clean.len()
+    let base = if at < clean.len() { clean[at + 1u64..clean.len()].clone() } else { clean }
+    if base.ends_with(".js") { base[0u64..base.len() - 3u64].clone() } else { base }
+}
+
+fn ui_switch(mut v: ui.View<UiMsg>, key: str, label: str, on: bool, move msg: UiMsg) {
+    let p = ui_pal()
+    let st = v.style(ui.Style { bg: .Some(if on { p.red } else { p.field }), border_w: 1.0, border: .Some(if on { p.red } else { p.edge }), pad: ui.Insets.all(4.0) })
+    v.row(key, ui.Box { w: .Fixed(38.0), h: .Fixed(22.0), align: .Center, justify: if on { .End } else { .Start }, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        let dot = v.style(ui.Style { bg: .Some(if on { p.bg } else { p.soft }) })
+        v.rect("dot", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: dot })
+    }
+}
+
+// ---------------------------------------------------------------- Monitoring
+
+fn ui_draw_monitoring(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    v.col("monitoring", ui.Box { h: .Fixed(h) }) { mut v =>
+        ui_header(mut v, "Monitoring") { mut v =>
+            v.space()
+            ui_link(mut v, "sense", "refresh", .RefreshSensors)
+        }
+        v.scroll("body", ui_body_box(h)) { mut v =>
+            match s.sensors {
+                .None => ui_note(mut v, "sense_none", "sensors have not been read yet."),
+                .Some(rep) => {
+                    ui_section(mut v, "temp_head", "Temperatures", "")
+                    if rep.temperatures.len() == 0u64 {
+                        ui_note(mut v, "temp_none", "no temperature sensors available. only NVIDIA GPUs report one.")
+                    } else {
+                        v.row("temps", ui.Box { gap: UI_CARD_GAP }) { mut v =>
+                            for i in 0..rep.temperatures.len() {
+                                ui_temp_card(mut v, i, rep.temperatures[i])
+                            }
+                        }
+                    }
+                    if rep.fans.len() > 0u64 {
+                        ui_section(mut v, "fan_head", "Fans", "")
+                        for i in 0..rep.fans.len() {
+                            ui_fact(mut v, "fan${i}", rep.fans[i].name, "${rep.fans[i].rpm} RPM")
+                        }
+                    }
+                    ui_section(mut v, "sys_head", "System", "")
+                    let card = ui_card_style(mut v, false)
+                    v.col("facts", ui.Box { gap: 16.0, max_w: std.f32.min(w - UI_PAD * 2.0, 760.0), style: card, pad: ui.Insets.all(18.0) }) { mut v =>
+                        if rep.info is .Some(info) {
+                            ui_fact(mut v, "cpu", "processor", info.cpu_name.trim())
+                            ui_fact(mut v, "ram", "memory", "${(info.ram_mb + 512u64) / 1024u64} GB")
+                        }
+                        for i in 0..rep.gpu_names.len() {
+                            ui_fact(mut v, "gpu${i}", if i == 0u64 { "graphics" } else { "" }, rep.gpu_names[i])
+                        }
+                        if rep.motherboard is .Some(m) {
+                            ui_fact(mut v, "board", "motherboard", "${m.manufacturer} ${m.product}")
+                        }
+                        if rep.info is .Some(info) {
+                            ui_fact(mut v, "os", "Windows", info.os_version)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// "Label ........ value" row.
+fn ui_fact(mut v: ui.View<UiMsg>, key: str, label: str, value: str) {
+    let p = ui_pal()
+    v.row(key, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        let name = ui_ink(mut v, 13.0, UI_FACE_TEXT, p.muted)
+        v.text("name", label, name)
+        v.space()
+        let ink = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.text)
+        v.text("value", ui_fit(value, 70u64), ink)
+    }
+}
+
+fn ui_temp_card(mut v: ui.View<UiMsg>, i: u64, t: Temperature) {
+    let p = ui_pal()
+    let hot = if t.celsius >= 85 { p.red } else if t.celsius >= 70 { p.sand } else { p.soft }
+    let level = std.f32.clamp(t.celsius.to_f32() / 100.0, 0.0, 1.0)
+    let st = ui_card_style(mut v, false)
+    v.row("temp${i}", ui.Box { w: .Fixed(240.0), h: .Fixed(104.0), gap: 16.0, align: .Center, style: st, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.canvas_static("dial", ui.Size { w: 68.0, h: 68.0 }) { mut c =>
+            let mid = ui.canvas.Pt.new(34.0, 34.0)
+            let a: f32 = 0.75 * std.f32.PI
+            c.arc(mid, 29.0, a, a + 1.5 * std.f32.PI, ui.canvas.StrokeStyle { width: 6.0, ink: p.line, caps: 0u32 })
+            c.ring(mid, 29.0, a, a + 1.5 * std.f32.PI, level, ui.canvas.StrokeStyle { width: 6.0, ink: hot, caps: 0u32 })
+        }
+        v.decorative()
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            let big = ui_ink(mut v, 25.0, UI_FACE_BOLD, p.text)
+            v.text("value", "${t.celsius} °C", big)
+            ui_note(mut v, "name", t.name)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- LCD
+
+fn ui_draw_lcd(s: UiState, mut v: ui.View<UiMsg>, h: f32) {
+    let p = ui_pal()
+    v.col("lcd", ui.Box { h: .Fixed(h) }) { mut v =>
+        ui_header(mut v, "LCD") { mut _v => () }
+        v.scroll("body", ui_body_box(h)) { mut v =>
+            ui_section(mut v, "lcd_head", "Profiles", "what your LCD devices show.")
+            if s.lcd_store.profiles.len() == 0u64 {
+                ui_note(mut v, "lcd_none", "no LCD profiles yet. add them to lcd_profiles.json.")
+            }
+            for i in 0..s.lcd_store.profiles.len() {
+                let pr = s.lcd_store.profiles[i]
+                let on = pr.name == s.lcd_store.active
+                let st = ui_card_style(mut v, on)
+                v.row("lcdrow${i}", ui.Box { h: .Fixed(66.0), gap: 14.0, align: .Center, style: st, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    ui_glyph(mut v, "icon", UI_ICON_SCREEN, 20.0, p.soft)
+                    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                        let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, p.text)
+                        v.text("name", ui_fit(pr.name, 40u64), ink)
+                        ui_note(mut v, "face", if pr.device.is_empty() { pr.face } else { "${pr.face} on ${pr.device}" })
+                    }
+                    if on {
+                        ui_stamp(mut v, "active", "ACTIVE", 11.0)
+                    } else {
+                        ui_fill_button(mut v, "lcd_apply", "Apply", p.red, .ApplyLcdProfile(pr.name.clone()))
+                    }
+                    ui_icon_button(mut v, "lcd_rm", UI_ICON_DELETE, "Remove ${pr.name}", 32.0, 15.0, p.muted, .RemoveLcdProfile(pr.name.clone()))
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- dialogs
+
+/// Dimmed backdrop with a centered `w` x `h` panel; clicking outside sends `close`.
+fn ui_modal(mut v: ui.View<UiMsg>, key: str, w: f32, h: ui.Sizing, move close: Option<UiMsg>, body: |mut ui.View<UiMsg>| -> ()) {
+    let p = ui_pal()
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.66)) })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear })
+        if move close is .Some(msg) { v.on_click(move msg) }
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.row("middle", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+                let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.bg), border_w: 1.0, border: .Some(p.edge.with_alpha(0.6)), clip_children: true })
+                v.col("panel", ui.Box { w: .Fixed(w), h, style: st }) { mut v =>
+                    v.describe_dialog()
+                    body(mut v)
+                }
+            }
+        }
+    }
+}
+
+fn ui_draw_settings(s: UiState, mut v: ui.View<UiMsg>, vw: f32, vh: f32) {
+    let p = ui_pal()
+    let w = std.f32.min(vw - 80.0, 1040.0)
+    let h = std.f32.min(vh - 80.0, 680.0)
+    let title: str = match s.settings_tab {
+        .General => "General",
+        .Params => "Plugin Parameters",
+        .Folders => "Plugin Folders",
+        .About => "About",
+    }
+    ui_modal(mut v, "settings", w, .Fixed(h), .Some(.CloseSettings)) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseSettings)
+        v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let side = v.style(ui.Style { bg: .Some(p.card), pad: ui.Insets.all(16.0) })
+            v.col("menu", ui.Box { w: .Fixed(224.0), h: .Fill, gap: 5.0, style: side }) { mut v =>
+                let big = ui_ink(mut v, 20.0, UI_FACE_COND, p.text)
+                v.text("name", "SETTINGS", big)
+                v.spacer("gap0", .Fixed(0.0), .Fixed(6.0))
+                let group = ui_ink(mut v, 12.0, UI_FACE_TEXT, p.muted)
+                v.text("group_app", "application", group)
+                ui_set_item(mut v, "set_general", "General", s.settings_tab is .General, .OpenSettings(.General))
+                ui_set_item(mut v, "set_about", "About", s.settings_tab is .About, .OpenSettings(.About))
+                v.spacer("gap1", .Fixed(0.0), .Fixed(6.0))
+                v.text("group_plug", "plugins", group)
+                ui_set_item(mut v, "set_params", "Parameters", s.settings_tab is .Params, .OpenSettings(.Params))
+                ui_set_item(mut v, "set_folders", "Folders", s.settings_tab is .Folders, .OpenSettings(.Folders))
+                v.spacer("gap2", .Fixed(0.0), .Fill)
+                ui_link(mut v, "quit", "quit bloodrgb", .Quit)
+            }
+            v.col("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.row("bar", ui.Box { h: .Fixed(50.0), align: .Center, pad: ui.Insets { left: 24.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                    let head = ui_ink(mut v, 18.0, UI_FACE_COND, p.text)
+                    v.text("title", std.text.ascii_upper_str(title), head)
+                    v.describe_heading()
+                    v.space()
+                    ui_icon_button(mut v, "close", UI_ICON_CLOSE, "Close settings", 34.0, 16.0, p.text, .CloseSettings)
+                }
+                let line = v.style(ui.Style { bg: .Some(p.line) })
+                v.rect("bar_line", ui.Box { h: .Fixed(1.0), style: line })
+                v.scroll("body", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets.all(24.0) }) { mut v =>
+                    match s.settings_tab {
+                        .General => ui_draw_set_general(s, mut v),
+                        .Params => ui_draw_set_params(s, mut v),
+                        .Folders => ui_draw_set_folders(s, mut v),
+                        .About => ui_draw_set_about(s, mut v),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ui_set_item(mut v: ui.View<UiMsg>, key: str, label: str, on: bool, move msg: UiMsg) {
+    let p = ui_pal()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, UI_FACE_MEDIUM),
+        color: .Some(if on { p.bg } else { p.soft }),
+        hover_color: .Some(if on { p.bg } else { p.text }),
+        bg: .Some(if on { p.red } else { ui.Color.clear() }),
+        hover_bg: .Some(if on { p.red } else { p.hover }),
+        pad: ui_mid_pad(14.0, 32.0, 13.0),
+    })
+    v.button_box(key, label, .Fill, .Fixed(32.0), st, move msg)
+}
+
+fn ui_draw_set_general(s: UiState, mut v: ui.View<UiMsg>) {
+    ui_fact(mut v, "effect", "effect", "${ui_effect_label(s)} (${ui_effect_spec(s)})")
+    ui_fact(mut v, "brightness", "brightness", "${clamp_brightness(s.brightness)}%")
+    ui_fact(mut v, "canvas", "canvas", "${s.settings.layout.global_w} x ${s.settings.layout.global_h}, ${s.settings.layout.entries.len()} placed")
+    ui_fact(mut v, "playlist", "playlist", if s.settings.playlist.is_empty() { "none" } else { s.settings.playlist })
+    ui_fact(mut v, "target", "lighting", ui_target_line(s))
+    ui_fact(mut v, "status", "last frame", s.status)
+    ui_fact(mut v, "counts", "frames sent", "${s.frames} (${s.writes} writes)")
+}
+
+/// Parameter overrides: one row each with Edit and Remove, then the add form.
+fn ui_draw_set_params(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    v.col("params", ui.Box { gap: 10.0 }) { mut v =>
+        ui_note(mut v, "params_about", "values that replace a plugin's own defaults, written as JSON: 60, true or \"Canvas\".")
+        if s.settings.params.len() == 0u64 {
+            ui_note(mut v, "params_none", "no parameter overrides.")
+        }
+        for i in 0..s.settings.params.len() {
+            let pr = s.settings.params[i]
+            v.row("prow${i}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let ink = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.text)
+                v.text("ptext${i}", "${pr.plugin}.${pr.property} = ${pr.value}", ink)
+                v.space()
+                ui_fill_button(mut v, "pedit${i}", "Edit", p.field, .EditParam(i))
+                ui_fill_button(mut v, "prem${i}", "Remove", p.field, .RemoveParam(i))
+            }
+        }
+        v.row("padd_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let padd_plugin = ui_field_box(mut v, .Fill, 34.0, s.param_plugin_f.value.is_empty())
+            ui_text_input(mut v, "padd_plugin", "Plugin", s.param_plugin_f, UI_FIELD_PLUGIN, padd_plugin)
+            let padd_property = ui_field_box(mut v, .Fill, 34.0, s.param_property_f.value.is_empty())
+            ui_text_input(mut v, "padd_property", "Property", s.param_property_f, UI_FIELD_PROPERTY, padd_property)
+            let padd_value = ui_field_box(mut v, .Fill, 34.0, s.param_value_f.value.is_empty())
+            ui_text_input(mut v, "padd_value", "Value", s.param_value_f, UI_FIELD_VALUE, padd_value)
+            ui_fill_button(mut v, "padd", "Save", p.red, .AddParamFromFields)
+        }
+    }
+}
+
+fn ui_draw_set_folders(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    ui_note(mut v, "dirs_about", "folders searched for plugins. change them by starting with: bloodrgb ui --dir FOLDER")
+    for i in 0..s.plugin_dirs.len() {
+        let ink = ui_ink(mut v, 13.5, UI_FACE_TEXT, p.text)
+        v.text("dir${i}", s.plugin_dirs[i], ink)
+    }
+}
+
+fn ui_draw_set_about(s: UiState, mut v: ui.View<UiMsg>) {
+    ui_note(mut v, "about_1", "bloodrgb is a free, local-only SignalRGB alternative written in Blood.")
+    ui_note(mut v, "about_2", "no accounts, no cloud, no Pro features.")
+    ui_fact(mut v, "plugins", "plugins loaded", "${s.plugins.len()}")
+    ui_fact(mut v, "hid", "HID interfaces", "${s.devices.len()}")
+}
+
+fn ui_draw_welcome(mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    ui_modal(mut v, "welcome", 480.0, .Hug, .None) { mut v =>
+        v.col("words", ui.Box { gap: 12.0, pad: ui.Insets.all(28.0) }) { mut v =>
+            ui_mark(mut v, "mark", 44.0)
+            let big = ui_ink(mut v, 24.0, UI_FACE_COND, p.text)
+            v.text("welcome_title", "WELCOME TO BLOODRGB", big)
+            v.describe_heading()
+            ui_note(mut v, "welcome_1", "coming from SignalRGB? everything is where you expect it.")
+            ui_note(mut v, "welcome_2", "pick what to light in Devices, choose an effect in Library, then tune it in Lighting.")
+            ui_note(mut v, "welcome_3", "no accounts, no cloud, no Pro features.")
+            v.spacer("gap", .Fixed(0.0), .Fixed(4.0))
+            ui_fill_button(mut v, "welcome_start", "get started", p.red, .FinishOnboarding)
+        }
+    }
+}

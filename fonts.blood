@@ -1,0 +1,33 @@
+/// The window's typefaces (`Fonts` service): OpenMono and Anton, the faces of
+/// blood-lang.org, compiled into the program and written to a folder at start
+/// because the UI host loads fonts from files.
+namespace bloodrgb
+
+extern service Fonts {
+    fn put(which: i32, path: std.ffi.CStr) -> i32 = "font_put"
+}
+
+/// File name of each embedded font, in the order of `g_fonts` in vendor/fonts_win.c.
+pub const FONT_FILES: [str; 5] = [
+    "openmono-400.ttf",
+    "openmono-500.ttf",
+    "openmono-700.ttf",
+    "openmono-cond-500.ttf",
+    "anton.ttf",
+]
+
+/// Folder the embedded fonts are written to.
+pub fn fonts_dir() -> str needs { std.sys.Env } { std.path.join(config_dir(), "fonts") }
+
+/// Makes embedded font `which` available in `dir` and returns its path; `.None`
+/// when it could not be written.
+pub fn font_file(dir: str, which: u64) -> Option<str> needs { Fonts, std.sys.Fs } {
+    if which >= FONT_FILES.len() { return .None }
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let path = std.path.join(dir, FONT_FILES[which])
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) ?? c""
+        if Fonts.put(which.to_i32(), c) != 1i32 { return .None }
+    }
+    .Some(path)
+}

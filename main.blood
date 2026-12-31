@@ -170,7 +170,7 @@ fn fire_effect_event(effect_name: str) needs { std.sys.Env, std.sys.Fs, std.sys.
     }
 }
 
-fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker, Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, WinRtLights, Mdns, NvBus } fails { std.sys.IoError } {
+fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker, Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 0 {
         print_usage()?
@@ -1693,7 +1693,7 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, http.WorkerLane, http.PipeLane, http.SseHub, http.Ticker } {
     try {
-        provide { Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, WinRtLights, Mdns, NvBus } {
+        provide { Qjs, Hid, Native, Serial, Sys, Bus, Macro, ui.WindowHost, Capture, Providers, OsEvents, RawUsb, Tray, HtmlFx, Splash, Fonts, WinRtLights, Mdns, NvBus } {
             dispatch()?
         }
         0

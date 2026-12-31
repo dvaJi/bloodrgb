@@ -300,33 +300,39 @@ Everything else is listed for later waves.
       window title polling; Foreground App Match title + TriggerOnLeave via persistent JS state
 
 ## 5. UI — WS-E
+- [x] SignalRGB-style shell (`ui_view.blood`): collapsible sidebar, player bar (prev / play / next, brightness),
+      Library (presets, effects, playlist, search), Lighting (live canvas, Effect | Layout panel, hue dial +
+      saturation/brightness + hex per color, save/delete presets, drag devices on the canvas), Devices (HID
+      interfaces merged per device), Macros (enable/remove bindings), Monitoring (GPU temperature, fans, system),
+      LCD, Settings dialog. Not offered because bloodrgb has no such feature: Discover, Cooling, accounts, Pro
+- [x] playback keeps the plugin open between frames (one `Initialize`, `Shutdown` on pause) and advances the
+      effect's tick; a plugin's own `device.pause` still blocks the window for that long
 - [x] native `pkg/ui` window (`bloodrgb ui`): HID device list, plugin list, effect choice for all native kinds,
       Start/Stop toggle with `.Tick` timer, Render-frame button, Quit, status line; headless tests cover draw
 - [x] real device binding: renders to the matched HID device with saved layout/params, sim fallback
       (status `(device)`/`(simulated)`); Refresh re-lists devices + rescans plugins; settings.json effect
       restore/persist on select/start
-- [x] brightness control (0..=100, -/+ and 25/50/75/100 buttons, canvas scaling) + live preview swatch/info
-- [x] `Settings.brightness` persisted (default 100; legacy files decode to 100); Settings page
+- [x] brightness slider (0..=100, canvas scaling) + live canvas preview
+- [x] `Settings.brightness` persisted (default 100; legacy files decode to 100); Settings dialog
       (read-only overview: effect, brightness, layout entries, param overrides, plugin dirs)
-- [x] layout editor page: select entry / "Use selected plugin" (creates from descriptor defaults),
+- [x] layout editor (Lighting → Layout): select entry / "Add <plugin>" (creates from descriptor defaults),
       X/Y ±5, scale ±0.1 (clamp 0.25..4.0), rotate 90°, flip H/V, auto-persist to settings.json
 - [x] editable settings: param overrides add (plugin/property/value text fields) + Remove per row, persisted;
       layout global size W/H ±8/±4 (clamp 8..1024 / 4..1024) persisted
-- [x] Main page presets row (up to 8 preset buttons, click applies + persists; non-menu specs kept in
+- [x] presets on Lighting and in Library (click applies + persists; non-menu specs kept in
       `custom_effect`); playlist controls Prev/Next/Restart with `name pos/n` display applying item effects
 - [x] playlist timed auto-advance on `.Tick`: `ui_playlist_tick` accumulates frame ms while running and
       advances playback in whole seconds (`advance_playback`, remainder carried), applying + persisting the
       new item's effect when it changes
 - [x] inline param edit: per-row `Edit` button loads the row into the plugin/property/value text
-      fields; Add replaces the matching plugin+property entry in place and persists
-- [x] LCD page (`UiPage.Lcd`, Settings → "LCD profiles"): lists `lcd_profiles.json` rows (`*` active
-      marker, `active: <name>`), Apply/Remove buttons persist via `ui_apply_lcd_at`/`ui_remove_lcd_at`
-- [x] first-run Welcome/onboarding page (`UiPage.Welcome`; `ui_main` opens on it while
-      `Settings.onboarding_done` is false; "Get started" sets the flag, returns to Main, persists)
+      fields; Save replaces the matching plugin+property entry in place and persists
+- [x] LCD page (`UiPage.Lcd`): lists `lcd_profiles.json` rows (ACTIVE tag), Apply/Remove buttons persist via `ui_apply_lcd_at`/`ui_remove_lcd_at`
+- [x] first-run Welcome dialog (`UiState.welcome`; `ui_main` opens with it while
+      `Settings.onboarding_done` is false; "Get started" sets the flag, closes it, persists)
 - [x] tray icon (`vendor/tray_win.c` + `tray.blood`, dyn Win32 hidden message window + Shell_NotifyIconW):
       tooltip (`tray_set_tip`), right-click menu Show/Exit, left-click Show, polled events; `bloodrgb tray
       [SECONDS]` (live: started/stopped); `ui_main` starts the tray and quits on Exit
-- [x] animated splash: `vendor/splash_win.c` + `splash.blood` — borderless topmost GDI window (420x220, hue-cycling progress bar + title) shown for 1.2 s before the main window; skip with `BLOODRGB_NO_SPLASH=1`
+- [x] animated splash: `vendor/splash_win.c` + `splash.blood` — borderless topmost GDI window (420x220, Blood wordmark + hatched progress bar) shown for 1.2 s before the main window; skip with `BLOODRGB_NO_SPLASH=1`
 
 ## 6. Cloud, accounts, store, updates — out of scope (100% free, local-only)
 bloodrgb intentionally ships no cloud features: no accounts/Firebase auth, no Pro gating, no marketplace

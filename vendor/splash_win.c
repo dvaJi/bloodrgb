@@ -14,69 +14,113 @@
 static int64_t g_elapsed = 0;
 static int64_t g_duration = 0;
 
+void font_load_gdi(void); // fonts_win.c
+
+#define SPLASH_BG RGB(10, 10, 10)
+#define SPLASH_RED RGB(220, 31, 58)
+
+static void splash_fill(HDC dc, int x0, int y0, int x1, int y1, COLORREF color) {
+    RECT r = { x0, y0, x1, y1 };
+    HBRUSH b = CreateSolidBrush(color);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+// The bloodrgb mark's drop (assets/icon.svg), `h` pixels high with its top left at
+// (x, y), over a `gap` wide rim of the background.
+static void splash_drop(HDC dc, double x, double y, double h, double gap, COLORREF color) {
+    enum { SS = 8 }; // samples per pixel side: plain GDI has no smooth edges
+    double r = h / 2.95, cx = x + r, cy = y + h - r, tip = y;
+    double sn = r / (cy - tip);              // sine of half the tip's angle
+    double cs = sqrt(1.0 - sn * sn);
+    double join = cy - r * sn;               // where the sides meet the belly
+    for (int py = (int)(y - gap) - 1; py <= (int)(y + h + gap) + 1; py++) {
+        for (int px = (int)(x - gap) - 1; px <= (int)(x + 2 * r + gap) + 1; px++) {
+            int in = 0, rim = 0;
+            for (int s = 0; s < SS * SS; s++) {
+                double sx = px + (s % SS + 0.5) / SS, sy = py + (s / SS + 0.5) / SS;
+                double belly = sqrt((sx - cx) * (sx - cx) + (sy - cy) * (sy - cy)) - r;
+                double side = fabs(sx - cx) * cs - (sy - tip) * sn;
+                double d = sy < join && side < belly ? side : belly;
+                if (d <= 0) in++;
+                else if (d <= gap) rim++;
+            }
+            if (!in && !rim) continue;
+            COLORREF under = GetPixel(dc, px, py);
+            int rest = SS * SS - in - rim, n = SS * SS;
+            SetPixelV(dc, px, py, RGB(
+                (GetRValue(color) * in + GetRValue(SPLASH_BG) * rim + GetRValue(under) * rest) / n,
+                (GetGValue(color) * in + GetGValue(SPLASH_BG) * rim + GetGValue(under) * rest) / n,
+                (GetBValue(color) * in + GetBValue(SPLASH_BG) * rim + GetBValue(under) * rest) / n));
+        }
+    }
+}
+
+// Slanted lines through the bar (x0..x1, y0..y1), as on blood-lang.org.
+static void splash_hatch(HDC dc, int x0, int y0, int x1, int y1, COLORREF color) {
+    if (x1 <= x0) return;
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, x0, y0, x1, y1);
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    SelectObject(dc, pen);
+    int h = y1 - y0;
+    for (int x = x0 - h - (x0 % 5); x < x1; x += 5) {
+        MoveToEx(dc, x, y1, NULL);
+        LineTo(dc, x + h, y0);
+    }
+    RestoreDC(dc, saved);
+    DeleteObject(pen);
+}
+
 static void splash_paint(HWND hwnd) {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(hwnd, &ps);
-    if (!dc) return;
+    HDC screen = BeginPaint(hwnd, &ps);
+    if (!screen) return;
     RECT rc;
     GetClientRect(hwnd, &rc);
-    int w = rc.right - rc.left;
-    int h = rc.bottom - rc.top;
-    HBRUSH bg = CreateSolidBrush(RGB(16, 16, 20));
-    FillRect(dc, &rc, bg);
-    DeleteObject(bg);
+    int w = rc.right;
+    int h = rc.bottom;
+    // Drawn off screen first: the frame repaints 60 times a second.
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
+    HGDIOBJ old_bmp = SelectObject(dc, bmp);
+    splash_fill(dc, 0, 0, w, h, SPLASH_BG);
 
     double p = g_duration > 0 ? (double)g_elapsed / (double)g_duration : 1.0;
     if (p < 0.0) p = 0.0;
     if (p > 1.0) p = 1.0;
 
-    int segs = 64;
-    int bar_y = h - 46;
-    int bar_h = 10;
-    int bar_x = 30;
-    int bar_w = w - 60;
-    double phase = (double)g_elapsed / 700.0;
-    for (int i = 0; i < segs; i++) {
-        double hdeg = fmod((phase + (double)i / (double)segs) * 360.0, 360.0);
-        double c = 0.85;
-        double x = c * (1.0 - fabs(fmod(hdeg / 60.0, 2.0) - 1.0));
-        double r = 0.0, g = 0.0, b = 0.0;
-        if (hdeg < 60.0) { r = c; g = x; }
-        else if (hdeg < 120.0) { r = x; g = c; }
-        else if (hdeg < 180.0) { g = c; b = x; }
-        else if (hdeg < 240.0) { g = x; b = c; }
-        else if (hdeg < 300.0) { r = x; b = c; }
-        else { r = c; b = x; }
-        int px0 = bar_x + (bar_w * i) / segs;
-        int px1 = bar_x + (bar_w * (i + 1)) / segs;
-        RECT sr = { px0, bar_y, px1, bar_y + bar_h };
-        HBRUSH br = CreateSolidBrush(RGB((int)(r * 255.0), (int)(g * 255.0), (int)(b * 255.0)));
-        FillRect(dc, &sr, br);
-        DeleteObject(br);
-    }
-    int fill_w = (int)(bar_w * p);
-    RECT pr = { bar_x + fill_w, bar_y, bar_x + bar_w, bar_y + bar_h };
-    HBRUSH dark = CreateSolidBrush(RGB(16, 16, 20));
-    FillRect(dc, &pr, dark);
-    DeleteObject(dark);
-
-    HFONT font = CreateFontW(-34, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    HFONT old = (HFONT)SelectObject(dc, font);
+    HFONT word = CreateFontW(-52, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Anton");
+    HFONT text = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"OpenMono Kinky");
+    HGDIOBJ old = SelectObject(dc, word);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(240, 240, 246));
-    RECT tr = { 0, 40, w, 100 };
-    DrawTextW(dc, L"bloodrgb", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SetTextColor(dc, SPLASH_RED);
+    RECT tr = { 90, 34, w, 114 };
+    DrawTextW(dc, L"BLOODRGB", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    splash_drop(dc, 46, 49, 49, 0.0, RGB(47, 107, 255));
+    splash_drop(dc, 39, 49, 49, 1.6, RGB(34, 197, 94));
+    splash_drop(dc, 32, 49, 49, 1.6, SPLASH_RED);
 
-    HFONT font2 = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    SelectObject(dc, font2);
-    SetTextColor(dc, RGB(150, 150, 165));
-    RECT sr2 = { 0, 96, w, 124 };
-    DrawTextW(dc, L"free  \u00B7  local  \u00B7  in Blood", -1, &sr2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, text);
+    SetTextColor(dc, RGB(138, 138, 138));
+    RECT sr = { 32, 116, w, 142 };
+    DrawTextW(dc, L"free, local, written in Blood.", -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    int x0 = 32, x1 = w - 32, y0 = h - 44, y1 = h - 32;
+    int at = x0 + (int)((x1 - x0) * p);
+    splash_hatch(dc, at, y0, x1, y1, RGB(58, 58, 58));
+    splash_fill(dc, x0, y0, at, y1, SPLASH_RED);
+    splash_hatch(dc, x0, y0, at, y1, RGB(136, 22, 39));
+
     SelectObject(dc, old);
-    DeleteObject(font);
-    DeleteObject(font2);
+    DeleteObject(word);
+    DeleteObject(text);
+    BitBlt(screen, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
     EndPaint(hwnd, &ps);
 }
 
@@ -97,6 +141,7 @@ int32_t splash_show(int32_t duration_ms) {
     if (duration_ms <= 0) return 0;
     char env[8];
     if (GetEnvironmentVariableA("BLOODRGB_NO_SPLASH", env, (DWORD)sizeof(env)) > 0) return 0;
+    font_load_gdi();
     HINSTANCE inst = GetModuleHandleA(NULL);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));

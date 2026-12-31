@@ -102,12 +102,17 @@ static DWORD WINAPI tray_thread(LPVOID param) {
         InterlockedExchange(&g_ready, 2);
         return 0;
     }
-    g_icon = LoadIconA(NULL, IDI_APPLICATION);
+    // The program's own icon (assets/bloodrgb.ico, resource 1) at the tray's size.
+    HICON own = (HICON)LoadImageW(wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    g_icon = own ? own : LoadIconA(NULL, IDI_APPLICATION);
     NOTIFYICONDATAW nid;
     tray_fill_nid(&nid, g_hwnd, L"bloodrgb");
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
         DestroyWindow(g_hwnd);
         g_hwnd = NULL;
+        if (own) DestroyIcon(own);
+        g_icon = NULL;
         InterlockedExchange(&g_ready, 2);
         return 0;
     }
@@ -119,6 +124,8 @@ static DWORD WINAPI tray_thread(LPVOID param) {
         DispatchMessageW(&m);
     }
     Shell_NotifyIconW(NIM_DELETE, &nid);
+    if (own) DestroyIcon(own);
+    g_icon = NULL;
     if (g_hwnd) {
         DestroyWindow(g_hwnd);
         g_hwnd = NULL;
