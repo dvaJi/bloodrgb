@@ -391,9 +391,9 @@ fn ui_stepper(mut v: ui.View<UiMsg>, key: str, label: str, value: str, minus: (s
 
 // ---------------------------------------------------------------- effect art
 
-/// Color of the effect picture at canvas pixel (x, y). Screen Ambience and Audio
-/// have no fixed picture, so they get a stand-in.
-fn ui_art_rgb(e: Effect, x: u32, y: u32, tick: u32) -> (u8, u8, u8) {
+/// Color of the effect picture at canvas pixel (x, y). Screen Ambience and the
+/// audio kinds have no fixed picture, so they get a stand-in (`gw` x `gh` canvas).
+pub fn ui_art_rgb(e: Effect, x: u32, y: u32, gw: u32, gh: u32, tick: u32) -> (u8, u8, u8) {
     match e.kind {
         .Ambience => {
             let band: u32 = (x * 7u32 + y * 3u32) % 120u32
@@ -401,6 +401,21 @@ fn ui_art_rgb(e: Effect, x: u32, y: u32, tick: u32) -> (u8, u8, u8) {
             ((30u32 + k).to_u8(), (60u32 + k * 2u32).to_u8(), (150u32 + k).to_u8())
         },
         .Audio => hue_rgb(x * 10u32),
+        .AudioSpectrum => {
+            // Eight sample bars, low to high, in the effect's own two colors.
+            let bar: u32 = if gw == 0u32 || x >= gw { 7u32 } else { x * 8u32 / gw }
+            let tall: [u32; 8] = [90u32, 70u32, 80u32, 50u32, 60u32, 35u32, 45u32, 25u32]
+            if (gh - (if y > gh { gh } else { y })) * 100u32 > gh * tall[bar.to_u64()] {
+                (0u8, 0u8, 0u8)
+            } else {
+                let inv: u32 = 7u32 - bar
+                (
+                    ((e.r.to_u32() * inv + e.r2.to_u32() * bar) / 7u32).to_u8(),
+                    ((e.g.to_u32() * inv + e.g2.to_u32() * bar) / 7u32).to_u8(),
+                    ((e.b.to_u32() * inv + e.b2.to_u32() * bar) / 7u32).to_u8(),
+                )
+            }
+        },
         _ => effect_color(e, x, y, tick),
     }
 }
@@ -412,14 +427,14 @@ const UI_MESH_EDGES: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.
 /// A `w` x `h` picture of `e` over a `gw` x `gh` canvas, as a shaded mesh in its
 /// own clipped box named `key`.
 fn ui_art(mut v: ui.View<UiMsg>, key: str, e: Effect, w: f32, h: f32, gw: u32, gh: u32, tick: u32, percent: i32) {
-    let flat = e.kind is .Solid || e.kind is .Breathing || e.kind is .ColorCycle || e.kind is .Scanner
+    let flat = e.kind is .Solid || e.kind is .Breathing || e.kind is .ColorCycle
     let cols: u32 = if flat || e.kind is .Wave { 1u32 } else if gw > 64u32 { 64u32 } else { gw }
-    let rows: u32 = if flat || e.kind is .Gradient || e.kind is .Audio { 1u32 } else if gh > 16u32 { 16u32 } else { gh }
+    let rows: u32 = if flat || e.kind is .Gradient || e.kind is .Audio || e.kind is .Scanner { 1u32 } else if gh > 16u32 { 16u32 } else { gh }
     let level: f32 = clamp_brightness(percent).to_f32() / 100.0
     let inks: Vec<ui.Color> = []
     for y in 0u32..rows + 1u32 {
         for x in 0u32..cols + 1u32 {
-            let (r, g, b) = ui_art_rgb(e, x * gw / cols, y * gh / rows, tick)
+            let (r, g, b) = ui_art_rgb(e, x * gw / cols, y * gh / rows, gw, gh, tick)
             inks.push(ui.Color.srgb(ui_scale_byte(r, level), ui_scale_byte(g, level), ui_scale_byte(b, level), 1.0))
         }
     }

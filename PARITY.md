@@ -18,7 +18,7 @@ matching (done) · **WS-AD** mDNS browse/parse for network discovery (done) · *
 bus backend + JS `bus` shim (done) · **WS-AF** NVAPI GPU I2C/identity transport (done) · **WS-AG** host
 SMBus plugin `Scan(bus)` discovery + bound-bus render in CLI/UI (done) · **WS-AH** NVIDIA GPU
 FreeAddressBus host (private NvAPI Ex transport + GPU bus shim/CLI/UI) (done).
-Round 3 (done, OpenRGB/freeRGB cross-app review): **WS-AI** OpenRGB SDK protocol + server/client ·
+Round 3 (done, OpenRGB/freeRGB cross-app review): **WS-AI** OpenRGB SDK interop (dropped) ·
 **WS-AJ** native network LEDs LIFX/Yeelight/E1.31/DDP/WLED · **WS-AK** native Gigabyte RGB Fusion 2 USB
 mainboard controller · **WS-AL** freeRGB-style effects (colorcycle/radial/scanner/twinkle + 8-band
 audio_spectrum).
@@ -383,35 +383,16 @@ auto-updater. (The cloud-catalog fetch experiment was removed.)
 Reference: OpenRGB master (Documentation/OpenRGBSDK.md, Controllers/) and freeRGB main (`crates/freergb-net`,
 `gigabyte_fusion2.rs`, effects); live local verification.
 
-- [x] **WS-AI** OpenRGB SDK protocol + server/client (`openrgb.blood`, `openrgb_tests.blood`, 17 tests):
-      ORGB framing, controller data block encode/parse for protocol versions 0..=5 (modes with v3 parameter
-      count, zones incl. matrix + v4 segments + v5 flags, LEDs, RGBA colors, v5 display-name/flags tail,
-      description correctly encoded), update packets (UPDATELEDS / UPDATEZONELEDS / UPDATESINGLELED 8-byte
-      layout / UPDATEMODE size+index+raw / SETCUSTOMMODE empty / RESCAN), protocol-version negotiation,
-      empty profile/plugin replies; `orgb_client_list` + `orgb_client_run` (Direct/Custom per-LED mode
-      selection, per-frame `UpdateLEDs` from `make_canvas`, optional `UpdateMode` restore);
-      `orgb_server_run` (sequential clients, `--clients N`, updates applied to an in-memory controller list,
-      optional `--dl` Windows Dynamic Lighting LampArray sink via `wdl_set_canvas`);
-      CLI `openrgb-server [--port --host --leds --name --dl --clients]`, `openrgb-devices [HOST] [PORT]`,
-      `openrgb-run ... [--controller N|--all] [--effect SPEC] [--frames N] [--fps N] [--no-restore]`.
-      Live loopback (`ORGB_LIVE_OK`, independent Node.js ORGB peers): Blood server <-> Node client
-      (version 5, controller data for "Test Strip" 4 LEDs/1 zone/Direct 0x20, SETCUSTOMMODE, UPDATELEDS,
-      UPDATEZONELEDS zone 0, UPDATESINGLELED led 2 #112233, RESCAN, 3 updates, served 1 client);
-      Blood client -> Node server (`openrgb-devices` parsed 243-byte v5 block: name/vendor/Direct/zone/4 LEDs;
-      `openrgb-run --all --frames 3` sent SETCUSTOMMODE, 3× UPDATELEDS n=4 first=255,0,0, UPDATEMODE restore)
-- [~] OpenRGB SDK gaps: protocol 6 (unique controller IDs, ACK, settings/profile managers) unsupported —
-      client requests v5; client reads are blocking (a v0 server that ignores PROTOCOL_VERSION would hang);
-      server serves only the virtual strip / Dynamic Lighting LampArrays, not HID-plugin devices, and handles
-      clients sequentially; profiles and plugins are answered as empty lists; no TLS/auth (same as OpenRGB)
+- **WS-AI** OpenRGB SDK server/client: dropped. It needs OpenRGB running next to bloodrgb and nothing else used it.
 - [x] **WS-AJ** native network LEDs (`netleds.blood`, `netleds_tests.blood`, 19 tests): LIFX LAN (36-byte
       header, SetColor 49 B with HSBK + K 3500, SetLightPower 42 B, one power-on + changed-colour / 5 s repeat),
-      Yeelight JSON lines over TCP 55443 (`set_power`, `set_rgb` CRLF, 100 ms colour gap), DDP UDP 4048
+      Yeelight JSON lines over TCP 55443 (`set_scene` colour + brightness CRLF, about one a second), DDP UDP 4048
       (RGB/RGBW channel packing w=min, 1440-byte chunks, seq 1..15, PUSH on last, BE offset/len), E1.31 UDP
       5568 (170 RGB / 128 RGBW pixels per 512-channel universe, pixels never span universes, 0x7000 length
       fields, CID/source/priority 100/options/sequence, 3 terminated black rounds on release), WLED HTTP
       `GET /json/info` parse (count/rgbw/ver) then DDP; `network.json` store (`NetLedDevice`, max 32, local
       private/loopback/link-local IPv4 not .255, protocol/leds/universe/rgbw rules, overlap detection,
-      atomic save, invalid store -> empty) seeded in `config_dir()`; CLI `netleds list|add|remove|probe|run`;
+      atomic save, invalid store refused and left unchanged) seeded in `config_dir()`; CLI `netleds list|add|remove|probe|run`;
       live loopback (`NETLEDS_RECV_OK`, independent Node receivers on all five protocols): probe WLED
       count=6 rgbw=false v0.15.0, `run --all --frames 2` -> 5 devices/13 packets, receiver validated
       ddp=4, e131=2 data + e131term=3, lifxPower=1/lifxColor=1, yeelight=2, wledInfo=2/wledDdp=4
@@ -439,7 +420,7 @@ Reference: OpenRGB master (Documentation/OpenRGBSDK.md, Controllers/) and freeRG
       (hashed 48-tick phases, 12-tick fade, deterministic u64 hash), `audio_spectrum`/`spectrum[#low[#high]]`
       (8-band Goertzel capture 60..3400 Hz returned packed u64, bottom-up bars coloured low->high, injected
       band canvas unit-tested), labels/wire names in UI/MCP/CLI display, CLI smoke all 5 specs via `run --sim`
-      (32 writes each); full suite 393 tests; live audio probe returns 8 bands (machine input is silent)
+      (32 writes each); full suite 382 tests; live audio probe returns 8 bands (machine input is silent)
 - [~] effect gaps: new kinds are custom-spec/CLI/MCP only (UI menu stays the original six tiles); no
       timeline/layers effects; audio capture opens the recording device per frame (40 ms burst probe, no
       continuous FFT thread); audio_spectrum output verifies structurally on a silent input

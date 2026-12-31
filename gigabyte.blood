@@ -481,83 +481,76 @@ pub fn fusion2_probe_all() -> Vec<FusionProbe> needs { Hid } {
     out
 }
 
-/// Drives one Fusion 2 controller for `frames` ticks of `effect` at `fps`
-/// (0 = no pacing) and returns `(feature_reports_sent, ok)`.
-///
-/// `leds` holds the LED count per header (missing entries are 0; at most six,
-/// headers beyond the variant's channels must be 0). Validation happens before
-/// any device access. The flow mirrors freeRGB's device: read info (0x60),
-/// decode orders with safe defaults for unselected headers 0/1, read extended
-/// calibration (0x61) for six-channel IT5711, optionally update strip-length
-/// classes (0x34) only when `write_lengths` and the classes changed, take
-/// direct-mode ownership (0x32 mask), stream direct colour packets (19 LEDs
-/// each), then release ownership with mode 0 when `restore` is set. The HID
-/// handle is closed exactly once on every exit. On a send failure after direct
-/// mode was taken, a best-effort volatile release (mode 0) is sent before
-/// returning `ok == false`.
-pub fn fusion2_run(
-    path: str,
-    vid: u32,
-    pid: u32,
-    leds: Vec<u32>,
-    effect: Effect,
-    frames: u32,
-    fps: u32,
-    write_lengths: bool,
-    restore: bool,
-) -> (u64, bool) needs { Hid, std.sys.Clock } {
+/// Parses a `--leds` list: one count per header, an empty entry meaning 0, so
+/// ",30" drives header 1. None for an empty list, anything but digits and commas,
+/// or a count that does not fit.
+pub fn fusion2_parse_leds(list: str) -> Option<Vec<u32>> {
+    if list.is_empty() { return .None }
+    let out: Vec<u32> = []
+    for part in list.split(",") {
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < part.len() {
+            let c = part.byte(i).to_u64()
+            if c < 48u64 || c > 57u64 { return .None }
+            n = n * 10u64 + c - 48u64
+            if n > 65535u64 { return .None }
+            i += 1u64
+        }
+        out.push(n.to_u32())
+    }
+    .Some(out)
+}
+
+/// One opened controller. `handle` is 0 when it was never opened, `owned` is true
+/// while it is in direct mode, `ok` turns false on the first failure.
+priv struct FusionSession {
+    handle: i64 = 0i64,
+    counts: Vec<u32> = [],
+    orders: Vec<[u8; 3]> = [],
+    sent: u64 = 0u64,
+    owned: bool = false,
+    ok: bool = false,
+}
+
+priv fn fusion2_session_send(mut s: FusionSession, packet: Vec<u8>) -> bool needs { Hid } {
+    if !fusion2_send(s.handle, packet) {
+        s.ok = false
+        return false
+    }
+    s.sent += 1u64
+    true
+}
+
+/// Validates `leds`, opens the controller, reads its calibration and takes direct
+/// mode. The result has `ok == false` when any step failed.
+priv fn fusion2_session_open(path: str, vid: u32, pid: u32, leds: Vec<u32>, write_lengths: bool) -> FusionSession needs { Hid } {
+    let s = FusionSession {}
     let channels = fusion2_channels(vid, pid)
-    if channels == 0u32 {
-        return (0u64, false)
-    }
-    if leds.len() > 6u64 {
-        return (0u64, false)
-    }
+    if channels == 0u32 || leds.len() > 6u64 { return s }
     let max_leds = fusion2_max_leds(pid)
-    let counts: Vec<u32> = []
     let total: u32 = 0u32
     let i: u64 = 0u64
     while i < 6u64 {
         let c: u32 = if i < leds.len() { leds[i] } else { 0u32 }
-        if c > max_leds {
-            return (0u64, false)
-        }
-        counts.push(c)
+        if c > max_leds || (c > 0u32 && i >= channels.to_u64()) { return s }
+        s.counts.push(c)
         total += c
         i += 1u64
     }
-    if total == 0u32 {
-        return (0u64, false)
-    }
-    let hb: u32 = channels
-    while hb < 6u32 {
-        if counts[hb.to_u64()] != 0u32 {
-            return (0u64, false)
-        }
-        hb += 1u32
-    }
-    let handle = fusion2_open(path)
-    if handle == 0i64 {
-        return (0u64, false)
-    }
-    defer Hid.close(handle)
-    let sent: u64 = 0u64
-    let owned = false
-    if !fusion2_send(handle, fusion2_info_packet()) {
-        return (sent, false)
-    }
-    sent += 1u64
+    if total == 0u32 { return s }
+    s.handle = fusion2_open(path)
+    if s.handle == 0i64 { return s }
+    if !fusion2_session_send(mut s, fusion2_info_packet()) { return s }
     let reply = fusion2_zero_report()
-    let n = Hid.get_feature(handle, mut reply)
-    if n != 64i32 || reply[0] != FUSION2_REPORT_ID {
-        return (sent, false)
-    }
+    let n = Hid.get_feature(s.handle, mut reply)
+    if n != 64i32 || reply[0] != FUSION2_REPORT_ID { return s }
     // Unselected/absent channels may report OFF or invalid calibration.
     // Decode only driven calibration; never write the calibration table.
     let decoded = reply.clone()
     let h1: u32 = 0u32
     while h1 < 2u32 {
-        if counts[h1.to_u64()] == 0u32 {
+        if s.counts[h1.to_u64()] == 0u32 {
             let base: u64 = 44u64 + h1.to_u64() * 4u64
             decoded[base] = 2u8
             decoded[base + 1u64] = 1u8
@@ -568,98 +561,137 @@ pub fn fusion2_run(
     }
     let info: FusionInfo = match fusion2_parse_info(decoded) {
         .Some(v) => v,
-        .None => return (sent, false),
+        .None => return s,
     }
-    let orders: Vec<[u8; 3]> = []
     let h2: u32 = 0u32
     while h2 < channels && h2 < 2u32 {
         let o: [u8; 3] = info.orders[h2.to_u64()]
-        orders.push(o)
+        s.orders.push(o)
         h2 += 1u32
     }
     if channels == 6u32 {
-        if !fusion2_send(handle, fusion2_ext_calib_packet()) {
-            return (sent, false)
-        }
-        sent += 1u64
+        if !fusion2_session_send(mut s, fusion2_ext_calib_packet()) { return s }
         let calib = fusion2_zero_report()
-        let n2 = Hid.get_feature(handle, mut calib)
-        if n2 != 64i32 || calib[0] != FUSION2_REPORT_ID {
-            return (sent, false)
-        }
+        let n2 = Hid.get_feature(s.handle, mut calib)
+        if n2 != 64i32 || calib[0] != FUSION2_REPORT_ID { return s }
         let k: u32 = 2u32
         while k < 6u32 {
-            let ord: [u8; 3] = if counts[k.to_u64()] > 0u32 {
+            let ord: [u8; 3] = if s.counts[k.to_u64()] > 0u32 {
                 match fusion2_decode_order(calib, 4u64 + (k - 2u32).to_u64() * 4u64) {
                     .Some(v) => v,
-                    .None => return (sent, false),
+                    .None => return s,
                 }
             } else {
                 [0u8, 1u8, 2u8]
             }
-            orders.push(ord)
+            s.orders.push(ord)
             k += 1u32
         }
     }
     if write_lengths {
-        let new_counts: [u8; 3] = fusion2_lengths_with(info.counts, counts)
+        let new_counts: [u8; 3] = fusion2_lengths_with(info.counts, s.counts)
         if new_counts[0] != info.counts[0]
             || new_counts[1] != info.counts[1]
             || new_counts[2] != info.counts[2]
         {
-            if !fusion2_send(
-                handle,
-                fusion2_lengths_packet(new_counts[0], new_counts[1], new_counts[2]),
-            ) {
-                return (sent, false)
-            }
-            sent += 1u64
+            let lengths = fusion2_lengths_packet(new_counts[0], new_counts[1], new_counts[2])
+            if !fusion2_session_send(mut s, lengths) { return s }
         }
     }
-    let mask: u8 = fusion2_calibrated_mask(counts)
-    if !fusion2_send(handle, fusion2_mode_packet(mask)) {
-        return (sent, false)
+    let mask: u8 = fusion2_calibrated_mask(s.counts)
+    if !fusion2_session_send(mut s, fusion2_mode_packet(mask)) { return s }
+    s.owned = true
+    s.ok = true
+    s
+}
+
+/// Streams one tick to every driven header; stops at the first failed report.
+priv fn fusion2_session_frame(mut s: FusionSession, effect: Effect, sample: LiveSample, tick: u32) needs { Hid, Capture } {
+    let h: u64 = 0u64
+    while h < s.orders.len() {
+        let count: u32 = s.counts[h]
+        if count > 0u32 {
+            let canvas = live_canvas(effect, sample, count.to_i32(), 1i32, tick)
+            let ord: [u8; 3] = s.orders[h]
+            let packets = fusion2_direct_packets(h.to_u32(), ord, canvas.rgb)
+            for p in packets {
+                if !fusion2_session_send(mut s, p) { return }
+            }
+        }
+        h += 1u64
     }
-    sent += 1u64
-    owned = true
+}
+
+/// Drives one Fusion 2 controller; see `fusion2_run_all`.
+pub fn fusion2_run(
+    path: str,
+    vid: u32,
+    pid: u32,
+    leds: Vec<u32>,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    write_lengths: bool,
+    restore: bool,
+) -> (u64, bool) needs { Hid, Capture, std.sys.Clock } {
+    let dev = HidDevice { path: path.clone(), vendor_id: vid, product_id: pid, usage_page: 0u32, usage: 0u32, interface: 0 }
+    let devs: Vec<HidDevice> = []
+    devs.push(move dev)
+    let results = fusion2_run_all(devs, leds, effect, frames, fps, write_lengths, restore)
+    results[0]
+}
+
+/// Drives Fusion 2 controllers together for `frames` ticks of `effect` at `fps`
+/// (0 = no pacing) and returns `(feature_reports_sent, ok)` for each, in order.
+///
+/// `leds` holds the LED count per header (missing entries are 0; at most six,
+/// headers beyond the variant's channels must be 0). Validation happens before
+/// any device access. The flow mirrors freeRGB's device: read info (0x60),
+/// decode orders with safe defaults for unselected headers 0/1, read extended
+/// calibration (0x61) for six-channel IT5711, optionally update strip-length
+/// classes (0x34) only when `write_lengths` and the classes changed, take
+/// direct-mode ownership (0x32 mask), stream direct colour packets (19 LEDs
+/// each), then release ownership with mode 0 when `restore` is set. Every HID
+/// handle is closed exactly once. After a send failure in direct mode a
+/// best-effort release (mode 0) is sent and that controller reports false; the
+/// others carry on.
+pub fn fusion2_run_all(
+    devs: Vec<HidDevice>,
+    leds: Vec<u32>,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    write_lengths: bool,
+    restore: bool,
+) -> Vec<(u64, bool)> needs { Hid, Capture, std.sys.Clock } {
+    let sessions: Vec<FusionSession> = []
+    for d in devs {
+        sessions.push(fusion2_session_open(d.path, d.vendor_id, d.product_id, leds, write_lengths))
+    }
     let tick: u32 = 0u32
     while tick < frames {
-        let hf: u32 = 0u32
-        while hf < channels {
-            let count: u32 = counts[hf.to_u64()]
-            if count > 0u32 {
-                let canvas = make_canvas(effect, count.to_i32(), 1i32, tick)
-                let ord: [u8; 3] = orders[hf.to_u64()]
-                let packets = fusion2_direct_packets(hf, ord, canvas.rgb)
-                for p in packets {
-                    if !fusion2_send(handle, p) {
-                        // Best-effort volatile return before closing.
-                        if owned {
-                            if fusion2_send(handle, fusion2_mode_packet(0u8)) {
-                                sent += 1u64
-                            }
-                        }
-                        return (sent, false)
-                    }
-                    sent += 1u64
-                }
-            }
-            hf += 1u32
-        }
-        if fps > 0u32 && tick + 1u32 < frames {
-            let interval: i64 = 1000i64 / fps.to_i64()
-            if interval > 0i64 {
-                std.time.sleep(std.time.millis(interval))
-            }
+        let alive: bool = false
+        for s in sessions { if s.ok { alive = true } }
+        if !alive { break }
+        let started: u64 = std.sys.Clock.now()
+        let sample = live_sample(effect)
+        let i: u64 = 0u64
+        while i < sessions.len() {
+            if sessions[i].ok { fusion2_session_frame(mut sessions[i], effect, sample, tick) }
+            i += 1u64
         }
         tick += 1u32
+        if tick < frames { pace_frame(started, fps) }
     }
-    if restore && owned {
-        if !fusion2_send(handle, fusion2_mode_packet(0u8)) {
-            return (sent, false)
+    let out: Vec<(u64, bool)> = []
+    let k: u64 = 0u64
+    while k < sessions.len() {
+        if sessions[k].owned && (restore || !sessions[k].ok) {
+            let _ = fusion2_session_send(mut sessions[k], fusion2_mode_packet(0u8))
         }
-        sent += 1u64
-        owned = false
+        if sessions[k].handle != 0i64 { Hid.close(sessions[k].handle) }
+        out.push((sessions[k].sent, sessions[k].ok))
+        k += 1u64
     }
-    (sent, true)
+    out
 }

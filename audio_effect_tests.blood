@@ -149,3 +149,23 @@ test "audio spectrum bands probe returns eight levels and renders through Captur
         assert writes > 0u64
     }
 }
+
+test "audio_spectrum follows band energy on a one-row strip" {
+    let e = parse_effect("audio_spectrum:#ff0000:#0000ff")
+    let bands: Vec<u32> = [128u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 255u32].to_vec()
+    let c = audio_spectrum_canvas(e, 8, 1, bands)
+    assert c.rgb[0] == 128u8 && c.rgb[1] == 0u8 && c.rgb[2] == 0u8
+    assert c.rgb[3] == 0u8 && c.rgb[4] == 0u8 && c.rgb[5] == 0u8
+    assert c.rgb[21] == 0u8 && c.rgb[22] == 0u8 && c.rgb[23] == 255u8
+}
+
+test "live_canvas draws audio kinds from one shared sample" {
+    provide { Capture } {
+        let loud = live_canvas(parse_effect("audio:#ff0000"), LiveSample { level: 255 }, 4, 1, 0u32)
+        assert loud.rgb[0] == 255u8 && loud.rgb[1] == 0u8
+        let bars = live_canvas(parse_effect("audio_spectrum:#ff0000:#0000ff"), LiveSample { bands: [200u32; 8].to_vec() }, 8, 1, 0u32)
+        assert bars.rgb[0] == 200u8
+        let plain = live_canvas(parse_effect("solid:#010203"), LiveSample {}, 1, 1, 0u32)
+        assert plain.rgb[0] == 1u8 && plain.rgb[1] == 2u8 && plain.rgb[2] == 3u8
+    }
+}

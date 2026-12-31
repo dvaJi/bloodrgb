@@ -155,3 +155,12 @@ test "extra effect kinds report wire, UI and display names" {
     assert ui_color_count(.Scanner) == 1u64 && ui_color_count(.Twinkle) == 1u64
     assert ui_color_count(.ColorCycle) == 0u64 && ui_color_count(.RadialRainbow) == 0u64
 }
+
+test "effect pictures show spectrum bars and the scanner head" {
+    let s = parse_effect("audio_spectrum:#ff0000:#0000ff")
+    assert ui_art_rgb(s, 0u32, 31u32, 64u32, 32u32, 0u32) == (255u8, 0u8, 0u8)
+    assert ui_art_rgb(s, 63u32, 31u32, 64u32, 32u32, 0u32) == (0u8, 0u8, 255u8)
+    assert ui_art_rgb(s, 63u32, 0u32, 64u32, 32u32, 0u32) == (0u8, 0u8, 0u8)
+    let sc = parse_effect("scanner:#ff0000")
+    assert ui_art_rgb(sc, 10u32, 0u32, 64u32, 32u32, 10u32) == (255u8, 0u8, 0u8)
+}

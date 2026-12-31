@@ -407,7 +407,7 @@ test "fusion2 probe struct encodes as JSON" {
 }
 
 test "fusion2 probe and run reject bad arguments without touching hardware" {
-    provide { Hid, std.sys.Clock.Fixed } {
+    provide { Hid, Capture, std.sys.Clock.Fixed } {
         assert fusion2_probe_dev("", 0x048Du32, 0x5711u32) is .None
         assert fusion2_probe_dev(r"\\?\hid#vid_0000&pid_0000#none", 0x048Du32, 0x5711u32) is .None
         let effect = parse_effect("solid:#010203")
@@ -433,4 +433,15 @@ test "fusion2 probe and run reject bad arguments without touching hardware" {
         let r6 = fusion2_run("", 0x048Du32, 0x5702u32, valid, effect, 1u32, 0u32, true, true)
         assert r6.0 == 0u64 && !r6.1
     }
+}
+
+test "fusion2 led lists keep header positions and reject junk" {
+    let none: Vec<u32> = []
+    assert (fusion2_parse_leds("30") ?? none) == [30u32]
+    assert (fusion2_parse_leds(",30") ?? none) == [0u32, 30u32]
+    assert (fusion2_parse_leds("30,,20") ?? none) == [30u32, 0u32, 20u32]
+    assert fusion2_parse_leds("") is .None
+    assert fusion2_parse_leds("30;20") is .None
+    assert fusion2_parse_leds("-1") is .None
+    assert fusion2_parse_leds("9999999999") is .None
 }

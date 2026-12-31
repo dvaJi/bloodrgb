@@ -13,9 +13,6 @@ A SignalRGB alternative written in **Blood** (https://github.com/anomalyco/blood
 - **Native effects** — solid/rainbow/wave/breathing/gradient/ambience/audio canvases rendered in Blood,
   plus freeRGB-style `colorcycle`, `radial`, `scanner`, `twinkle` and `audio_spectrum` (live 8-band
   Goertzel spectrum bars) — sampled by `device.color(x, y)`.
-- **OpenRGB SDK interop** — `openrgb-server` exposes bloodrgb controllers (virtual strip or Windows
-  Dynamic Lighting LampArrays) to OpenRGB SDK clients (protocol v0-5, TCP 6742); `openrgb-devices` and
-  `openrgb-run` enumerate and drive devices behind a running OpenRGB SDK server.
 - **Network LEDs** — native LIFX, Yeelight, E1.31 (sACN), DDP and WLED controllers driven directly from
   Blood (`netleds` CLI; `%LOCALAPPDATA%/bloodrgb/network.json`; explicit private/loopback addresses only).
 - **Native Gigabyte RGB Fusion 2 USB** — motherboard ARGB headers for `048d:5711` (IT5711, 6 channels,
@@ -66,9 +63,6 @@ bloodrgb run --plugin "SteelSeries Rival 650" --dir <plugins dir> --effect "soli
 bloodrgb run --plugin "Bloodrgb Native Demo" --dir <native plugin dir> --effect rainbow --frames 30 --fps 30 --sim
 bloodrgb gpu-bus-scan --dir <plugins dir>
 bloodrgb gpu-bus-run <gpu plugin.js> 0 0x42 --effect "solid:#112233" --frames 30 --fps 30
-bloodrgb openrgb-devices 127.0.0.1 6742
-bloodrgb openrgb-run 127.0.0.1 6742 --all --effect "solid:#ff0000" --frames 30 --fps 30
-bloodrgb openrgb-server --port 6742 --leds 60 --clients 1
 bloodrgb netleds add Desk 192.168.1.50 ddp --leds 120
 bloodrgb netleds add Lamp 192.168.1.60 lifx
 bloodrgb netleds list
@@ -90,12 +84,6 @@ bloodrgb fusion2-run --leds 1 --effect "solid:#000000" --frames 1 --fps 30
 - `run --plugin NAME ...` — bind the matched HID device (or `--sim` to count writes without hardware),
   call `Initialize`, then `Render` per frame with a canvas effect and the saved layout entry, then `Shutdown`.
   On a real device the plugin writes real HID reports.
-- `openrgb-server [--port N] [--host HOST] [--leds N] [--name NAME] [--dl] [--clients N]` — serves OpenRGB
-  SDK protocol v0-5 on 127.0.0.1:6742 (`--dl` exposes present Windows Dynamic Lighting LampArrays instead of
-  the virtual strip; `--clients N` stops after N clients, 0 = unlimited).
-- `openrgb-devices [HOST] [PORT]` / `openrgb-run ...` — list controllers from an OpenRGB SDK server and
-  stream an effect to their Direct/Custom modes (`--all`, `--controller N`, `--frames`, `--fps`; restores
-  the original mode unless `--no-restore`).
 - `netleds list|add|remove|probe|run` — manage network LED targets in `network.json`; `run NAME|--all` sends
   DDP/E1.31/LIFX/Yeelight frames (WLED reads `/json/info` then sends DDP).
 - `fusion2-info` / `fusion2-run --leds C1,C2,...` — probe Fusion 2 controllers read-only (product, channels,
@@ -149,7 +137,6 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `plugins.blood` | Plugin directory scanning (`.js` + `.dll`) |
 | `engine.blood` | VID/PID matching, `run_js`, `run_native`, `run_js_layout`, `run_native_layout`, `qjs_bind_device` (`usb:` raw / `both:<hid>\|<raw>` hybrid binding), `audio_scale_canvas`, `audio_spectrum_canvas` (8-band bars) |
 | `effects.blood` | Effect parsing + canvas rendering (solid, rainbow, wave, breathing, gradient, ambience, audio, colorcycle, radial, scanner, twinkle, audio_spectrum) |
-| `openrgb.blood` | OpenRGB SDK protocol v0-5: packet/controller encode+parse (`OrgbController`, `orgb_encode_controller`/`orgb_parse_controller`, update/mode packets), `orgb_client_list`/`orgb_client_run`, `orgb_server_run` (virtual strip or `--dl` LampArray sink) |
 | `netleds.blood` | Network LED protocols: LIFX SetColor/SetPower, Yeelight JSON lines, DDP packets, E1.31 universe packets, WLED info fetch/parse; `NetLedDevice`/`NetLedStore` (`network.json`) validation + `netled_run` |
 | `gigabyte.blood` | Native Gigabyte RGB Fusion 2 USB: channel tables, 0x60/0x61 calibration parsing, 19-LED direct packets, length classes, mode mask, `fusion2_probe_all`, `fusion2_run` |
 | `layout.blood` | `LayoutEntry`/`Layout`, `transform_canvas`, `global_canvas`, `default_entry` |
@@ -182,7 +169,7 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `macro_runtime.blood` | input runtime (snapshot/diff events, key/mouse/idle/lock probes) + `ActionState`/`apply_route`/`run_macro_action` |
 | `components.blood` | `Components/**/*.json` loader (`ComponentDef`, `ComponentEntry`, `load_components`) |
 | `mcp.blood` | Streamable-HTTP MCP server on `/mcp` (default port 16037): tools `devices`/`plugins`/`effect`/`app`/`read`/`sensors`/`presets`, SSE GET pull pump (keepalives + `notifications/message` pushes), `run_mcp`, `claude_desktop_config_json`, `merge_mcp_config`/`install_mcp_config` |
-| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood`, `fonts_tests.blood`, `effects_free_tests.blood`, `gigabyte_tests.blood`, `netleds_tests.blood`, `openrgb_tests.blood` | 393 tests |
+| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood`, `fonts_tests.blood`, `effects_free_tests.blood`, `gigabyte_tests.blood`, `netleds_tests.blood` | 382 tests |
 | `assets/` | The icon: `icon.svg` / `icon.png`, `icon-small.svg` (20-32 px) and `icon-16.svg` without the tile, and `bloodrgb.ico` made from the three (exe, window and tray icon) |
 | `vendor/*.c` | `rjs_host.c` (QuickJS host + service/UDP/WinHTTP XHR + real HID info/endpoints + `@SignalRGB/*` modules with real SMBIOS data + relative `./x.js` module loading), `hid_win.c` (enumeration, I/O, caps), `native_host.c`, `serial_win.c` (COM open_ex framing + port info) / `serial_win.h`, `rawusb_win.c`/`rawusb_win.h` (WinUSB enumeration + control/bulk transfers), `tray_win.c` (Shell_NotifyIcon tray), `html_effect_win.c` (QuickJS HTML-effect canvas host), `splash_win.c` (animated GDI splash window), `fonts_win.c` (embeds `vendor/fonts/*.ttf`, both under the SIL Open Font License, see `vendor/fonts/*-OFL.txt`), `winrt_lights_win.c` (WinRT Dynamic Lighting LampArray), `mdns_win.c` (mDNS browse + DNS response parser), `nvbus_win.c` (NVAPI GPU PCI identity + public DDC I2C + private `NvAPI_I2CReadEx`/`I2CWriteEx` GPU-port transport with port/speed control), `bus_win.c` (PawnIO-backed SMBus backend), `sys_win.c`, `bus_win.c`, `macro_win.c` (Action/Input metadata + onApplication/onKey/onMouse/onLcdInput host + key names/send), `os_events_win.c` (WASAPI peak meter + interrupt clocks + OS notification hook window), `capture_win.c`, `providers_win.c` (DXGI/NVAPI/SMBIOS motherboard/BIOS/RAM) |
 | `testdata/` | Sample SignalRGB plugins + macroscripts + `gpubus/` synthetic GPU-bus plugins for tests |

@@ -435,11 +435,13 @@ pub fn ui_set_color(mut s: UiState, which: u64, r: u8, g: u8, b: u8) {
     let e = parse_effect(ui_effect_spec(s))
     if which >= ui_color_count(e.kind) { return }
     let hex = ui_hex(r, g, b)
+    // One-color kinds may still carry a background; keep it.
+    let back: str = if e.r2 == 0u8 && e.g2 == 0u8 && e.b2 == 0u8 { "" } else { ":${ui_hex(e.r2, e.g2, e.b2)}" }
     let spec: str = match e.kind {
         .Solid => "solid:${hex}",
         .Breathing => "breathing:${hex}",
-        .Scanner => "scanner:${hex}",
-        .Twinkle => "twinkle:${hex}",
+        .Scanner => "scanner:${hex}${back}",
+        .Twinkle => "twinkle:${hex}${back}",
         _ => if which == 0u64 {
             "gradient:${hex}:${ui_hex(e.r2, e.g2, e.b2)}"
         } else {

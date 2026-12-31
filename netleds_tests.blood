@@ -433,7 +433,7 @@ test "netled store json round-trip through MemFs and fallbacks" {
         assert netled_add(mut s, dev("Desk", "127.0.0.1", "ddp", 60u32, 1u32, false))
         assert netled_add(mut s, dev("Strip", "192.168.1.20", "e131", 171u32, 5u32, true))
         assert netled_add(mut s, dev("Lamp", "10.0.0.9", "yeelight", 0u32, 1u32, false))
-        save_netleds_at(path, s)
+        assert save_netleds_at(path, s)
         let got = load_netleds_at(path)
         assert got.version == 1u32
         assert got.devices.len() == 3u64
@@ -491,7 +491,7 @@ test "netled store json round-trip through MemFs and fallbacks" {
             big.devices.push(dev(name_of(i), addr_of(i + 1u32), "ddp", 1u32, 1u32, false))
             i += 1u32
         }
-        save_netleds_at("/cfg/big.json", big)
+        assert save_netleds_at("/cfg/big.json", big)
         let big_back = load_netleds_at("/cfg/big.json")
         assert big_back.version == 1u32 && big_back.devices.len() == 0u64
     }
@@ -505,4 +505,29 @@ test "netleds_path joins config_dir with network.json" {
     provide { std.sys.Env.Test } {
         assert netleds_path() == "./bloodrgb/network.json"
     }
+}
+
+test "a damaged netled store is told apart from a missing one" {
+    provide { std.sys.MemFs } {
+        assert load_netleds_checked("/cfg/none.json") is .Some(_)
+        assert save_netleds_at("/cfg/ok.json", NetLedStore {})
+        // A file where the folder should be: the save must report the failure.
+        std.sys.write_text("/cfg/blocked", "x") ?? ()
+        assert !save_netleds_at("/cfg/blocked/network.json", NetLedStore {})
+        std.sys.write_text("/cfg/empty.json", "") ?? ()
+        assert load_netleds_checked("/cfg/empty.json") is .Some(_)
+        std.sys.write_text("/cfg/comma.json", "{\"version\":1,\"devices\":[],}") ?? ()
+        assert load_netleds_checked("/cfg/comma.json") is .None
+        std.sys.write_text("/cfg/v2.json", "{\"version\":2,\"devices\":[]}") ?? ()
+        assert load_netleds_checked("/cfg/v2.json") is .None
+        let public_ip: str = "{\"devices\":[{\"name\":\"A\",\"address\":\"8.8.8.8\",\"protocol\":\"ddp\",\"leds\":10}]}"
+        std.sys.write_text("/cfg/public.json", public_ip) ?? ()
+        assert load_netleds_checked("/cfg/public.json") is .None
+    }
+}
+
+test "yeelight scenes carry brightness apart from colour" {
+    assert yeelight_set_scene_line(1u32, 255u8, 0u8, 0u8) == "{\"id\":1,\"method\":\"set_scene\",\"params\":[\"color\",16711680,100]}\r\n"
+    assert yeelight_set_scene_line(2u32, 128u8, 0u8, 0u8) == "{\"id\":2,\"method\":\"set_scene\",\"params\":[\"color\",16711680,50]}\r\n"
+    assert yeelight_set_scene_line(3u32, 0u8, 0u8, 0u8) == "{\"id\":3,\"method\":\"set_scene\",\"params\":[\"color\",16777215,1]}\r\n"
 }
