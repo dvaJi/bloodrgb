@@ -29,6 +29,16 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     say_line("  bloodrgb dl-run [--frames N] [--effect SPEC]")?
     say_line("  bloodrgb dl-set ID R G B")?
     say_line("  bloodrgb dl-enable ID 0|1")?
+    say_line("  bloodrgb fusion2-info")?
+    say_line("  bloodrgb fusion2-run --leds C1,C2,... [--effect SPEC] [--frames N] [--fps N] [--write-lengths] [--no-restore]")?
+    say_line("  bloodrgb netleds list")?
+    say_line("  bloodrgb netleds add NAME ADDRESS PROTOCOL [--leds N] [--universe N] [--rgbw]")?
+    say_line("  bloodrgb netleds remove NAME")?
+    say_line("  bloodrgb netleds probe ADDRESS [PORT]")?
+    say_line("  bloodrgb netleds run NAME|--all [--effect SPEC] [--frames N] [--fps N]")?
+    say_line("  bloodrgb openrgb-server [--port N] [--host HOST] [--leds N] [--name NAME] [--dl] [--clients N]")?
+    say_line("  bloodrgb openrgb-devices [HOST] [PORT]")?
+    say_line("  bloodrgb openrgb-run [HOST] [PORT] [--controller N|--all] [--effect SPEC] [--frames N] [--fps N] [--no-restore]")?
     say_line("  bloodrgb plugins [--dir DIR]...")?
     say_line("  bloodrgb scan [--dir DIR]...")?
     say_line("  bloodrgb smbus-scan [--dir DIR]...")?
@@ -92,6 +102,31 @@ fn join_u32(xs: Vec<u32>) -> str {
     s
 }
 
+fn parse_csv_u32(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cur: u32 = 0u32
+    let any = false
+    let stop = false
+    let i: u64 = 0
+    while i < s.len() && !stop {
+        let c = s.byte(i).to_i32()
+        if c >= 48 && c <= 57 {
+            cur = cur * 10u32 + (c - 48).to_u32()
+            any = true
+            i += 1u64
+        } else if c == 44 {
+            if any { out.push(cur) }
+            cur = 0u32
+            any = false
+            i += 1u64
+        } else {
+            stop = true
+        }
+    }
+    if any { out.push(cur) }
+    out
+}
+
 fn push_dirs(args: Vec<str>, mut dirs: Vec<str>) {
     let i: u64 = 1
     while i < args.len() {
@@ -119,6 +154,11 @@ fn effect_display_name(spec: str) -> str {
         .Gradient => "Neon Shift",
         .Ambience => "Screen Ambience",
         .Audio => "Audio Reactive",
+        .AudioSpectrum => "Audio Spectrum",
+        .ColorCycle => "Color Cycle",
+        .RadialRainbow => "Radial Rainbow",
+        .Scanner => "Scanner",
+        .Twinkle => "Twinkle",
     }
 }
 
@@ -333,6 +373,295 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
         let en = (std.num.parse_u64(args.get_cloned(2) ?? "1") ?? 1u64) != 0u64
         let ok = wdl_set_enabled(id, en)
         say_line("dl-enable ok=${ok}")?
+    } else if cmd == "openrgb-server" {
+        let host: str = "127.0.0.1"
+        let port: u16 = ORGB_PORT
+        let leds_n: u32 = 60u32
+        let name: str = "bloodrgb Strip"
+        let dl_mode = false
+        let max_clients: u32 = 0u32
+        let ai: u64 = 1u64
+        while ai < args.len() {
+            let a = args.get_cloned(ai) ?? ""
+            if a == "--port" {
+                port = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "6742") ?? 6742u64).to_u16()
+                ai += 2u64
+            } else if a == "--host" {
+                host = args.get_cloned(ai + 1u64) ?? host
+                ai += 2u64
+            } else if a == "--leds" {
+                leds_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "60") ?? 60u64).to_u32()
+                ai += 2u64
+            } else if a == "--name" {
+                name = args.get_cloned(ai + 1u64) ?? name
+                ai += 2u64
+            } else if a == "--dl" {
+                dl_mode = true
+                ai += 1u64
+            } else if a == "--clients" {
+                max_clients = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "0") ?? 0u64).to_u32()
+                ai += 2u64
+            } else {
+                ai += 1u64
+            }
+        }
+        let controllers: Vec<OrgbController> = if dl_mode {
+            orgb_dl_controllers()
+        } else {
+            [orgb_virtual_controller(name.clone(), leds_n)].to_vec()
+        }
+        say_line("openrgb: listening on ${host}:${port} controllers=${controllers.len()}")?
+        let served = orgb_server_run(host, port, controllers, max_clients, dl_mode)
+        say_line("openrgb: served ${served} client(s)")?
+    } else if cmd == "openrgb-devices" {
+        let host: str = "127.0.0.1"
+        let port: u16 = ORGB_PORT
+        let ai: u64 = 1u64
+        while ai < args.len() {
+            let a = args.get_cloned(ai) ?? ""
+            if a == "--host" {
+                host = args.get_cloned(ai + 1u64) ?? host
+                ai += 2u64
+            } else if a == "--port" {
+                port = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "6742") ?? 6742u64).to_u16()
+                ai += 2u64
+            } else if a.starts_with("--") {
+                ai += 1u64
+            } else if ai == 1u64 {
+                host = a
+                ai += 1u64
+            } else if ai == 2u64 {
+                port = (std.num.parse_u64(a) ?? 6742u64).to_u16()
+                ai += 1u64
+            } else {
+                ai += 1u64
+            }
+        }
+        let cs = orgb_client_list(host.clone(), port)
+        say_line("openrgb: controllers=${cs.len()}")?
+        let ci: u64 = 0u64
+        while ci < cs.len() {
+            let c = cs[ci]
+            say_line("  [${ci}] ${c.name} (${c.vendor}) kind=${c.kind} leds=${c.leds.len()} modes=${c.modes.len()} zones=${c.zones.len()}")?
+            let mi: u64 = 0u64
+            while mi < c.modes.len() {
+                let m = c.modes[mi]
+                let direct: str = match orgb_direct_mode_index(c.clone()) {
+                    .Some(k) => if k == mi { " direct" } else { "" },
+                    .None => "",
+                }
+                say_line("      mode ${mi}: ${m.name} flags=${m.flags} color_mode=${m.color_mode}${direct}")?
+                mi += 1u64
+            }
+            let zi: u64 = 0u64
+            while zi < c.zones.len() {
+                let z = c.zones[zi]
+                say_line("      zone ${zi}: ${z.name} leds=${z.leds} matrix=${z.matrix_w}x${z.matrix_h}")?
+                zi += 1u64
+            }
+            ci += 1u64
+        }
+    } else if cmd == "openrgb-run" {
+        let host: str = "127.0.0.1"
+        let port: u16 = ORGB_PORT
+        let controller: i32 = 0i32
+        let all = true
+        let effect_spec: str = "rainbow"
+        let frames_n: u32 = 3u32
+        let fps_n: u32 = 30u32
+        let restore = true
+        let ai: u64 = 1u64
+        while ai < args.len() {
+            let a = args.get_cloned(ai) ?? ""
+            if a == "--controller" {
+                controller = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "0") ?? 0u64).to_i32()
+                all = false
+                ai += 2u64
+            } else if a == "--all" {
+                all = true
+                ai += 1u64
+            } else if a == "--effect" {
+                effect_spec = args.get_cloned(ai + 1u64) ?? effect_spec
+                ai += 2u64
+            } else if a == "--frames" {
+                frames_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "3") ?? 3u64).to_u32()
+                ai += 2u64
+            } else if a == "--fps" {
+                fps_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "30") ?? 30u64).to_u32()
+                ai += 2u64
+            } else if a == "--no-restore" {
+                restore = false
+                ai += 1u64
+            } else if a == "--host" {
+                host = args.get_cloned(ai + 1u64) ?? host
+                ai += 2u64
+            } else if a == "--port" {
+                port = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "6742") ?? 6742u64).to_u16()
+                ai += 2u64
+            } else if a.starts_with("--") {
+                ai += 1u64
+            } else if ai == 1u64 {
+                host = a
+                ai += 1u64
+            } else if ai == 2u64 {
+                port = (std.num.parse_u64(a) ?? 6742u64).to_u16()
+                ai += 1u64
+            } else {
+                ai += 1u64
+            }
+        }
+        let (driven, sent) = orgb_client_run(host.clone(), port, controller, all, parse_effect(effect_spec), frames_n, fps_n, restore)
+        say_line("openrgb: controllers=${driven} frames=${sent}")?
+    } else if cmd == "netleds" {
+        let sub = args.get_cloned(1) ?? ""
+        let npath = netleds_path()
+        let store = load_netleds_at(npath)
+        if sub.is_empty() || sub == "list" {
+            say_line("netleds: ${store.devices.len()} device(s)")?
+            for d in store.devices {
+                say_line("  ${d.name} ${d.protocol} ${d.address} leds=${d.leds} universe=${d.universe} rgbw=${d.rgbw}")?
+            }
+        } else if sub == "add" {
+            let name = args.get_cloned(2) ?? ""
+            let address = args.get_cloned(3) ?? ""
+            let protocol = args.get_cloned(4) ?? ""
+            let leds: u32 = 0u32
+            let universe: u32 = 1u32
+            let rgbw = false
+            let ai: u64 = 5u64
+            while ai < args.len() {
+                let a = args.get_cloned(ai) ?? ""
+                if a == "--leds" {
+                    leds = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 0u64).to_u32()
+                    ai += 2u64
+                } else if a == "--universe" {
+                    universe = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 1u64).to_u32()
+                    ai += 2u64
+                } else if a == "--rgbw" {
+                    rgbw = true
+                    ai += 1u64
+                } else {
+                    ai += 1u64
+                }
+            }
+            let d = NetLedDevice { name: name.clone(), address: address.clone(), protocol: protocol.clone(), leds, universe, rgbw }
+            if netled_add(mut store, d) {
+                save_netleds_at(npath, store)
+                say_line("netleds: added ${name}")?
+            } else {
+                say_line("netleds: rejected ${name}")?
+            }
+        } else if sub == "remove" {
+            let name = args.get_cloned(2) ?? ""
+            if netled_remove(mut store, name.clone()) {
+                save_netleds_at(npath, store)
+                say_line("netleds: removed ${name}")?
+            } else {
+                say_line("netleds: not found ${name}")?
+            }
+        } else if sub == "probe" {
+            let address = args.get_cloned(2) ?? ""
+            let port: u16 = (std.num.parse_u64(args.get_cloned(3) ?? "80") ?? 80u64).to_u16()
+            match netled_probe_wled(address.clone(), port) {
+                .Some(info) => say_line("wled: ${address} count=${info.count} rgbw=${info.rgbw} version=${info.version}")?,
+                .None => say_line("wled: no info from ${address}:${port}")?,
+            }
+        } else if sub == "run" {
+            let name = args.get_cloned(2) ?? ""
+            let effect_spec: str = "solid:#ff0000"
+            let frames_n: u32 = 1u32
+            let fps_n: u32 = 30u32
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                let a = args.get_cloned(ai) ?? ""
+                if a == "--effect" {
+                    effect_spec = args.get_cloned(ai + 1u64) ?? effect_spec
+                    ai += 2u64
+                } else if a == "--frames" {
+                    frames_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 1u64).to_u32()
+                    ai += 2u64
+                } else if a == "--fps" {
+                    fps_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 30u64).to_u32()
+                    ai += 2u64
+                } else {
+                    ai += 1u64
+                }
+            }
+            let devs: Vec<NetLedDevice> = []
+            if name == "--all" || name == "all" {
+                for d in store.devices {
+                    devs.push(d.clone())
+                }
+            } else {
+                match netled_find(store, name) {
+                    .Some(d) => devs.push(d),
+                    .None => { say_line("netleds: no device named ${name}")? },
+                }
+            }
+            if devs.len() == 0u64 {
+                say_line("netleds: nothing to run")?
+            } else {
+                let (sent_devs, packets) = netled_run(devs, parse_effect(effect_spec), frames_n, fps_n)
+                say_line("netleds: devices=${sent_devs} packets=${packets}")?
+            }
+        } else {
+            print_usage()?
+        }
+    } else if cmd == "fusion2-info" {
+        let devs = fusion2_find_devices()
+        say_line("fusion2: ${devs.len()} controller interface(s)")?
+        let probes = fusion2_probe_all()
+        for p in probes {
+            say_line("  ${p.vid}:${p.pid} ok=${p.ok} product=\"${p.product}\" firmware=\"${p.firmware}\" channels=${p.channels} | ${p.path}")?
+            for i in 0..p.orders.len() {
+                let o = p.orders[i].clone()
+                say_line("    header ${i}: order=${join_u32(o)}")?
+            }
+        }
+    } else if cmd == "fusion2-run" {
+        let effect_spec: str = "solid:#ffffff"
+        let frames_n: u32 = 1u32
+        let fps_n: u32 = 30u32
+        let write_lengths = false
+        let restore = true
+        let leds: Vec<u32> = []
+        let ai: u64 = 1u64
+        while ai < args.len() {
+            let a = args.get_cloned(ai) ?? ""
+            if a == "--effect" {
+                effect_spec = args.get_cloned(ai + 1u64) ?? effect_spec
+                ai += 2u64
+            } else if a == "--frames" {
+                frames_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 1u64).to_u32()
+                ai += 2u64
+            } else if a == "--fps" {
+                fps_n = (std.num.parse_u64(args.get_cloned(ai + 1u64) ?? "") ?? 30u64).to_u32()
+                ai += 2u64
+            } else if a == "--leds" {
+                leds = parse_csv_u32(args.get_cloned(ai + 1u64) ?? "")
+                ai += 2u64
+            } else if a == "--write-lengths" {
+                write_lengths = true
+                ai += 1u64
+            } else if a == "--no-restore" {
+                restore = false
+                ai += 1u64
+            } else {
+                ai += 1u64
+            }
+        }
+        if leds.len() == 0u64 {
+            print_usage()?
+            return
+        }
+        let devs = fusion2_find_devices()
+        if devs.len() == 0u64 {
+            say_line("fusion2: no controller found")?
+        }
+        for d in devs {
+            let (sent, ok) = fusion2_run(d.path.clone(), d.vendor_id, d.product_id, leds.clone(), parse_effect(effect_spec), frames_n, fps_n, write_lengths, restore)
+            say_line("fusion2: ${d.vendor_id}:${d.product_id} sent=${sent} ok=${ok} | ${d.path}")?
+        }
     } else if cmd == "mdns-browse" {
         let service = args.get_cloned(1) ?? ""
         if service.is_empty() {

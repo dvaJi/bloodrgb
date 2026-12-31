@@ -1,0 +1,436 @@
+/// Pure tests for the Gigabyte RGB Fusion 2 protocol module (gigabyte.blood).
+/// No test sends colour, mode or length reports to a real device; hardware
+/// access is limited to read-only HID enumeration and failed path validation.
+namespace bloodrgb
+
+/// 64-byte wire fixture: `prefix` from byte 0, zero padding to 64.
+priv fn wire(prefix: [u8]) -> Vec<u8> {
+    let packet = Vec.filled<u8>(64, 0)
+    let i: u64 = 0u64
+    while i < prefix.len() && i < 64u64 {
+        packet[i] = prefix[i]
+        i += 1u64
+    }
+    packet
+}
+
+/// True when every byte from `from` on is zero.
+priv fn zeros_from(p: Vec<u8>, from: u64) -> bool {
+    let ok = true
+    let i: u64 = 0u64
+    while from + i < p.len() && ok {
+        if p[from + i] != 0u8 {
+            ok = false
+        }
+        i += 1u64
+    }
+    ok
+}
+
+/// Controller information reply fixture from freeRGB: product "IT5702-G",
+/// counts 00 22 00, header 0 GRB [1, 0, 2] (0x0001_0002 LE at 44) and
+/// header 1 plain RGB [0, 1, 2] (0x0000_0102 LE at 48).
+priv fn base_reply() -> Vec<u8> {
+    let r = Vec.filled<u8>(64, 0)
+    r[0] = 0xCCu8
+    r[8] = 0x00u8
+    r[9] = 0x22u8
+    let name = b"IT5702-G"
+    let i: u64 = 0u64
+    while i < name.len() {
+        r[12u64 + i] = name[i]
+        i += 1u64
+    }
+    r[44] = 0x02u8
+    r[45] = 0x00u8
+    r[46] = 0x01u8
+    r[47] = 0x00u8
+    r[48] = 0x02u8
+    r[49] = 0x01u8
+    r[50] = 0x00u8
+    r[51] = 0x00u8
+    r
+}
+
+/// `leds` RGB triples of one constant colour.
+priv fn solid_rgb(leds: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u32 = 0u32
+    while i < leds {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        i += 1u32
+    }
+    v
+}
+
+/// Mirrors the `fusion2_find_devices` filter for consistency checks.
+priv fn wanted_device(vid: u32, pid: u32, usage_page: u32, usage: u32) -> bool {
+    let known = (vid == 0x048Du32
+        && (pid == 0x5702u32 || pid == 0x8297u32 || pid == 0x8950u32 || pid == 0x5711u32))
+        || (vid == 0x0414u32 && pid == 0xA100u32)
+    known && usage_page == 0xFF89u32 && usage == 0x00CCu32
+}
+
+test "fusion2 variants, limits and protocol tables" {
+    assert fusion2_channels(0x048Du32, 0x5711u32) == 6u32
+    assert fusion2_channels(0x048Du32, 0x5702u32) == 2u32
+    assert fusion2_channels(0x048Du32, 0x8297u32) == 2u32
+    assert fusion2_channels(0x048Du32, 0x8950u32) == 2u32
+    assert fusion2_channels(0x0414u32, 0xA100u32) == 1u32
+    assert fusion2_channels(0x048Du32, 0x5701u32) == 0u32
+    assert fusion2_channels(0x0414u32, 0x5711u32) == 0u32
+    assert fusion2_channels(0x0000u32, 0x0000u32) == 0u32
+    assert fusion2_max_leds(0x5711u32) == 256u32
+    assert fusion2_max_leds(0x5702u32) == 1024u32
+    assert fusion2_max_leds(0x8950u32) == 1024u32
+    assert fusion2_max_leds(0xA100u32) == 1024u32
+    let classes = [0u32, 1u32, 32u32, 33u32, 64u32, 65u32, 256u32, 257u32, 512u32, 513u32, 1024u32, 100000u32]
+    let want = [0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 4u8]
+    let i: u64 = 0u64
+    while i < classes.len() {
+        assert fusion2_length_class(classes[i]) == want[i]
+        i += 1u64
+    }
+    let commands = [0x58u8, 0x59u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8]
+    let bits = [1u8, 2u8, 8u8, 16u8, 32u8, 64u8]
+    let h: u32 = 0u32
+    while h < 6u32 {
+        assert fusion2_direct_command(h) == commands[h.to_u64()]
+        assert fusion2_mode_bit(h) == bits[h.to_u64()]
+        h += 1u32
+    }
+    assert fusion2_direct_command(6u32) == 0u8
+    assert fusion2_direct_command(1000u32) == 0u8
+    assert fusion2_mode_bit(6u32) == 0u8
+    assert fusion2_mode_bit(1000u32) == 0u8
+}
+
+test "fusion2 command and query packets are byte-exact" {
+    let cmd_bytes: Vec<u8> = [0x34u8, 0x01u8, 0x02u8, 0x03u8]
+    let p = fusion2_command(cmd_bytes)
+    assert p.len() == 64u64
+    assert p[0] == 0xCCu8 && p[1] == 0x34u8 && p[2] == 0x01u8 && p[3] == 0x02u8 && p[4] == 0x03u8
+    assert zeros_from(p, 5u64)
+    let empty: Vec<u8> = []
+    let e = fusion2_command(empty)
+    assert e.len() == 64u64 && e[0] == 0xCCu8 && zeros_from(e, 1u64)
+
+    let info = fusion2_info_packet()
+    assert info.len() == 64u64
+    assert info[0] == 0xCCu8 && info[1] == 0x60u8 && zeros_from(info, 2u64)
+    let ext = fusion2_ext_calib_packet()
+    assert ext.len() == 64u64
+    assert ext[0] == 0xCCu8 && ext[1] == 0x61u8 && zeros_from(ext, 2u64)
+
+    let lengths = fusion2_lengths_packet(0x01u8, 0x02u8, 0x00u8)
+    assert lengths.len() == 64u64
+    assert lengths[0] == 0xCCu8 && lengths[1] == 0x34u8 && lengths[2] == 0x01u8
+    assert lengths[3] == 0x02u8 && lengths[4] == 0x00u8 && zeros_from(lengths, 5u64)
+    let lengths2 = fusion2_lengths_packet(0x44u8, 0x43u8, 0x42u8)
+    assert lengths2[0] == 0xCCu8 && lengths2[1] == 0x34u8 && lengths2[2] == 0x44u8
+    assert lengths2[3] == 0x43u8 && lengths2[4] == 0x42u8 && zeros_from(lengths2, 5u64)
+
+    let mode = fusion2_mode_packet(0x7Bu8)
+    assert mode.len() == 64u64
+    assert mode[0] == 0xCCu8 && mode[1] == 0x32u8 && mode[2] == 0x7Bu8 && zeros_from(mode, 3u64)
+    let off = fusion2_mode_packet(0u8)
+    assert off.len() == 64u64
+    assert off[0] == 0xCCu8 && off[1] == 0x32u8 && off[2] == 0u8 && zeros_from(off, 3u64)
+}
+
+test "fusion2 parse_info decodes product, counts and colour orders" {
+    match fusion2_parse_info(base_reply()) {
+        .Some(info) => {
+            assert info.product == "IT5702-G"
+            assert info.counts[0] == 0x00u8 && info.counts[1] == 0x22u8 && info.counts[2] == 0x00u8
+            assert info.orders[0][0] == 1u8 && info.orders[0][1] == 0u8 && info.orders[0][2] == 2u8
+            assert info.orders[1][0] == 0u8 && info.orders[1][1] == 1u8 && info.orders[1][2] == 2u8
+            let k: u64 = 2u64
+            while k < 6u64 {
+                assert info.orders[k][0] == 0u8 && info.orders[k][1] == 1u8 && info.orders[k][2] == 2u8
+                k += 1u64
+            }
+        }
+        .None => assert false,
+    }
+}
+
+test "fusion2 parse_info variant counts, product sanitising and NUL stop" {
+    let variant = base_reply()
+    variant[8] = 0x44u8
+    variant[9] = 0x43u8
+    variant[10] = 0x42u8
+    match fusion2_parse_info(variant) {
+        .Some(info) => {
+            assert info.product == "IT5702-G"
+            assert info.counts[0] == 0x44u8 && info.counts[1] == 0x43u8 && info.counts[2] == 0x42u8
+            assert info.orders[0][0] == 1u8 && info.orders[0][1] == 0u8 && info.orders[0][2] == 2u8
+            assert info.orders[1][0] == 0u8 && info.orders[1][1] == 1u8 && info.orders[1][2] == 2u8
+        }
+        .None => assert false,
+    }
+    let odd = base_reply()
+    odd[14] = 0x01u8
+    match fusion2_parse_info(odd) {
+        .Some(info) => assert info.product == "IT?702-G",
+        .None => assert false,
+    }
+    let early_nul = base_reply()
+    early_nul[15] = 0x00u8
+    match fusion2_parse_info(early_nul) {
+        .Some(info) => assert info.product == "IT5",
+        .None => assert false,
+    }
+}
+
+test "fusion2 parse_info rejects malformed replies and accepts default orders" {
+    let empty: Vec<u8> = []
+    assert fusion2_parse_info(empty) is .None
+    let short = base_reply().slice(0, 40u64)
+    assert fusion2_parse_info(short) is .None
+    let short63 = base_reply().slice(0, 63u64)
+    assert fusion2_parse_info(short63) is .None
+    let bad_id = base_reply()
+    bad_id[0] = 0x00u8
+    assert fusion2_parse_info(bad_id) is .None
+
+    let dup = base_reply()
+    dup[44] = 0x01u8
+    dup[45] = 0x00u8
+    dup[46] = 0x01u8
+    dup[47] = 0x00u8
+    assert fusion2_parse_info(dup) is .None
+
+    let range = base_reply()
+    range[44] = 0x01u8
+    range[45] = 0x00u8
+    range[46] = 0x03u8
+    range[47] = 0x00u8
+    assert fusion2_parse_info(range) is .None
+
+    let reserved = base_reply()
+    reserved[47] = 0x01u8
+    assert fusion2_parse_info(reserved) is .None
+
+    let second_dup = base_reply()
+    second_dup[48] = 0x01u8
+    second_dup[49] = 0x00u8
+    second_dup[50] = 0x01u8
+    second_dup[51] = 0x00u8
+    assert fusion2_parse_info(second_dup) is .None
+
+    // An absent/unselected header 1 reports zero calibration: raw decode fails,
+    // the safe default [2, 1, 0, 0] decodes to plain RGB.
+    let unselected = base_reply()
+    unselected[48] = 0x00u8
+    unselected[49] = 0x00u8
+    unselected[50] = 0x00u8
+    unselected[51] = 0x00u8
+    assert fusion2_parse_info(unselected.clone()) is .None
+    unselected[48] = 0x02u8
+    unselected[49] = 0x01u8
+    unselected[50] = 0x00u8
+    unselected[51] = 0x00u8
+    match fusion2_parse_info(unselected) {
+        .Some(info) => {
+            assert info.product == "IT5702-G"
+            assert info.orders[0][0] == 1u8 && info.orders[0][1] == 0u8 && info.orders[0][2] == 2u8
+            assert info.orders[1][0] == 0u8 && info.orders[1][1] == 1u8 && info.orders[1][2] == 2u8
+        }
+        .None => assert false,
+    }
+}
+
+test "fusion2 extended calibration decodes headers 2..5 and rejects bad words" {
+    let pfx: Vec<u8> = [
+        0xCCu8, 0u8, 0u8, 0u8, 0u8, 2u8, 1u8, 0u8,
+        1u8, 0u8, 2u8, 0u8, 0u8, 1u8, 2u8, 0u8,
+        1u8, 2u8, 0u8, 0u8,
+    ]
+    let calib = wire(pfx)
+    match fusion2_parse_ext_calib(calib) {
+        .Some(orders) => {
+            assert orders[0][0] == 1u8 && orders[0][1] == 2u8 && orders[0][2] == 0u8
+            assert orders[1][0] == 2u8 && orders[1][1] == 0u8 && orders[1][2] == 1u8
+            assert orders[2][0] == 2u8 && orders[2][1] == 1u8 && orders[2][2] == 0u8
+            assert orders[3][0] == 0u8 && orders[3][1] == 2u8 && orders[3][2] == 1u8
+        }
+        .None => assert false,
+    }
+    let empty: Vec<u8> = []
+    assert fusion2_parse_ext_calib(empty) is .None
+    let no_id = wire([0x00u8])
+    assert fusion2_parse_ext_calib(no_id) is .None
+    let zero_words = wire([0xCCu8])
+    assert fusion2_parse_ext_calib(zero_words) is .None
+    let reserved_pfx: Vec<u8> = [0xCCu8, 0u8, 0u8, 0u8, 2u8, 1u8, 0u8, 1u8]
+    assert fusion2_parse_ext_calib(wire(reserved_pfx)) is .None
+    let short = base_reply().slice(0, 40u64)
+    assert fusion2_parse_ext_calib(short) is .None
+}
+
+test "fusion2 direct packets chunk 19 LEDs with byte offsets and calibration" {
+    let colors = solid_rgb(40u32, 1u8, 2u8, 3u8)
+    let packets = fusion2_direct_packets(0u32, [1u8, 0u8, 2u8], colors)
+    assert packets.len() == 3u64
+    let p0 = packets[0]
+    assert p0.len() == 64u64
+    assert p0[0] == 0xCCu8 && p0[1] == 0x58u8 && p0[2] == 0u8 && p0[3] == 0u8 && p0[4] == 57u8
+    assert p0[5] == 2u8 && p0[6] == 1u8 && p0[7] == 3u8
+    let j: u64 = 0u64
+    while j < 19u64 {
+        assert p0[5u64 + j * 3u64] == 2u8
+        assert p0[6u64 + j * 3u64] == 1u8
+        assert p0[7u64 + j * 3u64] == 3u8
+        j += 1u64
+    }
+    assert zeros_from(p0, 62u64)
+    let p1 = packets[1]
+    assert p1[0] == 0xCCu8 && p1[1] == 0x58u8 && p1[2] == 57u8 && p1[3] == 0u8 && p1[4] == 57u8
+    assert p1[5] == 2u8 && p1[6] == 1u8 && p1[7] == 3u8
+    assert zeros_from(p1, 62u64)
+    let p2 = packets[2]
+    assert p2[0] == 0xCCu8 && p2[1] == 0x58u8 && p2[2] == 114u8 && p2[3] == 0u8 && p2[4] == 6u8
+    assert p2[5] == 2u8 && p2[6] == 1u8 && p2[7] == 3u8
+    assert zeros_from(p2, 11u64)
+}
+
+test "fusion2 direct packets cover 1024 LEDs and all six header opcodes" {
+    let black = solid_rgb(1024u32, 0u8, 0u8, 0u8)
+    let packets = fusion2_direct_packets(1u32, [0u8, 1u8, 2u8], black)
+    assert packets.len() == 54u64
+    let last = packets[53]
+    assert last.len() == 64u64
+    assert last[1] == 0x59u8
+    assert last[2] == 205u8 && last[3] == 11u8
+    assert last[4] == 51u8
+    assert zeros_from(last, 5u64)
+
+    let cmds = [0x58u8, 0x59u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8]
+    let one = solid_rgb(1u32, 9u8, 8u8, 7u8)
+    let h: u32 = 0u32
+    while h < 6u32 {
+        let ps = fusion2_direct_packets(h, [0u8, 1u8, 2u8], one.clone())
+        assert ps.len() == 1u64
+        assert ps[0][1] == cmds[h.to_u64()]
+        assert ps[0][4] == 3u8
+        assert ps[0][5] == 9u8 && ps[0][6] == 8u8 && ps[0][7] == 7u8
+        h += 1u32
+    }
+    let nineteen = solid_rgb(19u32, 1u8, 2u8, 3u8)
+    assert fusion2_direct_packets(0u32, [0u8, 1u8, 2u8], nineteen).len() == 1u64
+    let twenty = solid_rgb(20u32, 1u8, 2u8, 3u8)
+    assert fusion2_direct_packets(0u32, [0u8, 1u8, 2u8], twenty).len() == 2u64
+}
+
+test "fusion2 direct packets reject invalid inputs" {
+    let colors = solid_rgb(1u32, 1u8, 2u8, 3u8)
+    assert fusion2_direct_packets(6u32, [0u8, 1u8, 2u8], colors.clone()).len() == 0u64
+    assert fusion2_direct_packets(99u32, [0u8, 1u8, 2u8], colors.clone()).len() == 0u64
+    let empty: Vec<u8> = []
+    assert fusion2_direct_packets(0u32, [0u8, 1u8, 2u8], empty).len() == 0u64
+    let ragged: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert fusion2_direct_packets(0u32, [0u8, 1u8, 2u8], ragged).len() == 0u64
+    assert fusion2_direct_packets(0u32, [0u8, 0u8, 2u8], colors.clone()).len() == 0u64
+    assert fusion2_direct_packets(0u32, [3u8, 0u8, 1u8], colors.clone()).len() == 0u64
+    assert fusion2_direct_packets(0u32, [1u8, 0u8, 0u8], colors.clone()).len() == 0u64
+    let too_many = solid_rgb(1025u32, 0u8, 0u8, 0u8)
+    assert fusion2_direct_packets(0u32, [0u8, 1u8, 2u8], too_many).len() == 0u64
+}
+
+test "fusion2 lengths_with updates only driven nibbles" {
+    let a = fusion2_lengths_with([0x44u8, 0x43u8, 0x42u8], [33u32, 1u32, 65u32, 1u32, 1u32, 1u32])
+    assert a[0] == 0x01u8 && a[1] == 0x02u8 && a[2] == 0x00u8
+    let b = fusion2_lengths_with([0x00u8, 0x22u8, 0x00u8], [20u32, 100u32])
+    assert b[0] == 0x20u8 && b[1] == 0x22u8 && b[2] == 0x00u8
+    let c = fusion2_lengths_with([0x43u8, 0x41u8, 0x32u8], [0u32, 0u32, 0u32, 256u32, 0u32, 0u32])
+    assert c[0] == 0x43u8 && c[1] == 0x21u8 && c[2] == 0x32u8
+    let d = fusion2_lengths_with([0x43u8, 0x41u8, 0x32u8], [0u32, 0u32, 0u32, 0u32, 33u32, 0u32])
+    assert d[0] == 0x43u8 && d[1] == 0x41u8 && d[2] == 0x31u8
+    let e = fusion2_lengths_with([0x43u8, 0x41u8, 0x32u8], [0u32, 0u32, 0u32, 0u32, 0u32, 33u32])
+    assert e[0] == 0x43u8 && e[1] == 0x41u8 && e[2] == 0x12u8
+    let empty: Vec<u32> = []
+    let f = fusion2_lengths_with([0x44u8, 0x43u8, 0x42u8], empty)
+    assert f[0] == 0x44u8 && f[1] == 0x43u8 && f[2] == 0x42u8
+}
+
+test "fusion2 calibrated_mask ORs mode bits for driven headers" {
+    assert fusion2_calibrated_mask([33u32, 1u32, 65u32, 1u32, 1u32, 1u32]) == 0x7Bu8
+    assert fusion2_calibrated_mask([1u32, 33u32]) == 3u8
+    assert fusion2_calibrated_mask([33u32]) == 1u8
+    assert fusion2_calibrated_mask([0u32, 0u32, 0u32, 0u32, 0u32, 1u32]) == 64u8
+    assert fusion2_calibrated_mask([1u32, 0u32, 1u32, 0u32, 1u32, 0u32]) == 0x29u8
+    let empty: Vec<u32> = []
+    assert fusion2_calibrated_mask(empty) == 0u8
+    assert fusion2_calibrated_mask([0u32, 0u32]) == 0u8
+}
+
+test "fusion2 find_devices filters by known ids and vendor usage" {
+    provide { Hid } {
+        let all = list_devices()
+        let expected: u64 = 0u64
+        for d in all {
+            if wanted_device(d.vendor_id, d.product_id, d.usage_page, d.usage) {
+                expected += 1u64
+            }
+        }
+        let devs = fusion2_find_devices()
+        assert devs.len() == expected
+        for d in devs {
+            assert wanted_device(d.vendor_id, d.product_id, d.usage_page, d.usage)
+        }
+    }
+}
+
+test "fusion2 probe struct encodes as JSON" {
+    let orders: Vec<Vec<u32>> = []
+    let row: Vec<u32> = [1u32, 0u32, 2u32]
+    orders.push(row)
+    let probe = FusionProbe {
+        vid: 0x048Du32,
+        pid: 0x5711u32,
+        path: "p",
+        product: "IT5702-G",
+        firmware: "IT5702-G",
+        channels: 6u32,
+        counts: [0u8, 0x22u8, 0u8],
+        orders: orders,
+        ok: true,
+    }
+    let js = std.json.encode<FusionProbe>(probe)
+    assert js.contains("\"vid\":1165") && js.contains("\"pid\":22289")
+    assert js.contains("\"product\":\"IT5702-G\"") && js.contains("\"channels\":6")
+    assert js.contains("\"counts\":[0,34,0]") && js.contains("\"orders\":[[1,0,2]]")
+    assert js.contains("\"ok\":true")
+}
+
+test "fusion2 probe and run reject bad arguments without touching hardware" {
+    provide { Hid, std.sys.Clock.Fixed } {
+        assert fusion2_probe_dev("", 0x048Du32, 0x5711u32) is .None
+        assert fusion2_probe_dev(r"\\?\hid#vid_0000&pid_0000#none", 0x048Du32, 0x5711u32) is .None
+        let effect = parse_effect("solid:#010203")
+        let empty: Vec<u32> = []
+        let r0 = fusion2_run("", 0x048Du32, 0x5711u32, empty, effect, 1u32, 0u32, true, true)
+        assert r0.0 == 0u64 && !r0.1
+        let unsupported: Vec<u32> = [10u32]
+        let r1 = fusion2_run("", 0x1234u32, 0x5678u32, unsupported, effect, 1u32, 0u32, true, true)
+        assert r1.0 == 0u64 && !r1.1
+        let too_long: Vec<u32> = [1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let r2 = fusion2_run("", 0x048Du32, 0x5711u32, too_long, effect, 1u32, 0u32, true, true)
+        assert r2.0 == 0u64 && !r2.1
+        let over_limit: Vec<u32> = [257u32]
+        let r3 = fusion2_run("", 0x048Du32, 0x5711u32, over_limit, effect, 1u32, 0u32, true, true)
+        assert r3.0 == 0u64 && !r3.1
+        let zeros: Vec<u32> = [0u32, 0u32]
+        let r4 = fusion2_run("", 0x048Du32, 0x5702u32, zeros, effect, 1u32, 0u32, true, true)
+        assert r4.0 == 0u64 && !r4.1
+        let beyond: Vec<u32> = [10u32, 0u32, 10u32]
+        let r5 = fusion2_run("", 0x048Du32, 0x8950u32, beyond, effect, 1u32, 0u32, true, true)
+        assert r5.0 == 0u64 && !r5.1
+        let valid: Vec<u32> = [10u32]
+        let r6 = fusion2_run("", 0x048Du32, 0x5702u32, valid, effect, 1u32, 0u32, true, true)
+        assert r6.0 == 0u64 && !r6.1
+    }
+}

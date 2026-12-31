@@ -6,6 +6,7 @@ extern service Capture {
     fn screen_count() -> i32 = "capture_screen_count"
     fn sample(index: i32, mut out: [u8], w: i32, h: i32) -> i32 = "capture_screen_sample"
     fn audio_level() -> i32 = "capture_audio_level"
+    fn audio_spectrum_packed() -> u64 = "capture_audio_spectrum"
 }
 
 /// Number of attached display monitors (0 when no desktop is available).
@@ -29,4 +30,18 @@ pub fn sample_screen(index: i32, w: i32, h: i32) -> Option<Canvas> needs { Captu
 /// device is available.
 pub fn audio_level() -> i32 needs { Capture } {
     Capture.audio_level()
+}
+
+/// Eight 0..255 Goertzel band energies from the default recording device,
+/// bass (index 0) to treble (index 7); all zeros when no recording device is
+/// available.
+pub fn audio_spectrum_bands() -> Vec<u32> needs { Capture } {
+    let packed = Capture.audio_spectrum_packed()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < 8u64 {
+        out.push(((packed >> (i * 8u64)) & 0xFFu64).to_u32())
+        i += 1u64
+    }
+    out
 }

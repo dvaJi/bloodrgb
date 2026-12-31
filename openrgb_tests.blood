@@ -1,0 +1,507 @@
+/// Pure tests for the OpenRGB SDK module (openrgb.blood): packet bytes,
+/// controller encoding/parsing across protocol versions 0-5 and tolerant
+/// parsing of truncated or corrupted blocks. No network or WinRT calls here.
+namespace bloodrgb
+
+fn orght_push_zeros(mut b: Vec<u8>, n: u64) {
+    let i: u64 = 0u64
+    while i < n {
+        b.push(0u8)
+        i += 1u64
+    }
+}
+
+fn orght_with_size(body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0u32)
+    out.push_bytes(body.view_of())
+    let total: u32 = out.len().to_u32()
+    out.put_u32_le(0u64, total)
+    out
+}
+
+fn orght_sample_controller() -> OrgbController {
+    OrgbController {
+        kind: 2i32,
+        name: "GPU",
+        vendor: "AB",
+        description: "desc",
+        version: "10",
+        serial: "",
+        location: "I2C:",
+        active_mode: 0i32,
+        modes: [OrgbMode { name: "Direct", flags: 0x20u32, color_mode: 1u32, raw: [] }],
+        zones: [OrgbZone { name: "Z", leds: 2u32, matrix_w: 0u32, matrix_h: 0u32, cells: [] }],
+        leds: ["a", "b"],
+        colors: [1u8, 2u8, 3u8, 255u8, 0u8, 9u8],
+    }
+}
+
+fn orght_modes_controller(modes: Vec<OrgbMode>) -> OrgbController {
+    OrgbController {
+        kind: 0i32,
+        name: "M",
+        modes: modes.clone(),
+        leds: ["a"],
+        colors: [0u8, 0u8, 0u8],
+    }
+}
+
+/// Hand-written protocol version 5 Device Data block (with leading size) based
+/// on the freeRGB wire fixture: kind 2, name GPU, vendor AB, empty description,
+/// version "10", location "I2C:", Direct mode (flags 0x20, 9 params), one
+/// matrix zone Z (2x1 cells [1,0], one segment S), LEDs a/b, colors 1..6 and
+/// the v5 display-names/flags tail.
+fn orght_v5_fixture() -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"\x02\x00\x00\x00")
+    b.push_bytes(b"\x04\x00GPU\x00")
+    b.push_bytes(b"\x03\x00AB\x00")
+    b.push_bytes(b"\x01\x00\x00")
+    b.push_bytes(b"\x03\x001\x30\x00")
+    b.push_bytes(b"\x01\x00\x00")
+    b.push_bytes(b"\x05\x00I2C:\x00")
+    b.push_bytes([1u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    b.push_bytes(b"\x07\x00Direct\x00")
+    b.push_bytes([9u8, 0u8, 0u8, 0u8])
+    b.push_bytes([0x20u8, 0u8, 0u8, 0u8])
+    orght_push_zeros(mut b, 36u64)
+    b.push_bytes([1u8, 0u8, 0u8, 0u8])
+    b.push_bytes([0u8, 0u8])
+    b.push_bytes([1u8, 0u8])
+    b.push_bytes(b"\x02\x00Z\x00")
+    b.push_bytes([2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8])
+    b.push_bytes([16u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    b.push_bytes([1u8, 0u8])
+    b.push_bytes(b"\x02\x00S\x00")
+    orght_push_zeros(mut b, 12u64)
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+    b.push_bytes([2u8, 0u8])
+    b.push_bytes(b"\x02\x00a\x00\x00\x00\x00\x00\x02\x00b\x00\x00\x00\x00\x00")
+    b.push_bytes([2u8, 0u8])
+    b.push_bytes([1u8, 2u8, 3u8, 0u8, 4u8, 5u8, 6u8, 0u8])
+    b.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    orght_with_size(b)
+}
+
+/// Hand-written protocol version 0 Device Data block: no vendor string, six
+/// mode parameter words, one matrix zone with no segment list and no v5 tail.
+fn orght_v0_fixture() -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"\x02\x00\x00\x00")
+    b.push_bytes(b"\x04\x00GPU\x00")
+    b.push_bytes(b"\x01\x00\x00")
+    b.push_bytes(b"\x03\x001\x30\x00")
+    b.push_bytes(b"\x01\x00\x00")
+    b.push_bytes(b"\x05\x00I2C:\x00")
+    b.push_bytes([1u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    b.push_bytes(b"\x07\x00Direct\x00")
+    b.push_bytes([9u8, 0u8, 0u8, 0u8])
+    b.push_bytes([0x20u8, 0u8, 0u8, 0u8])
+    orght_push_zeros(mut b, 24u64)
+    b.push_bytes([1u8, 0u8, 0u8, 0u8])
+    b.push_bytes([0u8, 0u8])
+    b.push_bytes([1u8, 0u8])
+    b.push_bytes(b"\x02\x00Z\x00")
+    b.push_bytes([2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8])
+    b.push_bytes([16u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    b.push_bytes([2u8, 0u8])
+    b.push_bytes(b"\x02\x00a\x00\x00\x00\x00\x00\x02\x00b\x00\x00\x00\x00\x00")
+    b.push_bytes([2u8, 0u8])
+    b.push_bytes([1u8, 2u8, 3u8, 0u8, 4u8, 5u8, 6u8, 0u8])
+    orght_with_size(b)
+}
+
+test "openrgb header packet bytes and parse" {
+    let empty: Vec<u8> = []
+    let p = orgb_packet(7u32, 40u32, empty)
+    assert p.len() == 16u64
+    assert p.view_of().eq(b"ORGB\x07\x00\x00\x00\x28\x00\x00\x00\x00\x00\x00\x00")
+    let header: [u8; 16] = b"ORGB\x07\x00\x00\x00\x28\x00\x00\x00\x00\x00\x00\x00"
+    let .Some(h) = orgb_parse_header(header) else { assert false; return }
+    assert h.device == 7u32 && h.packet == 40u32 && h.len == 0u32
+    let bad: [u8; 16] = b"XRGB\x07\x00\x00\x00\x28\x00\x00\x00\x00\x00\x00\x00"
+    assert orgb_parse_header(bad) is .None
+    let big: [u8; 16] = b"ORGB\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff"
+    assert orgb_parse_header(big) is .None
+    let okbig: [u8; 16] = b"ORGB\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00"
+    if orgb_parse_header(okbig) is .Some(hb) {
+        assert hb.len == 524288u32
+    } else {
+        assert false
+    }
+    let payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8].to_vec()
+    let full = orgb_packet(2u32, 1050u32, payload)
+    assert full.len() == 21u64
+    let head: [u8; 16] = b"ORGB\x02\x00\x00\x00\x1a\x04\x00\x00\x05\x00\x00\x00"
+    let .Some(h2) = orgb_parse_header(head) else { assert false; return }
+    assert h2.device == 2u32 && h2.packet == 1050u32 && h2.len == 5u32
+}
+
+test "openrgb requests and client name packets" {
+    assert orgb_request_count().view_of().eq(b"ORGB\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    let pv = orgb_protocol_version(5u32)
+    assert pv.len() == 20u64
+    assert pv.view_of().eq(b"ORGB\x00\x00\x00\x00\x28\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00")
+    let name = orgb_set_client_name("bloodrgb")
+    assert name.len() == 25u64
+    assert name.view_of().eq(b"ORGB\x00\x00\x00\x00\x32\x00\x00\x00\x09\x00\x00\x00bloodrgb\x00")
+    let empty = orgb_set_client_name("")
+    assert empty.len() == 17u64 && empty[16u64] == 0u8
+    let long: str = ""
+    let k: u64 = 0u64
+    while k < 80u64 {
+        long.push("x")
+        k += 1u64
+    }
+    let ln = orgb_set_client_name(long)
+    let payload_len: u64 = ln.len() - 16u64
+    assert payload_len <= 64u64 && payload_len > 1u64
+    assert ln[ln.len() - 1u64] == 0u8
+}
+
+test "openrgb request controller data depends on version" {
+    let r0 = orgb_request_data(3u32, 0u32)
+    assert r0.len() == 16u64
+    assert r0.view_of().eq(b"ORGB\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00")
+    let r5 = orgb_request_data(3u32, 5u32)
+    assert r5.len() == 20u64
+    assert r5.view_of().eq(b"ORGB\x03\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00")
+}
+
+test "openrgb update_leds matches documented packet bytes" {
+    let got = orgb_update_leds(3u32, [1u8, 2u8, 3u8, 255u8, 0u8, 9u8].to_vec())
+    assert got.view_of().eq(b"ORGB\x03\x00\x00\x00\x1a\x04\x00\x00\x0e\x00\x00\x00\x0e\x00\x00\x00\x02\x00\x01\x02\x03\x00\xff\x00\x09\x00")
+    let no_colors: Vec<u8> = []
+    let empty = orgb_update_leds(0u32, no_colors)
+    assert empty.len() == 22u64
+    assert empty.view_of().eq(b"ORGB\x00\x00\x00\x00\x1a\x04\x00\x00\x06\x00\x00\x00\x06\x00\x00\x00\x00\x00")
+}
+
+test "openrgb update_single_led is eight payload bytes without a size field" {
+    let p = orgb_update_single_led(5u32, 7u32, 0x10u8, 0x20u8, 0x30u8)
+    assert p.len() == 24u64
+    assert p.view_of().eq(b"ORGB\x05\x00\x00\x00\x1c\x04\x00\x00\x08\x00\x00\x00\x07\x00\x00\x00\x10\x20\x30\x00")
+    let .Some(h) = orgb_parse_header(b"ORGB\x05\x00\x00\x00\x1c\x04\x00\x00\x08\x00\x00\x00") else { assert false; return }
+    assert h.len == 8u32
+}
+
+test "openrgb update_zone_leds has zone index after the size field" {
+    let p = orgb_update_zone_leds(2u32, 1u32, [10u8, 20u8, 30u8, 40u8, 50u8, 60u8].to_vec())
+    assert p.len() == 34u64
+    assert p.view_of().eq(b"ORGB\x02\x00\x00\x00\x1b\x04\x00\x00\x12\x00\x00\x00\x12\x00\x00\x00\x01\x00\x00\x00\x02\x00\x0a\x14\x1e\x00\x28\x32\x3c\x00")
+    let .Some(h) = orgb_parse_header(b"ORGB\x02\x00\x00\x00\x1b\x04\x00\x00\x12\x00\x00\x00") else { assert false; return }
+    assert h.len == 18u32
+    let payload: Vec<u8> = [18u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8].to_vec()
+    assert payload.len() == 10u64
+}
+
+test "openrgb update_mode writes size index and raw block" {
+    let p = orgb_update_mode(1u32, 2i32, [120u8, 121u8].to_vec())
+    assert p.view_of().eq(b"ORGB\x01\x00\x00\x00\x4d\x04\x00\x00\x0a\x00\x00\x00\x0a\x00\x00\x00\x02\x00\x00\x00xy")
+    let no_raw: Vec<u8> = []
+    let neg = orgb_update_mode(0u32, -1i32, no_raw)
+    assert neg.len() == 24u64
+    assert neg.view_of()[16u64..20u64].eq(b"\x08\x00\x00\x00")
+    assert neg.view_of()[20u64..24u64].eq(b"\xff\xff\xff\xff")
+}
+
+test "openrgb custom mode rescan and empty profile and plugin replies" {
+    let cm = orgb_set_custom_mode(4u32)
+    assert cm.len() == 16u64
+    assert cm.view_of().eq(b"ORGB\x04\x00\x00\x00\x4c\x04\x00\x00\x00\x00\x00\x00")
+    let rs = orgb_rescan_devices()
+    assert rs.len() == 16u64
+    assert rs.view_of().eq(b"ORGB\x00\x00\x00\x00\x8c\x00\x00\x00\x00\x00\x00\x00")
+    let payload: Vec<u8> = [6u8, 0u8, 0u8, 0u8, 0u8, 0u8].to_vec()
+    let prof = orgb_packet(0u32, 150u32, payload)
+    assert prof.len() == 22u64
+    assert prof.view_of().eq(b"ORGB\x00\x00\x00\x00\x96\x00\x00\x00\x06\x00\x00\x00\x06\x00\x00\x00\x00\x00")
+    let payload2: Vec<u8> = [6u8, 0u8, 0u8, 0u8, 0u8, 0u8].to_vec()
+    let plug = orgb_packet(0u32, 200u32, payload2)
+    assert plug.view_of().eq(b"ORGB\x00\x00\x00\x00\xc8\x00\x00\x00\x06\x00\x00\x00\x06\x00\x00\x00\x00\x00")
+}
+
+test "openrgb controller encode and parse round-trip for v0 to v5" {
+    let c = orght_sample_controller()
+    let v: u32 = 0u32
+    while v <= 5u32 {
+        let enc = orgb_encode_controller(c, v)
+        assert enc.len() >= 4u64
+        assert std.bytes.load_u32_le(enc.view_of(), 0u64).to_u64() == enc.len()
+        let .Some(back) = orgb_parse_controller(enc.clone(), v) else { assert false; return }
+        assert back.kind == 2i32
+        assert back.name == "GPU"
+        assert back.description == "desc"
+        assert back.version == "10"
+        assert back.location == "I2C:"
+        if v >= 1u32 {
+            assert back.vendor == "AB"
+        } else {
+            assert back.vendor == ""
+        }
+        assert back.active_mode == 0i32
+        assert back.modes.len() == 1u64
+        assert back.modes[0].name == "Direct"
+        assert back.modes[0].flags == 0x20u32
+        assert back.modes[0].color_mode == 1u32
+        assert back.modes[0].raw.len() > 0u64
+        assert back.zones.len() == 1u64
+        assert back.zones[0].name == "Z"
+        assert back.zones[0].leds == 2u32
+        assert back.zones[0].cells.len() == 0u64
+        assert back.zones[0].matrix_w == 0u32 && back.zones[0].matrix_h == 0u32
+        assert back.leds.len() == 2u64
+        assert back.leds[0] == "a" && back.leds[1] == "b"
+        assert back.colors.len() == 6u64
+        assert back.colors[0] == 1u8 && back.colors[1] == 2u8 && back.colors[2] == 3u8
+        assert back.colors[3] == 255u8 && back.colors[4] == 0u8 && back.colors[5] == 9u8
+        v += 1u32
+    }
+}
+
+test "openrgb and version differences change the encoded layout size" {
+    let c = orght_sample_controller()
+    let e0 = orgb_encode_controller(c, 0u32)
+    let e1 = orgb_encode_controller(c, 1u32)
+    let e2 = orgb_encode_controller(c, 2u32)
+    let e3 = orgb_encode_controller(c, 3u32)
+    let e4 = orgb_encode_controller(c, 4u32)
+    let e5 = orgb_encode_controller(c, 5u32)
+    // vendor "AB" wire form is u16 len (3) + "AB\0" = 5 bytes
+    assert e1.len() == e0.len() + 5u64
+    assert e2.len() == e1.len()
+    // 9 mode parameter words instead of 6 adds three u32s
+    assert e3.len() == e2.len() + 12u64
+    // zone segment count u16
+    assert e4.len() == e3.len() + 2u64
+    // zone flags u32 + LED display-name count u16 + controller flags u32
+    assert e5.len() == e4.len() + 10u64
+}
+
+test "openrgb parses the hand-written v5 fixture with matrix and segment" {
+    let data = orght_v5_fixture()
+    let .Some(c) = orgb_parse_controller(data, 5u32) else { assert false; return }
+    assert c.kind == 2i32
+    assert c.name == "GPU"
+    assert c.vendor == "AB"
+    assert c.description == ""
+    assert c.version == "10"
+    assert c.serial == ""
+    assert c.location == "I2C:"
+    assert c.active_mode == 0i32
+    assert c.modes.len() == 1u64
+    assert c.modes[0].name == "Direct"
+    assert c.modes[0].flags == 0x20u32
+    assert c.modes[0].color_mode == 1u32
+    assert c.modes[0].raw.len() == 59u64
+    assert c.zones.len() == 1u64
+    assert c.zones[0].name == "Z"
+    assert c.zones[0].leds == 2u32
+    assert c.zones[0].matrix_w == 2u32
+    assert c.zones[0].matrix_h == 1u32
+    assert c.zones[0].cells.len() == 2u64
+    assert c.zones[0].cells[0] == 1u32 && c.zones[0].cells[1] == 0u32
+    assert c.leds.len() == 2u64
+    assert c.leds[0] == "a" && c.leds[1] == "b"
+    assert c.colors.len() == 6u64
+    assert c.colors[0] == 1u8 && c.colors[1] == 2u8 && c.colors[2] == 3u8
+    assert c.colors[3] == 4u8 && c.colors[4] == 5u8 && c.colors[5] == 6u8
+}
+
+test "openrgb parses the hand-written v0 fixture without vendor or v5 tail" {
+    let data = orght_v0_fixture()
+    let .Some(c) = orgb_parse_controller(data, 0u32) else { assert false; return }
+    assert c.kind == 2i32
+    assert c.name == "GPU"
+    assert c.vendor == ""
+    assert c.description == ""
+    assert c.version == "10"
+    assert c.location == "I2C:"
+    assert c.active_mode == 0i32
+    assert c.modes.len() == 1u64
+    assert c.modes[0].name == "Direct"
+    assert c.modes[0].flags == 0x20u32
+    assert c.modes[0].color_mode == 1u32
+    // name wire (9) + value 4 + flags 4 + six params 24 + color_mode 4 + count 2
+    assert c.modes[0].raw.len() == 47u64
+    assert c.zones.len() == 1u64
+    assert c.zones[0].matrix_w == 2u32
+    assert c.zones[0].matrix_h == 1u32
+    assert c.zones[0].cells.len() == 2u64
+    assert c.zones[0].cells[0] == 1u32 && c.zones[0].cells[1] == 0u32
+    assert c.leds.len() == 2u64
+    assert c.leds[0] == "a" && c.leds[1] == "b"
+    assert c.colors.len() == 6u64
+    assert c.colors[0] == 1u8 && c.colors[3] == 4u8 && c.colors[5] == 6u8
+}
+
+test "openrgb matrix zone round-trips and non-rectangular cells encode linear" {
+    let c = OrgbController {
+        kind: 0i32,
+        name: "M",
+        modes: [],
+        zones: [OrgbZone { name: "Grid", leds: 4u32, matrix_w: 2u32, matrix_h: 2u32, cells: [0u32, 1u32, 2u32, 3u32] }],
+        leds: ["0", "1", "2", "3"],
+        colors: [
+            10u8, 20u8, 30u8, 40u8, 50u8, 60u8,
+            70u8, 80u8, 90u8, 100u8, 110u8, 120u8,
+        ],
+    }
+    let enc = orgb_encode_controller(c, 5u32)
+    let .Some(back) = orgb_parse_controller(enc.clone(), 5u32) else { assert false; return }
+    assert back.zones.len() == 1u64
+    assert back.zones[0].name == "Grid"
+    assert back.zones[0].leds == 4u32
+    assert back.zones[0].matrix_w == 2u32
+    assert back.zones[0].matrix_h == 2u32
+    assert back.zones[0].cells.len() == 4u64
+    assert back.zones[0].cells[0] == 0u32 && back.zones[0].cells[1] == 1u32
+    assert back.zones[0].cells[2] == 2u32 && back.zones[0].cells[3] == 3u32
+    let linear_c = OrgbController {
+        kind: 0i32,
+        name: "M",
+        modes: [],
+        zones: [OrgbZone { name: "Grid", leds: 4u32, matrix_w: 0u32, matrix_h: 0u32, cells: [] }],
+        leds: ["0", "1", "2", "3"],
+        colors: [
+            10u8, 20u8, 30u8, 40u8, 50u8, 60u8,
+            70u8, 80u8, 90u8, 100u8, 110u8, 120u8,
+        ],
+    }
+    let enc_linear = orgb_encode_controller(linear_c, 5u32)
+    // matrix adds height+width (8) and four cells (16) on top of linear
+    assert enc.len() == enc_linear.len() + 24u64
+    let bad = OrgbController {
+        kind: 0i32,
+        name: "L",
+        modes: [],
+        zones: [OrgbZone { name: "Bad", leds: 3u32, matrix_w: 2u32, matrix_h: 2u32, cells: [0u32, 1u32] }],
+        leds: ["a", "b", "c"],
+        colors: [],
+    }
+    let enc_bad = orgb_encode_controller(bad, 5u32)
+    let .Some(back_bad) = orgb_parse_controller(enc_bad, 5u32) else { assert false; return }
+    assert back_bad.zones[0].matrix_w == 0u32
+    assert back_bad.zones[0].matrix_h == 0u32
+    assert back_bad.zones[0].cells.len() == 0u64
+    let zero = OrgbController {
+        kind: 0i32,
+        name: "Z",
+        modes: [],
+        zones: [OrgbZone { name: "Z0", leds: 0u32, matrix_w: 0u32, matrix_h: 2u32, cells: [0u32, 1u32] }],
+        leds: [],
+        colors: [],
+    }
+    let enc_zero = orgb_encode_controller(zero, 5u32)
+    let .Some(back_zero) = orgb_parse_controller(enc_zero, 5u32) else { assert false; return }
+    assert back_zero.zones[0].matrix_w == 0u32 && back_zero.zones[0].matrix_h == 0u32
+}
+
+test "openrgb direct mode index picks Direct then Custom and rejects unsafe flags" {
+    let direct_ok = orght_modes_controller([OrgbMode { name: "Direct", flags: 0x20u32, color_mode: 1u32, raw: [] }].to_vec())
+    assert orgb_direct_mode_index(direct_ok) == .Some(0u64)
+    let custom_ok = orght_modes_controller([OrgbMode { name: "Custom", flags: 0x20u32, color_mode: 1u32, raw: [] }].to_vec())
+    assert orgb_direct_mode_index(custom_ok) == .Some(0u64)
+    let both = orght_modes_controller([
+        OrgbMode { name: "Custom", flags: 0x20u32, color_mode: 1u32, raw: [] },
+        OrgbMode { name: "Direct", flags: 0x20u32, color_mode: 1u32, raw: [] },
+    ].to_vec())
+    assert orgb_direct_mode_index(both) == .Some(1u64)
+    let auto_save = orght_modes_controller([OrgbMode { name: "Direct", flags: 0x220u32, color_mode: 1u32, raw: [] }].to_vec())
+    assert orgb_direct_mode_index(auto_save) is .None
+    let no_per_led = orght_modes_controller([OrgbMode { name: "Direct", flags: 0u32, color_mode: 1u32, raw: [] }].to_vec())
+    assert orgb_direct_mode_index(no_per_led) is .None
+    let static_first = orght_modes_controller([
+        OrgbMode { name: "Static", flags: 0x20u32, color_mode: 1u32, raw: [] },
+        OrgbMode { name: "Direct", flags: 0x20u32, color_mode: 1u32, raw: [] },
+    ].to_vec())
+    assert orgb_direct_mode_index(static_first) == .Some(1u64)
+    let custom_safe = orght_modes_controller([
+        OrgbMode { name: "Direct", flags: 0x200u32, color_mode: 1u32, raw: [] },
+        OrgbMode { name: "Custom", flags: 0x20u32, color_mode: 1u32, raw: [] },
+    ].to_vec())
+    assert orgb_direct_mode_index(custom_safe) == .Some(1u64)
+    let empty_modes: Vec<OrgbMode> = []
+    let none = orght_modes_controller(empty_modes)
+    assert orgb_direct_mode_index(none) is .None
+}
+
+test "openrgb truncated and corrupted controller blocks return none without trapping" {
+    let c = orght_sample_controller()
+    let good = orgb_encode_controller(c, 5u32)
+    let total: u64 = good.len()
+    let end: u64 = 0u64
+    while end < total {
+        let prefix = good.slice(0u64, end)
+        assert orgb_parse_controller(prefix, 5u32) is .None
+        if end >= 4u64 {
+            let cut = good.slice(0u64, end)
+            cut.put_u32_le(0u64, end.to_u32())
+            assert orgb_parse_controller(cut, 5u32) is .None
+        }
+        end += 1u64
+    }
+    let zeros = Vec.zeroed_u8(total)
+    assert orgb_parse_controller(zeros, 5u32) is .None
+    let z4 = Vec.zeroed_u8(4u64)
+    assert orgb_parse_controller(z4, 5u32) is .None
+    let empty: Vec<u8> = []
+    assert orgb_parse_controller(empty, 5u32) is .None
+    let bad_big = good.clone()
+    bad_big.put_u32_le(0u64, (total + 1u64).to_u32())
+    assert orgb_parse_controller(bad_big, 5u32) is .None
+    let bad_small = good.clone()
+    bad_small.put_u32_le(0u64, (total - 1u64).to_u32())
+    assert orgb_parse_controller(bad_small, 5u32) is .None
+    let i: u64 = 4u64
+    while i < total {
+        let bad = good.clone()
+        bad[i] = 0xFFu8
+        let _ = orgb_parse_controller(bad, 5u32)
+        i += 1u64
+    }
+}
+
+test "openrgb virtual controller basics and totals" {
+    assert ORGB_VERSION == 5u32
+    assert ORGB_PORT == 6742u16
+    let v = orgb_virtual_controller("Virt", 3u32)
+    assert v.kind == 0i32
+    assert v.name == "Virt"
+    assert v.description == "" && v.vendor == ""
+    assert orgb_total_leds(v) == 3u64
+    assert v.leds.len() == 3u64
+    assert v.leds[0] == "LED 1" && v.leds[1] == "LED 2" && v.leds[2] == "LED 3"
+    assert v.colors.len() == 9u64
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert v.colors[i] == 0u8
+        i += 1u64
+    }
+    assert v.modes.len() == 1u64
+    assert v.modes[0].name == "Direct" && v.modes[0].flags == 0x20u32
+    assert v.modes[0].color_mode == 1u32
+    assert v.zones.len() == 1u64
+    assert v.zones[0].name == "Zone" && v.zones[0].leds == 3u32
+    assert v.zones[0].cells.len() == 0u64
+    assert orgb_direct_mode_index(v) == .Some(0u64)
+    let z = orgb_virtual_controller("Zero", 0u32)
+    assert orgb_total_leds(z) == 0u64 && z.colors.len() == 0u64 && z.leds.len() == 0u64
+    let enc = orgb_encode_controller(v, 5u32)
+    let .Some(back) = orgb_parse_controller(enc, 5u32) else { assert false; return }
+    assert back.name == "Virt"
+    assert back.leds.len() == 3u64 && back.colors.len() == 9u64
+    assert back.modes[0].name == "Direct" && back.modes[0].flags == 0x20u32
+    assert back.zones[0].leds == 3u32
+}
+
+test "openrgb description and name are distinct fields" {
+    let c = OrgbController { kind: 1i32, name: "Alpha", description: "Beta", leds: [], colors: [] }
+    let enc = orgb_encode_controller(c, 5u32)
+    let .Some(back) = orgb_parse_controller(enc, 5u32) else { assert false; return }
+    assert back.name == "Alpha"
+    assert back.description == "Beta"
+    assert back.vendor == ""
+    assert back.version == "" && back.serial == "" && back.location == ""
+}

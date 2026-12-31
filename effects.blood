@@ -57,13 +57,58 @@ fn parse_dec_at(s: str, start: u64) -> u32 {
     if any { v } else { 0u32 }
 }
 
+/// Parses a leading "prefix:#rrggbb[:#rrggbb]" spec tail at `start` into the
+/// primary and background colors. The background defaults to black when the
+/// second color is omitted.
+fn parse_pair_from(spec: str, start: u64) -> Option<((u8, u8, u8), (u8, u8, u8))> {
+    if spec.len() <= start { return .None }
+    let hs: u64 = if spec.byte(start) == 35u8 { start + 1u64 } else { start }
+    match parse_hex_at(spec, hs) {
+        .Some((r, g, b)) => {
+            let end1: u64 = hs + 6u64
+            if end1 < spec.len() && spec.byte(end1) == 58u8 && end1 + 1u64 < spec.len() {
+                let second: u64 = if spec.byte(end1 + 1u64) == 35u8 { end1 + 2u64 } else { end1 + 1u64 }
+                match parse_hex_at(spec, second) {
+                    .Some((r2, g2, b2)) => .Some(((r, g, b), (r2, g2, b2))),
+                    .None => .None,
+                }
+            } else if end1 == spec.len() {
+                .Some(((r, g, b), (0u8, 0u8, 0u8)))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
 /// Effect spec: "rainbow" (or ""), "wave", "solid:#rrggbb" / "breathing:#rrggbb" /
 /// "gradient:#rrggbb:#rrggbb", "ambience" / "ambience:<monitor>", or a bare
 /// "#rrggbb" / "rrggbb". For "ambience" the monitor index (0 = primary, default 0)
-/// is stored in `Effect.r`.
+/// is stored in `Effect.r`. freeRGB-style extras: "colorcycle" (alias
+/// "color_cycle"), "radial" (alias "radial_rainbow"), "scanner[:#rrggbb[:#rrggbb]]"
+/// and "twinkle[:#rrggbb[:#rrggbb]]".
 pub fn parse_effect(spec: str) -> Effect {
     if spec.is_empty() || spec == "rainbow" {
         Effect { kind: .Rainbow, r: 0, g: 0, b: 0 }
+    } else if spec == "colorcycle" || spec == "color_cycle" {
+        Effect { kind: .ColorCycle, r: 0, g: 0, b: 0 }
+    } else if spec == "radial" || spec == "radial_rainbow" {
+        Effect { kind: .RadialRainbow, r: 0, g: 0, b: 0 }
+    } else if spec == "scanner" {
+        Effect { kind: .Scanner, r: 255, g: 0, b: 0 }
+    } else if spec.starts_with("scanner:") {
+        match parse_pair_from(spec, 8u64) {
+            .Some((p, bg)) => Effect { kind: .Scanner, r: p.0, g: p.1, b: p.2, r2: bg.0, g2: bg.1, b2: bg.2 },
+            .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+        }
+    } else if spec == "twinkle" {
+        Effect { kind: .Twinkle, r: 255, g: 255, b: 255 }
+    } else if spec.starts_with("twinkle:") {
+        match parse_pair_from(spec, 8u64) {
+            .Some((p, bg)) => Effect { kind: .Twinkle, r: p.0, g: p.1, b: p.2, r2: bg.0, g2: bg.1, b2: bg.2 },
+            .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+        }
     } else if spec == "wave" {
         Effect { kind: .Wave, r: 0, g: 0, b: 0 }
     } else if spec == "ambience" {
@@ -79,6 +124,13 @@ pub fn parse_effect(spec: str) -> Effect {
         let hs: u64 = if start < spec.len() && spec.byte(start) == 35u8 { start + 1 } else { start }
         match parse_hex_at(spec, hs) {
             .Some((r, g, b)) => Effect { kind: .Audio, r, g, b, audio_solid: true },
+            .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
+        }
+    } else if spec == "audio_spectrum" || spec == "spectrum" {
+        Effect { kind: .AudioSpectrum, r: 255, g: 0, b: 80, r2: 0, g2: 155, b2: 222 }
+    } else if spec.starts_with("audio_spectrum:") {
+        match parse_pair_from(spec, 15u64) {
+            .Some((p, hi)) => Effect { kind: .AudioSpectrum, r: p.0, g: p.1, b: p.2, r2: hi.0, g2: hi.1, b2: hi.2 },
             .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
         }
     } else if spec.starts_with("breathing:") {
@@ -160,7 +212,73 @@ fn gradient_rgb(e: Effect, x: u32) -> (u8, u8, u8) {
     (r.to_u8(), g.to_u8(), b.to_u8())
 }
 
-pub fn effect_color(e: Effect, x: u32, y: u32, tick: u32) -> (u8, u8, u8) {
+/// Scales rgb by `level` (0..=255).
+fn scale_rgb(r: u8, g: u8, b: u8, level: u32) -> (u8, u8, u8) {
+    let rr: u32 = r.to_u32() * level / 255u32
+    let gg: u32 = g.to_u32() * level / 255u32
+    let bb: u32 = b.to_u32() * level / 255u32
+    (rr.to_u8(), gg.to_u8(), bb.to_u8())
+}
+
+/// Scanner: a three-column head sweeping a repeating 36-column span, fading
+/// from the primary color into the background color.
+const SCANNER_SPAN: u32 = 36u32
+
+fn scanner_rgb(e: Effect, x: u32, tick: u32) -> (u8, u8, u8) {
+    let pos: u32 = tick % SCANNER_SPAN
+    let xx: u32 = x % SCANNER_SPAN
+    let d: u32 = if xx >= pos { xx - pos } else { pos - xx }
+    if d == 0u32 {
+        (e.r, e.g, e.b)
+    } else if d == 1u32 {
+        scale_rgb(e.r, e.g, e.b, 170u32)
+    } else if d == 2u32 {
+        scale_rgb(e.r, e.g, e.b, 85u32)
+    } else {
+        (e.r2, e.g2, e.b2)
+    }
+}
+
+/// Deterministic per-pixel hash for the twinkle effect (u64 math, no overflow).
+fn twinkle_hash(x: u32, y: u32) -> u32 {
+    let h: u64 = ((x & 0xFFFFu32).to_u64() * 2654435761u64
+        + (y & 0xFFFFu32).to_u64() * 2246822519u64) & 0x7FFFFFFFu64
+    h = ((h ^ (h >> 13u64)) * 1274126177u64) & 0x7FFFFFFFu64
+    h = ((h ^ (h >> 15u64)) * 1274126177u64) & 0x7FFFFFFFu64
+    (h ^ (h >> 16u64)).to_u32()
+}
+
+/// Twinkle: every pixel flashes once per 48 ticks at a hashed phase, ramping
+/// down over 12 ticks, on top of the background color.
+const TWINKLE_PERIOD: u32 = 48u32
+const TWINKLE_FLASH: u32 = 12u32
+
+fn twinkle_rgb(e: Effect, x: u32, y: u32, tick: u32) -> (u8, u8, u8) {
+    let phase: u32 = twinkle_hash(x, y) % TWINKLE_PERIOD
+    let s: u32 = (tick % TWINKLE_PERIOD + phase) % TWINKLE_PERIOD
+    if s < TWINKLE_FLASH {
+        let level: u32 = (TWINKLE_FLASH - s) * 255u32 / TWINKLE_FLASH
+        scale_rgb(e.r, e.g, e.b, level)
+    } else {
+        (e.r2, e.g2, e.b2)
+    }
+}
+
+/// Radial rainbow: hue grows with distance from the canvas center and shifts
+/// with the tick.
+fn radial_rgb(x: u32, y: u32, w: u32, h: u32, tick: u32) -> (u8, u8, u8) {
+    let cx: f32 = w.to_f32() * 0.5 - 0.5
+    let cy: f32 = h.to_f32() * 0.5 - 0.5
+    let dx: f32 = x.to_f32() - cx
+    let dy: f32 = y.to_f32() - cy
+    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    let deg: f32 = std.f32.rem_euclid(dist * 8.0 + tick.to_f32() * 3.0, 360.0)
+    hue_rgb(deg.to_u32() % 360u32)
+}
+
+/// Effect color for a pixel on a w x h canvas (canvas size matters only for
+/// RadialRainbow; the other kinds are independent of it).
+pub fn effect_canvas_color(e: Effect, x: u32, y: u32, w: u32, h: u32, tick: u32) -> (u8, u8, u8) {
     match e.kind {
         .Solid => (e.r, e.g, e.b),
         .Rainbow => hue_rgb((x * 12u32 + y * 6u32 + tick * 4u32) % 360u32),
@@ -172,7 +290,17 @@ pub fn effect_color(e: Effect, x: u32, y: u32, tick: u32) -> (u8, u8, u8) {
         .Ambience => (0u8, 0u8, 0u8),
         // Audio pulses the base color/rainbow with the live level in the engine.
         .Audio => (0u8, 0u8, 0u8),
+        // Audio spectrum draws live band bars in the engine's Capture path.
+        .AudioSpectrum => (0u8, 0u8, 0u8),
+        .ColorCycle => hue_rgb((tick * 6u32 / 5u32) % 360u32),
+        .RadialRainbow => radial_rgb(x, y, w, h, tick),
+        .Scanner => scanner_rgb(e, x, tick),
+        .Twinkle => twinkle_rgb(e, x, y, tick),
     }
+}
+
+pub fn effect_color(e: Effect, x: u32, y: u32, tick: u32) -> (u8, u8, u8) {
+    effect_canvas_color(e, x, y, 64u32, 32u32, tick)
 }
 
 /// A canvas is a w*h grid of RGB bytes, row-major, that `device.color(x,y)` samples.
@@ -189,7 +317,7 @@ pub fn make_canvas(e: Effect, w: i32, h: i32, tick: u32) -> Canvas {
         let uh: u32 = h.to_u32()
         for y in 0u32..uh {
             for x in 0u32..uw {
-                let (r, g, b) = effect_color(e, x, y, tick)
+                let (r, g, b) = effect_canvas_color(e, x, y, uw, uh, tick)
                 rgb.push(r)
                 rgb.push(g)
                 rgb.push(b)

@@ -1,0 +1,665 @@
+//! Gigabyte RGB Fusion 2 motherboard ARGB HID protocol (0xCC feature reports).
+//! Ported from the freeRGB gigabyte_fusion2 protocol description to Blood:
+//! controller info (0x60), extended IT5711 calibration (0x61), strip-length
+//! classes (0x34), direct-mode ownership (0x32) and direct colour packets
+//! (0x58/0x59/0x62..0x65), 19 LEDs per packet. Volatile only: no flash save
+//! (0x5E), no fan or power commands.
+//!
+//! Variants: IT5711 (048d:5711) has six addressable channels and accepts at
+//! most 256 LEDs per channel; 048d:5702/8297/8950 have two channels and
+//! 0414:a100 has one, all up to 1024 LEDs per channel.
+namespace bloodrgb
+
+/// Feature report id (also byte 0 of every 64-byte report).
+pub const FUSION2_REPORT_ID: u8 = 0xCCu8
+/// Feature report length, report id included.
+pub const FUSION2_REPORT_LEN: u64 = 64u64
+
+/// Number of addressable channels for a controller, 0 when unsupported.
+pub fn fusion2_channels(vid: u32, pid: u32) -> u32 {
+    if vid == 0x048Du32 && pid == 0x5711u32 {
+        6u32
+    } else if vid == 0x048Du32 && (pid == 0x5702u32 || pid == 0x8297u32 || pid == 0x8950u32) {
+        2u32
+    } else if vid == 0x0414u32 && pid == 0xA100u32 {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// Firmware maximum LEDs per channel: 256 on IT5711, 1024 on other variants
+/// and as a conservative default for unknown ids.
+pub fn fusion2_max_leds(pid: u32) -> u32 {
+    if pid == 0x5711u32 { 256u32 } else { 1024u32 }
+}
+
+/// Strip-length class for `count` LEDs: 32, 64, 256, 512, 1024.
+pub fn fusion2_length_class(count: u32) -> u8 {
+    if count <= 32u32 {
+        0u8
+    } else if count <= 64u32 {
+        1u8
+    } else if count <= 256u32 {
+        2u8
+    } else if count <= 512u32 {
+        3u8
+    } else {
+        4u8
+    }
+}
+
+/// Direct colour packet opcode for a header 0..=5; 0 for any other index.
+pub fn fusion2_direct_command(header: u32) -> u8 {
+    if header == 0u32 {
+        0x58u8
+    } else if header == 1u32 {
+        0x59u8
+    } else if header == 2u32 {
+        0x62u8
+    } else if header == 3u32 {
+        0x63u8
+    } else if header == 4u32 {
+        0x64u8
+    } else if header == 5u32 {
+        0x65u8
+    } else {
+        0u8
+    }
+}
+
+/// Direct-mode mask bit for a header 0..=5; 0 for any other index.
+pub fn fusion2_mode_bit(header: u32) -> u8 {
+    if header == 0u32 {
+        1u8
+    } else if header == 1u32 {
+        2u8
+    } else if header == 2u32 {
+        8u8
+    } else if header == 3u32 {
+        16u8
+    } else if header == 4u32 {
+        32u8
+    } else if header == 5u32 {
+        64u8
+    } else {
+        0u8
+    }
+}
+
+/// Builds one 64-byte feature report: byte 0 is the report id and `bytes` is
+/// copied from byte 1 on. Input past byte 63 is ignored; the rest is zero.
+pub fn fusion2_command(bytes: Vec<u8>) -> Vec<u8> {
+    let packet = Vec.filled<u8>(FUSION2_REPORT_LEN, 0)
+    packet[0] = FUSION2_REPORT_ID
+    let i: u64 = 0u64
+    while i < bytes.len() && i + 1u64 < FUSION2_REPORT_LEN {
+        packet[1u64 + i] = bytes[i]
+        i += 1u64
+    }
+    packet
+}
+
+/// Allocates a 64-byte feature report buffer with report id 0xCC in byte 0
+/// (Windows HidD_GetFeature requires the report id to be set before the call).
+priv fn fusion2_zero_report() -> Vec<u8> {
+    let buf = Vec.filled<u8>(FUSION2_REPORT_LEN, 0)
+    buf[0] = FUSION2_REPORT_ID
+    buf
+}
+
+/// Controller information query (`0x60`), read-only.
+pub fn fusion2_info_packet() -> Vec<u8> {
+    let bytes: Vec<u8> = [0x60u8]
+    fusion2_command(bytes)
+}
+
+/// Extended IT5711 calibration query (`0x61`), read-only.
+pub fn fusion2_ext_calib_packet() -> Vec<u8> {
+    let bytes: Vec<u8> = [0x61u8]
+    fusion2_command(bytes)
+}
+
+/// Strip-length class update for all six headers (`0x34 a b c`), two packed
+/// nibbles per byte.
+pub fn fusion2_lengths_packet(a: u8, b: u8, c: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x34u8, a, b, c]
+    fusion2_command(bytes)
+}
+
+/// Direct-mode ownership mask (`0x32 mask`); `0` returns headers to the
+/// firmware effect (volatile).
+pub fn fusion2_mode_packet(mask: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x32u8, mask]
+    fusion2_command(bytes)
+}
+
+/// Controller information reply (`0x60`).
+///
+/// `counts` holds the packed strip-length classes for headers 0..=5 (three
+/// bytes, two nibbles each). `orders[h]` is the colour byte order of header
+/// `h`: the index of R, G and B within a wire triple. Headers 0 and 1 are
+/// decoded from the reply; 2..=5 default to plain RGB `[0, 1, 2]` (IT5711
+/// reads its extended calibration with `0x61`).
+pub struct FusionInfo {
+    product: str = "",
+    counts: [u8; 3] = [0u8, 0u8, 0u8],
+    orders: [[u8; 3]; 6] = [
+        [0u8, 1u8, 2u8],
+        [0u8, 1u8, 2u8],
+        [0u8, 1u8, 2u8],
+        [0u8, 1u8, 2u8],
+        [0u8, 1u8, 2u8],
+        [0u8, 1u8, 2u8],
+    ],
+}
+
+/// Replaces non-printable bytes with `?` (space and ASCII graphics stay).
+priv fn fusion2_printable(b: u8) -> u8 {
+    if b >= 32u8 && b <= 126u8 { b } else { 0x3Fu8 }
+}
+
+/// Decodes one colour-order calibration word at `at`: four bytes whose low
+/// three form the reversed triple `[b[2], b[1], b[0]]`, a permutation of
+/// `0..=2`, followed by a zero reserved byte.
+pub fn fusion2_decode_order(reply: Vec<u8>, at: u64) -> Option<[u8; 3]> {
+    if at + 4u64 > reply.len() {
+        return .None
+    }
+    let v0 = reply[at + 2u64]
+    let v1 = reply[at + 1u64]
+    let v2 = reply[at]
+    if v0 > 2u8 || v1 > 2u8 || v2 > 2u8 {
+        return .None
+    }
+    if v0 == v1 || v0 == v2 || v1 == v2 {
+        return .None
+    }
+    if reply[at + 3u64] != 0u8 {
+        return .None
+    }
+    .Some([v0, v1, v2])
+}
+
+/// Decodes a 64-byte controller information reply: `product` from bytes
+/// 12..40 up to the first NUL (printable or space, else `?`), `counts` from
+/// bytes 8..11, and colour orders for headers 0 (`at` 44) and 1 (`at` 48).
+pub fn fusion2_parse_info(reply: Vec<u8>) -> Option<FusionInfo> {
+    if reply.len() != FUSION2_REPORT_LEN || reply[0] != FUSION2_REPORT_ID {
+        return .None
+    }
+    let chars: Vec<u8> = []
+    let i: u64 = 12u64
+    let stop = false
+    while i < 40u64 && !stop {
+        let b = reply[i]
+        if b == 0u8 {
+            stop = true
+        } else {
+            chars.push(fusion2_printable(b))
+            i += 1u64
+        }
+    }
+    let product = std.text.from_utf8_slice(chars.slice(0, chars.len())) ?? ""
+    let o0 = fusion2_decode_order(reply, 44u64)
+    let o1 = fusion2_decode_order(reply, 48u64)
+    match (o0, o1) {
+        (.Some(a), .Some(b)) => .Some(FusionInfo {
+            product: product,
+            counts: [reply[8u64], reply[9u64], reply[10u64]],
+            orders: [a, b, [0u8, 1u8, 2u8], [0u8, 1u8, 2u8], [0u8, 1u8, 2u8], [0u8, 1u8, 2u8]],
+        }),
+        _ => .None,
+    }
+}
+
+/// Decodes the extended IT5711 calibration reply (`0x61`): the colour orders
+/// of headers 2..=5 at offsets 4, 8, 12 and 16.
+pub fn fusion2_parse_ext_calib(reply: Vec<u8>) -> Option<[[u8; 3]; 4]> {
+    if reply.len() != FUSION2_REPORT_LEN || reply[0] != FUSION2_REPORT_ID {
+        return .None
+    }
+    let o0 = fusion2_decode_order(reply, 4u64)
+    let o1 = fusion2_decode_order(reply, 8u64)
+    let o2 = fusion2_decode_order(reply, 12u64)
+    let o3 = fusion2_decode_order(reply, 16u64)
+    match (o0, o1, o2, o3) {
+        (.Some(a), .Some(b), .Some(c), .Some(d)) => .Some([a, b, c, d]),
+        _ => .None,
+    }
+}
+
+/// Direct colour packets for one header. `rgb` is packed RGB triples (3 bytes
+/// per LED); each packet carries up to 19 LEDs with a 16-bit little-endian
+/// byte offset, a byte count and the calibrated colour order. Empty on an
+/// invalid header, colour order, empty/non-triple `rgb`, or more than 1024 LEDs.
+pub fn fusion2_direct_packets(header: u32, order: [u8; 3], rgb: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if header >= 6u32 {
+        return out
+    }
+    if rgb.len() == 0u64 || rgb.len() % 3u64 != 0u64 {
+        return out
+    }
+    let leds: u64 = rgb.len() / 3u64
+    if leds > 1024u64 {
+        return out
+    }
+    if order[0] > 2u8 || order[1] > 2u8 || order[2] > 2u8 {
+        return out
+    }
+    if order[0] == order[1] || order[0] == order[2] || order[1] == order[2] {
+        return out
+    }
+    let cmd = fusion2_direct_command(header)
+    let total_packets: u64 = (leds + 18u64) / 19u64
+    let part: u64 = 0u64
+    while part < total_packets {
+        let first: u64 = part * 19u64
+        let remaining: u64 = leds - first
+        let take: u64 = if remaining > 19u64 { 19u64 } else { remaining }
+        let offset: u32 = (part * 19u64 * 3u64).to_u32()
+        let packet = Vec.filled<u8>(FUSION2_REPORT_LEN, 0)
+        packet[0] = FUSION2_REPORT_ID
+        packet[1] = cmd
+        packet[2] = (offset & 0xFFu32).to_u8()
+        packet[3] = ((offset >> 8u32) & 0xFFu32).to_u8()
+        packet[4] = (take * 3u64).to_u8()
+        let j: u64 = 0u64
+        while j < take {
+            let src: u64 = (first + j) * 3u64
+            let dst: u64 = 5u64 + j * 3u64
+            let c: u64 = 0u64
+            while c < 3u64 {
+                packet[dst + order[c].to_u64()] = rgb[src + c]
+                c += 1u64
+            }
+            j += 1u64
+        }
+        out.push(packet)
+        part += 1u64
+    }
+    out
+}
+
+/// OR of the direct-mode bits for every header with a non-zero LED count.
+pub fn fusion2_calibrated_mask(leds: Vec<u32>) -> u8 {
+    let mask: u8 = 0u8
+    let h: u64 = 0u64
+    while h < 6u64 && h < leds.len() {
+        if leds[h] > 0u32 {
+            mask |= fusion2_mode_bit(h.to_u32())
+        }
+        h += 1u64
+    }
+    mask
+}
+
+/// Updated packed strip-length classes: only the nibbles of headers with a
+/// non-zero LED count are replaced by `fusion2_length_class`; every other
+/// nibble keeps its original firmware value.
+pub fn fusion2_lengths_with(original: [u8; 3], leds: Vec<u32>) -> [u8; 3] {
+    let out: [u8; 3] = [original[0], original[1], original[2]]
+    let h: u64 = 0u64
+    while h < 6u64 {
+        let count: u32 = if h < leds.len() { leds[h] } else { 0u32 }
+        if count > 0u32 {
+            let idx: u64 = h / 2u64
+            let shift: u32 = (h % 2u64).to_u32() * 4u32
+            let class: u32 = fusion2_length_class(count).to_u32()
+            let base: u32 = out[idx].to_u32()
+            let keep: u32 = 0xFFu32 ^ (0x0Fu32 << shift)
+            out[idx] = ((base & keep) | (class << shift)).to_u8()
+        }
+        h += 1u64
+    }
+    out
+}
+
+/// One probed Fusion 2 controller. `counts` is the packed length classes
+/// decoded from the 0x60 reply (stored as `Vec<u8>` because a fixed array has
+/// no `std.Json` impl in Blood 0.0.28, so the struct can still derive `Json`);
+/// `orders` holds one 3-element colour index list per channel for printing.
+@derive(std.Json)
+pub struct FusionProbe {
+    vid: u32 = 0,
+    pid: u32 = 0,
+    path: str = "",
+    product: str = "",
+    firmware: str = "",
+    channels: u32 = 0,
+    counts: Vec<u8> = [],
+    orders: Vec<Vec<u32>> = [],
+    ok: bool = false,
+}
+
+/// Opens one HID path through the `Hid` service; 0 when it cannot be opened.
+priv fn fusion2_open(path: str) -> i64 needs { Hid } {
+    if path.is_empty() {
+        return 0i64
+    }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? c""
+        Hid.open(cpath)
+    }
+}
+
+/// Sends one 64-byte feature report; true only when the backend reports the
+/// full report length.
+priv fn fusion2_send(handle: i64, packet: Vec<u8>) -> bool needs { Hid } {
+    Hid.set_feature(handle, packet) == 64i32
+}
+
+/// Present Gigabyte RGB Fusion 2 controller HID interfaces: the known
+/// vendor/product pairs on usage page 0xFF89, usage 0x00CC.
+pub fn fusion2_find_devices() -> Vec<HidDevice> needs { Hid } {
+    let all = list_devices()
+    let out: Vec<HidDevice> = []
+    for d in all {
+        let known = (d.vendor_id == 0x048Du32
+            && (d.product_id == 0x5702u32
+                || d.product_id == 0x8297u32
+                || d.product_id == 0x8950u32
+                || d.product_id == 0x5711u32))
+            || (d.vendor_id == 0x0414u32 && d.product_id == 0xA100u32)
+        if known && d.usage_page == 0xFF89u32 && d.usage == 0x00CCu32 {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Copies `reply` and fills both header 0/1 order words with the safe default
+/// `[2, 1, 0, 0]` (decodes to plain RGB `[0, 1, 2]`).
+priv fn fusion2_default_orders(reply: Vec<u8>) -> Vec<u8> {
+    let out = reply.clone()
+    let h: u64 = 0u64
+    while h < 2u64 {
+        let base: u64 = 44u64 + h * 4u64
+        out[base] = 2u8
+        out[base + 1u64] = 1u8
+        out[base + 2u64] = 0u8
+        out[base + 3u64] = 0u8
+        h += 1u64
+    }
+    out
+}
+
+/// Read-only probe of one Fusion 2 device: sends only the information (0x60)
+/// and, for six-channel controllers, extended calibration (0x61) queries via
+/// feature reports and decodes their replies. No mode, length or colour
+/// writes are issued. `.None` when the path cannot be opened or no valid
+/// 64-byte 0xCC reply is returned.
+pub fn fusion2_probe_dev(path: str, vid: u32, pid: u32) -> Option<FusionProbe> needs { Hid } {
+    if path.is_empty() {
+        return .None
+    }
+    let channels = fusion2_channels(vid, pid)
+    let handle = fusion2_open(path)
+    if handle == 0i64 {
+        return .None
+    }
+    defer Hid.close(handle)
+    if !fusion2_send(handle, fusion2_info_packet()) {
+        return .None
+    }
+    let raw = fusion2_zero_report()
+    let n = Hid.get_feature(handle, mut raw)
+    if n != 64i32 || raw[0] != FUSION2_REPORT_ID {
+        return .None
+    }
+    // Unselected headers may report OFF or invalid calibration; retry with
+    // the safe default only when the raw reply does not decode.
+    let info: FusionInfo = match fusion2_parse_info(raw.clone()) {
+        .Some(v) => v,
+        .None => match fusion2_parse_info(fusion2_default_orders(raw)) {
+            .Some(v) => v,
+            .None => return .None,
+        },
+    }
+    let orders: Vec<Vec<u32>> = []
+    let h0: u32 = 0u32
+    while h0 < channels && h0 < 2u32 {
+        let o: [u8; 3] = info.orders[h0.to_u64()]
+        let row: Vec<u32> = [o[0].to_u32(), o[1].to_u32(), o[2].to_u32()]
+        orders.push(row)
+        h0 += 1u32
+    }
+    if channels == 6u32 {
+        if !fusion2_send(handle, fusion2_ext_calib_packet()) {
+            return .None
+        }
+        let calib = fusion2_zero_report()
+        let n2 = Hid.get_feature(handle, mut calib)
+        if n2 != 64i32 || calib[0] != FUSION2_REPORT_ID {
+            return .None
+        }
+        // Unused calibration words may be zero; default those headers to RGB.
+        let ext: [[u8; 3]; 4] = match fusion2_parse_ext_calib(calib.clone()) {
+            .Some(v) => v,
+            .None => {
+                let e0 = fusion2_decode_order(calib.clone(), 4u64) ?? [0u8, 1u8, 2u8]
+                let e1 = fusion2_decode_order(calib.clone(), 8u64) ?? [0u8, 1u8, 2u8]
+                let e2 = fusion2_decode_order(calib.clone(), 12u64) ?? [0u8, 1u8, 2u8]
+                let e3 = fusion2_decode_order(calib.clone(), 16u64) ?? [0u8, 1u8, 2u8]
+                [e0, e1, e2, e3]
+            }
+        }
+        let k: u32 = 0u32
+        while k < 4u32 {
+            let o: [u8; 3] = ext[k.to_u64()]
+            let row: Vec<u32> = [o[0].to_u32(), o[1].to_u32(), o[2].to_u32()]
+            orders.push(row)
+            k += 1u32
+        }
+    }
+    let product = info.product.clone()
+    let firmware = info.product.clone()
+    .Some(FusionProbe {
+        vid: vid,
+        pid: pid,
+        path: path.clone(),
+        product: product,
+        firmware: firmware,
+        channels: channels,
+        counts: [info.counts[0], info.counts[1], info.counts[2]],
+        orders: orders,
+        ok: true,
+    })
+}
+
+/// Probes every present Fusion 2 controller; failures are skipped.
+pub fn fusion2_probe_all() -> Vec<FusionProbe> needs { Hid } {
+    let devs = fusion2_find_devices()
+    let out: Vec<FusionProbe> = []
+    for d in devs {
+        let probed = fusion2_probe_dev(d.path.clone(), d.vendor_id, d.product_id)
+        if probed is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Drives one Fusion 2 controller for `frames` ticks of `effect` at `fps`
+/// (0 = no pacing) and returns `(feature_reports_sent, ok)`.
+///
+/// `leds` holds the LED count per header (missing entries are 0; at most six,
+/// headers beyond the variant's channels must be 0). Validation happens before
+/// any device access. The flow mirrors freeRGB's device: read info (0x60),
+/// decode orders with safe defaults for unselected headers 0/1, read extended
+/// calibration (0x61) for six-channel IT5711, optionally update strip-length
+/// classes (0x34) only when `write_lengths` and the classes changed, take
+/// direct-mode ownership (0x32 mask), stream direct colour packets (19 LEDs
+/// each), then release ownership with mode 0 when `restore` is set. The HID
+/// handle is closed exactly once on every exit. On a send failure after direct
+/// mode was taken, a best-effort volatile release (mode 0) is sent before
+/// returning `ok == false`.
+pub fn fusion2_run(
+    path: str,
+    vid: u32,
+    pid: u32,
+    leds: Vec<u32>,
+    effect: Effect,
+    frames: u32,
+    fps: u32,
+    write_lengths: bool,
+    restore: bool,
+) -> (u64, bool) needs { Hid, std.sys.Clock } {
+    let channels = fusion2_channels(vid, pid)
+    if channels == 0u32 {
+        return (0u64, false)
+    }
+    if leds.len() > 6u64 {
+        return (0u64, false)
+    }
+    let max_leds = fusion2_max_leds(pid)
+    let counts: Vec<u32> = []
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let c: u32 = if i < leds.len() { leds[i] } else { 0u32 }
+        if c > max_leds {
+            return (0u64, false)
+        }
+        counts.push(c)
+        total += c
+        i += 1u64
+    }
+    if total == 0u32 {
+        return (0u64, false)
+    }
+    let hb: u32 = channels
+    while hb < 6u32 {
+        if counts[hb.to_u64()] != 0u32 {
+            return (0u64, false)
+        }
+        hb += 1u32
+    }
+    let handle = fusion2_open(path)
+    if handle == 0i64 {
+        return (0u64, false)
+    }
+    defer Hid.close(handle)
+    let sent: u64 = 0u64
+    let owned = false
+    if !fusion2_send(handle, fusion2_info_packet()) {
+        return (sent, false)
+    }
+    sent += 1u64
+    let reply = fusion2_zero_report()
+    let n = Hid.get_feature(handle, mut reply)
+    if n != 64i32 || reply[0] != FUSION2_REPORT_ID {
+        return (sent, false)
+    }
+    // Unselected/absent channels may report OFF or invalid calibration.
+    // Decode only driven calibration; never write the calibration table.
+    let decoded = reply.clone()
+    let h1: u32 = 0u32
+    while h1 < 2u32 {
+        if counts[h1.to_u64()] == 0u32 {
+            let base: u64 = 44u64 + h1.to_u64() * 4u64
+            decoded[base] = 2u8
+            decoded[base + 1u64] = 1u8
+            decoded[base + 2u64] = 0u8
+            decoded[base + 3u64] = 0u8
+        }
+        h1 += 1u32
+    }
+    let info: FusionInfo = match fusion2_parse_info(decoded) {
+        .Some(v) => v,
+        .None => return (sent, false),
+    }
+    let orders: Vec<[u8; 3]> = []
+    let h2: u32 = 0u32
+    while h2 < channels && h2 < 2u32 {
+        let o: [u8; 3] = info.orders[h2.to_u64()]
+        orders.push(o)
+        h2 += 1u32
+    }
+    if channels == 6u32 {
+        if !fusion2_send(handle, fusion2_ext_calib_packet()) {
+            return (sent, false)
+        }
+        sent += 1u64
+        let calib = fusion2_zero_report()
+        let n2 = Hid.get_feature(handle, mut calib)
+        if n2 != 64i32 || calib[0] != FUSION2_REPORT_ID {
+            return (sent, false)
+        }
+        let k: u32 = 2u32
+        while k < 6u32 {
+            let ord: [u8; 3] = if counts[k.to_u64()] > 0u32 {
+                match fusion2_decode_order(calib, 4u64 + (k - 2u32).to_u64() * 4u64) {
+                    .Some(v) => v,
+                    .None => return (sent, false),
+                }
+            } else {
+                [0u8, 1u8, 2u8]
+            }
+            orders.push(ord)
+            k += 1u32
+        }
+    }
+    if write_lengths {
+        let new_counts: [u8; 3] = fusion2_lengths_with(info.counts, counts)
+        if new_counts[0] != info.counts[0]
+            || new_counts[1] != info.counts[1]
+            || new_counts[2] != info.counts[2]
+        {
+            if !fusion2_send(
+                handle,
+                fusion2_lengths_packet(new_counts[0], new_counts[1], new_counts[2]),
+            ) {
+                return (sent, false)
+            }
+            sent += 1u64
+        }
+    }
+    let mask: u8 = fusion2_calibrated_mask(counts)
+    if !fusion2_send(handle, fusion2_mode_packet(mask)) {
+        return (sent, false)
+    }
+    sent += 1u64
+    owned = true
+    let tick: u32 = 0u32
+    while tick < frames {
+        let hf: u32 = 0u32
+        while hf < channels {
+            let count: u32 = counts[hf.to_u64()]
+            if count > 0u32 {
+                let canvas = make_canvas(effect, count.to_i32(), 1i32, tick)
+                let ord: [u8; 3] = orders[hf.to_u64()]
+                let packets = fusion2_direct_packets(hf, ord, canvas.rgb)
+                for p in packets {
+                    if !fusion2_send(handle, p) {
+                        // Best-effort volatile return before closing.
+                        if owned {
+                            if fusion2_send(handle, fusion2_mode_packet(0u8)) {
+                                sent += 1u64
+                            }
+                        }
+                        return (sent, false)
+                    }
+                    sent += 1u64
+                }
+            }
+            hf += 1u32
+        }
+        if fps > 0u32 && tick + 1u32 < frames {
+            let interval: i64 = 1000i64 / fps.to_i64()
+            if interval > 0i64 {
+                std.time.sleep(std.time.millis(interval))
+            }
+        }
+        tick += 1u32
+    }
+    if restore && owned {
+        if !fusion2_send(handle, fusion2_mode_packet(0u8)) {
+            return (sent, false)
+        }
+        sent += 1u64
+        owned = false
+    }
+    (sent, true)
+}

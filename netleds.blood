@@ -1,0 +1,859 @@
+/// Network LED devices: the persisted device list (`network.json`), its
+/// validation rules, and the wire encoders for DDP, E1.31, WLED, LIFX and
+/// Yeelight devices on the local network.
+namespace bloodrgb
+
+/// Most network devices one store may hold.
+pub const NETLEDS_MAX_DEVICES: u64 = 32u64
+/// LIFX LAN protocol (UDP).
+pub const NETLEDS_PORT_LIFX: u16 = 56700u16
+/// Yeelight JSON lines over TCP.
+pub const NETLEDS_PORT_YEELIGHT: u16 = 55443u16
+/// DDP over UDP (also where WLED receives DDP).
+pub const NETLEDS_PORT_DDP: u16 = 4048u16
+/// E1.31 (streaming ACN) over UDP.
+pub const NETLEDS_PORT_E131: u16 = 5568u16
+/// WLED HTTP API port (`GET /json/info`).
+pub const NETLEDS_PORT_WLED: u16 = 80u16
+
+/// Largest LED count a DDP or E1.31 device may declare.
+priv const NETLED_MAX_LEDS: u32 = 4096u32
+/// Longest device name, in bytes.
+priv const NETLED_MAX_NAME_BYTES: u64 = 64u64
+/// Highest valid E1.31 universe.
+priv const NETLED_E131_MAX_UNIVERSE: u32 = 63999u32
+/// Data bytes per DDP packet.
+priv const NETLED_DDP_MAX_DATA: u64 = 1440u64
+/// LIFX resends an unchanged colour after five seconds.
+priv const NETLED_LIFX_REPEAT_NS: u64 = 5_000_000_000u64
+/// Yeelight accepts roughly ten commands per second.
+priv const NETLED_YEELIGHT_GAP_NS: u64 = 100_000_000u64
+/// WLED replies larger than this are refused.
+priv const NETLED_WLED_REPLY_LIMIT: u64 = 65_536u64
+/// Fixed E1.31 source CID ("bloodrgb" plus a trailing 1).
+priv const NETLED_E131_CID: [u8; 16] = [0x62u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x72u8, 0x67u8, 0x62u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+
+/// One LED strip or light on the local network.
+@derive(std.Json)
+pub struct NetLedDevice {
+    name: str,
+    address: str,
+    protocol: str,
+    leds: u32 = 0u32,
+    universe: u32 = 1u32,
+    rgbw: bool = false,
+}
+
+/// Persisted network device list (network.json).
+@derive(std.Json)
+pub struct NetLedStore {
+    version: u32 = 1u32,
+    devices: Vec<NetLedDevice> = [],
+}
+
+/// What a WLED controller reports for `GET /json/info`. Not `Copy`: `version`
+/// is a `str`, which never copies.
+pub struct WledInfo {
+    count: u32,
+    rgbw: bool,
+    version: str = "",
+}
+
+@derive(std.Json)
+priv struct WledLedsJson {
+    count: u32,
+    rgbw: bool = false,
+}
+
+@derive(std.Json)
+priv struct WledInfoJson {
+    ver: str = "",
+    leds: WledLedsJson,
+}
+
+/// The default network.json path: `config_dir()/network.json`.
+pub fn netleds_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "network.json")
+}
+
+/// Loads the device store at `path`. A missing, empty or malformed file, a
+/// store whose `version` is not 1, and a store with an invalid device, a
+/// duplicate name, an overlap or more than `NETLEDS_MAX_DEVICES` devices all
+/// yield the default (empty, version 1) store.
+pub fn load_netleds_at(path: str) -> NetLedStore needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) ?? ""
+    if txt.is_empty() { return NetLedStore {} }
+    let s: NetLedStore = match (try std.json.decode<NetLedStore>(txt)) {
+        .Ok(v) => v,
+        .Err(_) => return NetLedStore {},
+    }
+    if s.version != 1u32 { return NetLedStore {} }
+    if s.devices.len() > NETLEDS_MAX_DEVICES { return NetLedStore {} }
+    let i: u64 = 0u64
+    while i < s.devices.len() {
+        if !netled_validate(s.devices[i]) { return NetLedStore {} }
+        let j: u64 = 0u64
+        while j < i {
+            if s.devices[j].name == s.devices[i].name { return NetLedStore {} }
+            if netled_overlaps(s.devices[j], s.devices[i]) { return NetLedStore {} }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    s
+}
+
+/// Saves the device store to `path`, creating parent directories.
+pub fn save_netleds_at(path: str, s: NetLedStore) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) ?? () }
+    let json = std.json.encode<NetLedStore>(s)
+    std.sys.write_text(path, json) ?? ()
+}
+
+priv fn netled_is_local_v4(ip: std.sys.Ipv4Addr) -> bool {
+    let o = std.sys.Ipv4Addr.octets(ip)
+    let a: u8 = o[0]
+    let b: u8 = o[1]
+    let d: u8 = o[3]
+    if d == 255u8 { return false }
+    if a == 10u8 || a == 127u8 { return true }
+    if a == 192u8 && b == 168u8 { return true }
+    if a == 169u8 && b == 254u8 { return true }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }
+    false
+}
+
+priv fn netled_local_address(address: str) -> bool {
+    match (try std.sys.Ipv4Addr.parse(address)) {
+        .Ok(ip) => netled_is_local_v4(ip),
+        .Err(_) => false,
+    }
+}
+
+priv fn netled_protocol_ok(protocol: str) -> bool {
+    protocol == "ddp" || protocol == "e131" || protocol == "wled" || protocol == "lifx" || protocol == "yeelight"
+}
+
+/// Whether `d` is a valid netled device on its own: trimmed non-empty name of
+/// at most 64 bytes, a private/link-local/loopback IPv4 literal that is not a
+/// broadcast, a known protocol, LED counts required for ddp/e131 and zero for
+/// the single-light protocols, and an E1.31 universe range within 1..=63999.
+pub fn netled_validate(d: NetLedDevice) -> bool {
+    if d.name.trim().is_empty() || d.name.len() > NETLED_MAX_NAME_BYTES { return false }
+    if !netled_local_address(d.address) { return false }
+    if !netled_protocol_ok(d.protocol) { return false }
+    if d.protocol == "ddp" {
+        if d.leds < 1u32 || d.leds > NETLED_MAX_LEDS { return false }
+        if d.universe != 1u32 { return false }
+        return true
+    }
+    if d.protocol == "e131" {
+        if d.leds < 1u32 || d.leds > NETLED_MAX_LEDS { return false }
+        if d.universe < 1u32 { return false }
+        let count: u32 = e131_universes(d.leds, d.rgbw)
+        let last: u64 = d.universe.to_u64() + count.to_u64() - 1u64
+        return last <= NETLED_E131_MAX_UNIVERSE.to_u64()
+    }
+    // wled, lifx and yeelight report a single light or one LED count themselves.
+    if d.leds != 0u32 { return false }
+    if d.rgbw { return false }
+    if d.universe != 1u32 { return false }
+    true
+}
+
+priv fn netled_e131_range(d: NetLedDevice) -> Option<(u64, u64)> {
+    if d.protocol != "e131" { return .None }
+    let first: u64 = d.universe.to_u64()
+    let count: u32 = e131_universes(d.leds, d.rgbw)
+    let last: u64 = if count > 0u32 { first + count.to_u64() - 1u64 } else { first }
+    .Some((first, last))
+}
+
+priv fn netled_overlaps(a: NetLedDevice, b: NetLedDevice) -> bool {
+    if a.address != b.address { return false }
+    match (netled_e131_range(a), netled_e131_range(b)) {
+        (.Some(ra), .Some(rb)) => ra.0 <= rb.1 && rb.0 <= ra.1,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+/// Adds `d` to the store unless it is invalid, its name is taken, it would
+/// overlap an existing device, or the store already holds 32 devices.
+pub fn netled_add(mut s: NetLedStore, d: NetLedDevice) -> bool {
+    if s.devices.len() >= NETLEDS_MAX_DEVICES { return false }
+    if !netled_validate(d) { return false }
+    for e in s.devices {
+        if e.name == d.name { return false }
+        if netled_overlaps(e, d) { return false }
+    }
+    s.devices.push(d.clone())
+    true
+}
+
+/// Removes the device named `name`; true when one was removed.
+pub fn netled_remove(mut s: NetLedStore, name: str) -> bool {
+    let before = s.devices.len()
+    let kept: Vec<NetLedDevice> = []
+    for e in s.devices {
+        if e.name != name { kept.push(e.clone()) }
+    }
+    s.devices = kept
+    s.devices.len() < before
+}
+
+/// The device named `name`, or None when absent.
+pub fn netled_find(s: NetLedStore, name: str) -> Option<NetLedDevice> {
+    for e in s.devices {
+        if e.name == name { return .Some(e.clone()) }
+    }
+    .None
+}
+
+// LIFX
+
+/// Converts an RGB colour to LIFX HSBK: hue 0..=65535 for 0..360 degrees,
+/// saturation and brightness 0..=65535, kelvin fixed at 3500.
+pub fn lifx_hsbk(r: u8, g: u8, b: u8) -> [u16; 4] {
+    let rf: f32 = r.to_f32()
+    let gf: f32 = g.to_f32()
+    let bf: f32 = b.to_f32()
+    let max: f32 = std.f32.max(rf, std.f32.max(gf, bf))
+    let min: f32 = std.f32.min(rf, std.f32.min(gf, bf))
+    let delta: f32 = max - min
+    let hue: f32 = if delta == 0.0 {
+        0.0
+    } else if max == rf {
+        60.0 * std.f32.rem_euclid((gf - bf) / delta, 6.0)
+    } else if max == gf {
+        60.0 * ((bf - rf) / delta + 2.0)
+    } else {
+        60.0 * ((rf - gf) / delta + 4.0)
+    }
+    let normalized: f32 = std.f32.rem_euclid(hue, 360.0)
+    let h32: u32 = std.f32.round(normalized * 65536.0 / 360.0).to_u32() & 0xffffu32
+    let saturation: f32 = if max == 0.0 { 0.0 } else { delta / max }
+    let sat16: u16 = std.f32.round(saturation * 65535.0).to_u16()
+    let value: f32 = max / 255.0
+    let val16: u16 = std.f32.round(value * 65535.0).to_u16()
+    [h32.to_u16(), sat16, val16, 3500u16]
+}
+
+priv fn netled_vec_push_u16_le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 255u16).to_u8())
+    v.push((x >> 8u16).to_u8())
+}
+
+priv fn netled_vec_push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 255u32).to_u8())
+    v.push(((x >> 8u32) & 255u32).to_u8())
+    v.push(((x >> 16u32) & 255u32).to_u8())
+    v.push((x >> 24u32).to_u8())
+}
+
+priv fn netled_vec_push_u16_be(mut v: Vec<u8>, x: u16) {
+    v.push((x >> 8u16).to_u8())
+    v.push((x & 255u16).to_u8())
+}
+
+priv fn netled_vec_push_u32_be(mut v: Vec<u8>, x: u32) {
+    v.push((x >> 24u32).to_u8())
+    v.push(((x >> 16u32) & 255u32).to_u8())
+    v.push(((x >> 8u32) & 255u32).to_u8())
+    v.push((x & 255u32).to_u8())
+}
+
+/// A 36-byte LIFX header for message type `msg_type` with zero target and
+/// source "FRGB", followed by `payload`.
+priv fn lifx_message(msg_type: u16, payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    netled_vec_push_u16_le(mut out, (36u64 + payload.len()).to_u16())
+    netled_vec_push_u16_le(mut out, 0x1400u16)
+    netled_vec_push_u32_le(mut out, 0x46524742u32)
+    // target (8 bytes), reserved (6) and flags (1), then the type at byte 32.
+    for _ in 0..24u64 { out.push(0u8) }
+    netled_vec_push_u16_le(mut out, msg_type)
+    out.push(0u8)
+    out.push(0u8)
+    for x in payload { out.push(x) }
+    out
+}
+
+/// LIFX SetColor (type 102): 49 bytes, one colour changed over 0 ms.
+pub fn lifx_set_color_packet(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let hsbk: [u16; 4] = lifx_hsbk(r, g, b)
+    let payload: Vec<u8> = []
+    payload.push(0u8)
+    netled_vec_push_u16_le(mut payload, hsbk[0])
+    netled_vec_push_u16_le(mut payload, hsbk[1])
+    netled_vec_push_u16_le(mut payload, hsbk[2])
+    netled_vec_push_u16_le(mut payload, hsbk[3])
+    for _ in 0..4u64 { payload.push(0u8) }
+    lifx_message(102u16, payload)
+}
+
+/// LIFX SetLightPower (type 117): 42 bytes, level 65535 for on and 0 for off.
+pub fn lifx_set_power_packet(on: bool) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    netled_vec_push_u16_le(mut payload, if on { 65535u16 } else { 0u16 })
+    for _ in 0..4u64 { payload.push(0u8) }
+    lifx_message(117u16, payload)
+}
+
+// Yeelight
+
+/// `{"id":N,"method":"set_rgb","params":[rgb,"sudden",0]}` plus CRLF.
+pub fn yeelight_set_rgb_line(id: u32, r: u8, g: u8, b: u8) -> str {
+    let rgb: u32 = r.to_u32() * 65536u32 + g.to_u32() * 256u32 + b.to_u32()
+    let out: str = "{\"id\":"
+    std.text.push_u64(mut out, id.to_u64())
+    out.push(",\"method\":\"set_rgb\",\"params\":[")
+    std.text.push_u64(mut out, rgb.to_u64())
+    out.push(",\"sudden\",0]}\r\n")
+    out
+}
+
+/// `{"id":N,"method":"set_power","params":["on"|"off","sudden",0]}` plus CRLF.
+pub fn yeelight_set_power_line(id: u32, on: bool) -> str {
+    let out: str = "{\"id\":"
+    std.text.push_u64(mut out, id.to_u64())
+    out.push(",\"method\":\"set_power\",\"params\":[\"")
+    if on { out.push("on") } else { out.push("off") }
+    out.push("\",\"sudden\",0]}\r\n")
+    out
+}
+
+// Channels, DDP and E1.31
+
+/// Channel bytes of an RGB frame: `R G B` per pixel, or `R G B W` with the
+/// common part of the three colours moved to the white channel.
+pub fn pixels_to_channels(rgb: Vec<u8>, rgbw: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let len: u64 = rgb.len()
+    let i: u64 = 0u64
+    while i + 3u64 <= len {
+        let r: u8 = rgb[i]
+        let g: u8 = rgb[i + 1u64]
+        let b: u8 = rgb[i + 2u64]
+        if rgbw {
+            let w: u8 = if r < g { if r < b { r } else { b } } else { if g < b { g } else { b } }
+            out.push(r - w)
+            out.push(g - w)
+            out.push(b - w)
+            out.push(w)
+        } else {
+            out.push(r)
+            out.push(g)
+            out.push(b)
+        }
+        i += 3u64
+    }
+    out
+}
+
+/// Splits channel bytes into DDP packets of at most 1440 bytes. `seq` is the
+/// last sequence value sent; each packet advances it `seq % 15 + 1`, and the
+/// returned value is the last packet's sequence.
+pub fn ddp_packets_bytes(data: Vec<u8>, rgbw: bool, seq: u32) -> (Vec<Vec<u8>>, u32) {
+    let packets: Vec<Vec<u8>> = []
+    let len: u64 = data.len()
+    let count: u64 = if len == 0u64 { 0u64 } else { (len - 1u64) / NETLED_DDP_MAX_DATA + 1u64 }
+    let state: u32 = seq
+    let i: u64 = 0u64
+    while i < count {
+        state = state % 15u32 + 1u32
+        let offset: u64 = i * NETLED_DDP_MAX_DATA
+        let remain: u64 = len - offset
+        let chunk_len: u64 = if remain > NETLED_DDP_MAX_DATA { NETLED_DDP_MAX_DATA } else { remain }
+        let last: bool = i + 1u64 == count
+        let pkt: Vec<u8> = []
+        pkt.push(if last { 0x41u8 } else { 0x40u8 })
+        pkt.push(state.to_u8())
+        pkt.push(if rgbw { 0x1bu8 } else { 0x0bu8 })
+        pkt.push(1u8)
+        netled_vec_push_u32_be(mut pkt, (offset & 0xffffffffu64).to_u32())
+        netled_vec_push_u16_be(mut pkt, chunk_len.to_u16())
+        let k: u64 = 0u64
+        while k < chunk_len {
+            pkt.push(data[offset + k])
+            k += 1u64
+        }
+        packets.push(pkt)
+        i += 1u64
+    }
+    (packets, state)
+}
+
+/// `pixels_to_channels(rgb, rgbw)` split into DDP packets.
+pub fn ddp_packets(rgb: Vec<u8>, rgbw: bool, seq: u32) -> (Vec<Vec<u8>>, u32) {
+    let data = pixels_to_channels(rgb, rgbw)
+    ddp_packets_bytes(data, rgbw, seq)
+}
+
+/// Whole pixels per E1.31 universe: 170 RGB or 128 RGBW (510 or 512 channels).
+pub fn e131_pixels_per_universe(rgbw: bool) -> u32 {
+    if rgbw { 128u32 } else { 170u32 }
+}
+
+/// Universes needed for `leds` pixels.
+pub fn e131_universes(leds: u32, rgbw: bool) -> u32 {
+    let ppu: u32 = e131_pixels_per_universe(rgbw)
+    if leds == 0u32 { 0u32 } else { (leds - 1u32) / ppu + 1u32 }
+}
+
+/// One E1.31 data packet (126-byte header plus at most 512 channels, start
+/// code 0). `terminated` sets the stream-terminated option bit (0x40).
+pub fn e131_packet(cid: [u8; 16], source: str, universe: u16, sequence: u8, terminated: bool, channels: Vec<u8>) -> Vec<u8> {
+    let n: u64 = if channels.len() > 512u64 { 512u64 } else { channels.len() }
+    let total: u64 = 126u64 + n
+    let out: Vec<u8> = []
+    // Root layer.
+    out.push(0x00u8)
+    out.push(0x10u8)
+    out.push(0u8)
+    out.push(0u8)
+    let tag: str = "ASC-E1.17"
+    let i: u64 = 0u64
+    while i < tag.len() {
+        out.push(tag.byte(i))
+        i += 1u64
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    netled_vec_push_u16_be(mut out, 0x7000u16 | (total - 16u64).to_u16())
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(4u8)
+    let c: u64 = 0u64
+    while c < 16u64 {
+        out.push(cid[c])
+        c += 1u64
+    }
+    // Framing layer.
+    netled_vec_push_u16_be(mut out, 0x7000u16 | (total - 38u64).to_u16())
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(2u8)
+    let used: u64 = if source.len() > 63u64 { 63u64 } else { source.len() }
+    let j: u64 = 0u64
+    while j < 64u64 {
+        if j < used { out.push(source.byte(j)) } else { out.push(0u8) }
+        j += 1u64
+    }
+    out.push(100u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(sequence)
+    out.push(if terminated { 0x40u8 } else { 0u8 })
+    netled_vec_push_u16_be(mut out, universe)
+    // DMP layer.
+    netled_vec_push_u16_be(mut out, 0x7000u16 | (total - 115u64).to_u16())
+    out.push(0x02u8)
+    out.push(0xa1u8)
+    netled_vec_push_u16_be(mut out, 0u16)
+    netled_vec_push_u16_be(mut out, 1u16)
+    netled_vec_push_u16_be(mut out, (n + 1u64).to_u16())
+    out.push(0u8)
+    let k: u64 = 0u64
+    while k < n {
+        out.push(channels[k])
+        k += 1u64
+    }
+    out
+}
+
+/// One frame as E1.31 packets: RGB pixels become channels and are split on
+/// pixel boundaries (510 or 512 channel bytes per universe), never spanning
+/// universes. Universes start at `first_universe`; each packet uses the next
+/// sequence number (255 wraps to 0), and the returned value is the sequence
+/// the next packet should use.
+pub fn e131_frame_packets(
+    cid: [u8; 16],
+    source: str,
+    first_universe: u32,
+    rgb: Vec<u8>,
+    rgbw: bool,
+    seq: u8,
+    terminated: bool,
+) -> (Vec<Vec<u8>>, u8) {
+    let channels = pixels_to_channels(rgb, rgbw)
+    let per_universe: u64 = if rgbw { 512u64 } else { 510u64 }
+    let packets: Vec<Vec<u8>> = []
+    let next: u8 = seq
+    let total: u64 = channels.len()
+    let at: u64 = 0u64
+    let index: u32 = 0u32
+    while at < total {
+        let chunk_len: u64 = if total - at > per_universe { per_universe } else { total - at }
+        let chunk: Vec<u8> = []
+        let k: u64 = 0u64
+        while k < chunk_len {
+            chunk.push(channels[at + k])
+            k += 1u64
+        }
+        let universe_u64: u64 = first_universe.to_u64() + index.to_u64()
+        let universe: u16 = (universe_u64 & 0xffffu64).to_u16()
+        packets.push(e131_packet(cid, source, universe, next, terminated, chunk))
+        next = if next == 255u8 { 0u8 } else { next + 1u8 }
+        at += chunk_len
+        index += 1u32
+    }
+    (packets, next)
+}
+
+// WLED
+
+/// The plain HTTP/1.0 WLED info request for device `ip`.
+pub fn wled_request(ip: str) -> str {
+    let out: str = "GET /json/info HTTP/1.0\r\nHost: "
+    out.push(ip)
+    out.push("\r\nConnection: close\r\n\r\n")
+    out
+}
+
+/// Parses a WLED `/json/info` HTTP reply: status 200 and a JSON body carrying
+/// `leds.count`. Anything malformed, non-200 or non-JSON yields None.
+pub fn wled_parse_info(reply: str) -> Option<WledInfo> {
+    let parts: std.text.Pair = match (try std.text.split_once(reply, "\r\n\r\n")) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let toks = parts.before.split_whitespace()
+    if toks.len() < 2u64 { return .None }
+    if toks[1] != "200" { return .None }
+    let doc: WledInfoJson = match (try std.json.decode<WledInfoJson>(parts.after)) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    .Some(WledInfo { count: doc.leds.count, rgbw: doc.leds.rgbw, version: doc.ver.clone() })
+}
+
+/// Fetches `GET /json/info` from a WLED controller at `ip:port` and parses the
+/// reply. Connect, send, read and parse failures all yield None.
+pub fn wled_fetch_info(ip: str, port: u16) -> Option<WledInfo> needs { std.sys.Net, std.sys.Clock } {
+    let ipv4: std.sys.Ipv4Addr = match (try std.sys.Ipv4Addr.parse(ip)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ipv4, port)
+    let fd: std.os.Fd = match (try std.sys.Net.connect(addr, .None)) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req: str = wled_request(ip)
+    let sent: bool = match (try std.sys.Net.send(fd, req)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !sent { return .None }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let done: bool = false
+    let over: bool = false
+    while !done {
+        if rx.len() > NETLED_WLED_REPLY_LIMIT {
+            over = true
+            break
+        }
+        match (try std.sys.Net.recv_upto(fd, mut rx, 4096u64)) {
+            .Ok(n) => {
+                if n == 0u64 { done = true }
+            },
+            .Err(_) => return .None,
+        }
+    }
+    if over { return .None }
+    let txt: str = match (try std.text.from_utf8_slice(rx.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    wled_parse_info(txt)
+}
+
+/// Reads the LED count and white-channel flag of a WLED controller at
+/// `address:port`.
+pub fn netled_probe_wled(address: str, port: u16) -> Option<WledInfo> needs { std.sys.Net, std.sys.Clock } {
+    wled_fetch_info(address, port)
+}
+
+// Rendering over the network
+
+priv fn netled_interval(fps: u32) -> i64 {
+    if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
+}
+
+priv fn netled_pace(tick: u32, frames: u32, fps: u32, interval: i64) needs { std.sys.Clock } {
+    if frames > 1u32 && fps > 0u32 && interval > 0i64 && tick < frames {
+        std.time.sleep(std.time.millis(interval))
+    }
+}
+
+/// Sends DDP frames for `frames` ticks to one UDP endpoint; returns packets sent.
+priv fn netled_ddp_loop(
+    fd: std.os.Fd,
+    addr: std.sys.SocketAddr,
+    effect: Effect,
+    width: i32,
+    rgbw: bool,
+    frames: u32,
+    fps: u32,
+) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let interval: i64 = netled_interval(fps)
+    let seq: u32 = 0u32
+    let packets: u64 = 0u64
+    let failed: bool = false
+    let tick: u32 = 0u32
+    while tick < frames && !failed {
+        let canvas = make_canvas(effect, width, 1, tick)
+        let (pkts, next) = ddp_packets(canvas.rgb, rgbw, seq)
+        seq = next
+        for p in pkts {
+            if !failed {
+                match (try std.sys.Net.send_to(fd, addr, p.view_of())) {
+                    .Ok(_) => packets += 1u64,
+                    .Err(_) => failed = true,
+                }
+            }
+        }
+        tick += 1u32
+        if !failed { netled_pace(tick, frames, fps, interval) }
+    }
+    packets
+}
+
+priv fn netled_run_ddp(d: NetLedDevice, effect: Effect, frames: u32, fps: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    if d.leds < 1u32 || d.leds > NETLED_MAX_LEDS { return (0u64, 0u64) }
+    let ipv4: std.sys.Ipv4Addr = match (try std.sys.Ipv4Addr.parse(d.address)) {
+        .Ok(v) => v,
+        .Err(_) => return (0u64, 0u64),
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ipv4, NETLEDS_PORT_DDP)
+    let fd: std.os.Fd = match (try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)) {
+        .Ok(f) => f,
+        .Err(_) => return (0u64, 0u64),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let packets: u64 = netled_ddp_loop(fd, addr, effect, d.leds.to_i32(), d.rgbw, frames, fps)
+    if packets > 0u64 { (1u64, packets) } else { (0u64, 0u64) }
+}
+
+priv fn netled_run_wled(d: NetLedDevice, effect: Effect, frames: u32, fps: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let info: WledInfo = match wled_fetch_info(d.address, NETLEDS_PORT_WLED) {
+        .Some(i) => i,
+        .None => return (0u64, 0u64),
+    }
+    if info.count < 1u32 || info.count > NETLED_MAX_LEDS { return (0u64, 0u64) }
+    let ipv4: std.sys.Ipv4Addr = match (try std.sys.Ipv4Addr.parse(d.address)) {
+        .Ok(v) => v,
+        .Err(_) => return (0u64, 0u64),
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ipv4, NETLEDS_PORT_DDP)
+    let fd: std.os.Fd = match (try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)) {
+        .Ok(f) => f,
+        .Err(_) => return (0u64, 0u64),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let packets: u64 = netled_ddp_loop(fd, addr, effect, info.count.to_i32(), info.rgbw, frames, fps)
+    if packets > 0u64 { (1u64, packets) } else { (0u64, 0u64) }
+}
+
+priv fn netled_run_e131(d: NetLedDevice, effect: Effect, frames: u32, fps: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    if d.leds < 1u32 || d.leds > NETLED_MAX_LEDS { return (0u64, 0u64) }
+    if d.universe < 1u32 || d.universe > NETLED_E131_MAX_UNIVERSE { return (0u64, 0u64) }
+    let ipv4: std.sys.Ipv4Addr = match (try std.sys.Ipv4Addr.parse(d.address)) {
+        .Ok(v) => v,
+        .Err(_) => return (0u64, 0u64),
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ipv4, NETLEDS_PORT_E131)
+    let fd: std.os.Fd = match (try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)) {
+        .Ok(f) => f,
+        .Err(_) => return (0u64, 0u64),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let interval: i64 = netled_interval(fps)
+    let cid: [u8; 16] = NETLED_E131_CID
+    let source: str = "bloodrgb"
+    let width: i32 = d.leds.to_i32()
+    let seq: u8 = 0u8
+    let packets: u64 = 0u64
+    let sent_any: bool = false
+    let failed: bool = false
+    let tick: u32 = 0u32
+    while tick < frames && !failed {
+        let canvas = make_canvas(effect, width, 1, tick)
+        let (pkts, next) = e131_frame_packets(cid, source, d.universe, canvas.rgb, d.rgbw, seq, false)
+        seq = next
+        for p in pkts {
+            if !failed {
+                match (try std.sys.Net.send_to(fd, addr, p.view_of())) {
+                    .Ok(_) => {
+                        packets += 1u64
+                        sent_any = true
+                    },
+                    .Err(_) => failed = true,
+                }
+            }
+        }
+        tick += 1u32
+        if !failed { netled_pace(tick, frames, fps, interval) }
+    }
+    if sent_any {
+        let black: Vec<u8> = Vec.zeroed_u8(d.leds.to_u64() * 3u64)
+        let round: u32 = 0u32
+        while round < 3u32 && !failed {
+            let (pkts, next) = e131_frame_packets(cid, source, d.universe, black, d.rgbw, seq, true)
+            seq = next
+            for p in pkts {
+                if !failed {
+                    match (try std.sys.Net.send_to(fd, addr, p.view_of())) {
+                        .Ok(_) => packets += 1u64,
+                        .Err(_) => failed = true,
+                    }
+                }
+            }
+            round += 1u32
+        }
+    }
+    if sent_any { (1u64, packets) } else { (0u64, 0u64) }
+}
+
+priv fn netled_run_lifx(d: NetLedDevice, effect: Effect, frames: u32, fps: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let ipv4: std.sys.Ipv4Addr = match (try std.sys.Ipv4Addr.parse(d.address)) {
+        .Ok(v) => v,
+        .Err(_) => return (0u64, 0u64),
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ipv4, NETLEDS_PORT_LIFX)
+    let fd: std.os.Fd = match (try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)) {
+        .Ok(f) => f,
+        .Err(_) => return (0u64, 0u64),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let interval: i64 = netled_interval(fps)
+    let packets: u64 = 0u64
+    let failed: bool = false
+    // A light that is off ignores colour changes, so switch it on once.
+    let power = lifx_set_power_packet(true)
+    match (try std.sys.Net.send_to(fd, addr, power.view_of())) {
+        .Ok(_) => packets += 1u64,
+        .Err(_) => failed = true,
+    }
+    let has_last: bool = false
+    let last_sent_ns: u64 = 0u64
+    let last_r: u8 = 0u8
+    let last_g: u8 = 0u8
+    let last_b: u8 = 0u8
+    let tick: u32 = 0u32
+    while tick < frames && !failed {
+        let (r, g, b) = effect_color(effect, 0u32, 0u32, tick)
+        let now: u64 = std.sys.Clock.now()
+        let changed: bool = !has_last || r != last_r || g != last_g || b != last_b
+        let repeat_due: bool = has_last && now >= last_sent_ns && now - last_sent_ns >= NETLED_LIFX_REPEAT_NS
+        if changed || repeat_due {
+            let pkt = lifx_set_color_packet(r, g, b)
+            match (try std.sys.Net.send_to(fd, addr, pkt.view_of())) {
+                .Ok(_) => {
+                    packets += 1u64
+                    last_r = r
+                    last_g = g
+                    last_b = b
+                    last_sent_ns = now
+                    has_last = true
+                },
+                .Err(_) => failed = true,
+            }
+        }
+        tick += 1u32
+        if !failed { netled_pace(tick, frames, fps, interval) }
+    }
+    if packets > 0u64 { (1u64, packets) } else { (0u64, 0u64) }
+}
+
+priv fn netled_run_yeelight(d: NetLedDevice, effect: Effect, frames: u32, fps: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let ipv4: std.sys.Ipv4Addr = match (try std.sys.Ipv4Addr.parse(d.address)) {
+        .Ok(v) => v,
+        .Err(_) => return (0u64, 0u64),
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ipv4, NETLEDS_PORT_YEELIGHT)
+    let fd: std.os.Fd = match (try std.sys.Net.connect(addr, .None)) {
+        .Ok(f) => f,
+        .Err(_) => return (0u64, 0u64),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let interval: i64 = netled_interval(fps)
+    let packets: u64 = 0u64
+    let failed: bool = false
+    let next_id: u32 = 1u32
+    let power = yeelight_set_power_line(1u32, true)
+    match (try std.sys.Net.send(fd, power)) {
+        .Ok(_) => {
+            packets += 1u64
+            next_id = 2u32
+        },
+        .Err(_) => failed = true,
+    }
+    let has_last: bool = false
+    let last_sent_ns: u64 = 0u64
+    let last_r: u8 = 0u8
+    let last_g: u8 = 0u8
+    let last_b: u8 = 0u8
+    let tick: u32 = 0u32
+    while tick < frames && !failed {
+        let (r, g, b) = effect_color(effect, 0u32, 0u32, tick)
+        let changed: bool = !has_last || r != last_r || g != last_g || b != last_b
+        if changed {
+            let now: u64 = std.sys.Clock.now()
+            let gap_ok: bool = !has_last || (now >= last_sent_ns && now - last_sent_ns >= NETLED_YEELIGHT_GAP_NS)
+            if gap_ok {
+                let line = yeelight_set_rgb_line(next_id, r, g, b)
+                match (try std.sys.Net.send(fd, line)) {
+                    .Ok(_) => {
+                        packets += 1u64
+                        next_id += 1u32
+                        last_r = r
+                        last_g = g
+                        last_b = b
+                        last_sent_ns = now
+                        has_last = true
+                    },
+                    .Err(_) => failed = true,
+                }
+            }
+        }
+        tick += 1u32
+        if !failed { netled_pace(tick, frames, fps, interval) }
+    }
+    if packets > 0u64 { (1u64, packets) } else { (0u64, 0u64) }
+}
+
+priv fn netled_run_device(d: NetLedDevice, effect: Effect, frames: u32, fps: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    if d.protocol == "ddp" { netled_run_ddp(d, effect, frames, fps) }
+    else if d.protocol == "e131" { netled_run_e131(d, effect, frames, fps) }
+    else if d.protocol == "wled" { netled_run_wled(d, effect, frames, fps) }
+    else if d.protocol == "lifx" { netled_run_lifx(d, effect, frames, fps) }
+    else if d.protocol == "yeelight" { netled_run_yeelight(d, effect, frames, fps) }
+    else { (0u64, 0u64) }
+}
+
+/// Renders `effect` to every device for `frames` ticks at `fps` (sleeping
+/// `1000 / fps` ms between frames when `frames > 1` and `fps > 0`). Returns
+/// (devices that sent at least one packet, packets/lines sent). DDP and WLED
+/// send DDP packets; E1.31 ends the stream with three terminated packets per
+/// universe; LIFX sends SetLightPower(on) once and SetColor on changes (and
+/// every five seconds); Yeelight connects, sends SetPower(on) once and
+/// SetRGB on changes at most every 100 ms. Devices that fail to connect or
+/// send are skipped.
+pub fn netled_run(devices: Vec<NetLedDevice>, effect: Effect, frames: u32, fps: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if frames == 0u32 { return (0u64, 0u64) }
+    let devices_sent: u64 = 0u64
+    let packets_sent: u64 = 0u64
+    for d in devices {
+        let (ds, ps): (u64, u64) = netled_run_device(d, effect, frames, fps)
+        devices_sent += ds
+        packets_sent += ps
+    }
+    (devices_sent, packets_sent)
+}

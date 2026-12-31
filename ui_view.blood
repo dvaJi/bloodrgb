@@ -412,7 +412,7 @@ const UI_MESH_EDGES: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.
 /// A `w` x `h` picture of `e` over a `gw` x `gh` canvas, as a shaded mesh in its
 /// own clipped box named `key`.
 fn ui_art(mut v: ui.View<UiMsg>, key: str, e: Effect, w: f32, h: f32, gw: u32, gh: u32, tick: u32, percent: i32) {
-    let flat = e.kind is .Solid || e.kind is .Breathing
+    let flat = e.kind is .Solid || e.kind is .Breathing || e.kind is .ColorCycle || e.kind is .Scanner
     let cols: u32 = if flat || e.kind is .Wave { 1u32 } else if gw > 64u32 { 64u32 } else { gw }
     let rows: u32 = if flat || e.kind is .Gradient || e.kind is .Audio { 1u32 } else if gh > 16u32 { 16u32 } else { gh }
     let level: f32 = clamp_brightness(percent).to_f32() / 100.0
