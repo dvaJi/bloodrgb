@@ -294,7 +294,7 @@ export function Snapshot() {
 }
 
 test "signalrgb builtin modules load and answer basic calls" {
-    provide { Qjs } {
+    provide { Qjs, Serial } {
         let src = r#"import Errors from "@SignalRGB/Errors";
 import { Assert, globalContext, ContextError } from "@SignalRGB/Errors.js";
 import DeviceDiscovery from "@SignalRGB/DeviceDiscovery";
@@ -402,7 +402,8 @@ export function UnreachableCaught() {
         assert snap.ram_count >= 1
         assert snap.ram_part.len() > 0u64
         assert snap.bios_date.len() > 0u64
-        assert snap.serial_ports == 0
+        // Whatever this machine has: GitHub's runners have a COM1.
+        assert snap.serial_ports.to_u64() == serial_list().len()
         assert !snap.serial_connected
         assert !snap.serial_write_ok
         assert !snap.serial_after_disconnect

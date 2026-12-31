@@ -1,0 +1,92 @@
+name: Release
+
+# Started by hand from main (Actions > Release > Run workflow):
+#
+# - check:  builds, tests and verifies a release, and publishes nothing.
+# - stable: does the same, then publishes the version in package.blood as a GitHub
+#           release tagged v<version>, with notes from changelog/<version>.md.
+#
+# To release: raise the version in package.blood and mcp.blood, add
+# changelog/<version>.md, merge to main, then run this with "stable".
+#
+# Only the publish job can write to the repository, and it never builds or runs the
+# program. The programs are not code signed.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: check (publish nothing) or stable (public release)
+        type: choice
+        options: [check, stable]
+        default: check
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/plan-release.ps1 -Channel $env:CHANNEL
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          GH_TOKEN: ${{ github.token }}
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/ci.yml
+
+  # The downloaded zip on another machine, where nothing was built.
+  verify:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: package
+      - run: .github/scripts/verify-package.ps1 -Dir package -Version $env:VERSION -Sha256 $env:SHA256 -Run
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+
+  publish:
+    needs: [build, verify]
+    if: ${{ inputs.channel == 'stable' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            .github/scripts
+            changelog
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: package
+      - run: .github/scripts/publish-release.ps1 -Dir package -Version $env:VERSION -Sha256 $env:SHA256
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}

@@ -31,7 +31,13 @@ blood test
 blood build bloodrgb.main -o bloodrgb.exe
 ```
 
-(`blood` here is Blood 0.0.28; requires clang 16+ / lld-link / MSVC Build Tools on Windows.)
+(`blood` here is Blood 0.0.28; requires clang 19+ / lld-link / MSVC Build Tools on Windows.)
+
+GitHub runs the same check, tests and build for every pull request and every push to `main`
+(`.github/workflows/ci.yml`), and keeps the packed zip for 14 days.
+
+To release: raise the version in `package.blood` and `mcp.blood`, add `changelog/<version>.md`, merge to `main`,
+then run the **Release** workflow. `check` tries everything without publishing; `stable` publishes `v<version>`.
 
 ## Usage
 
