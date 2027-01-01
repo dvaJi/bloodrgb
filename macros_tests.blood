@@ -1,5 +1,5 @@
 /// Tests for the Macroscripts host (WS-D): listing, executing, URL routing, Win32 probes.
-/// Samples live in testdata/macroscripts/{actions,inputs} (SignalRGB macroscripts).
+/// Samples live in testdata/macroscripts/{actions,inputs} (our own, in the form SignalRGB macroscripts have).
 namespace bloodrgb
 
 fn macro_find_info(infos: Vec<MacroInfo>, name: str) -> Option<MacroInfo> {
@@ -42,7 +42,7 @@ test "macroscripts list_actions sees the sample actions with names from the scri
         let found = macro_find_info(actions, "Activate Effect")
         match found {
             .Some(info) => {
-                assert info.description == "Activates an installed effect."
+                assert info.description == "Plays one effect."
                 assert info.options.is_array()
                 assert info.options.len() == 1u64
             }

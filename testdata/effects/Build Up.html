@@ -1,0 +1,15 @@
+<head>
+  <title>Build Up</title>
+  <meta property="speed" label="Build speed" type="number" min="0" max="100" default="50" />
+</head>
+<body><canvas id="stage" width="320" height="200"></canvas></body>
+<script>
+  // Each frame adds a thin layer, so the color builds up over the frames before it.
+  const pen = document.getElementById("stage").getContext("2d");
+  function addLayer() {
+    pen.fillStyle = "rgba(255, 90, 200, 0.05)";
+    pen.fillRect(0, 0, 320, 200);
+    window.requestAnimationFrame(addLayer);
+  }
+  window.requestAnimationFrame(addLayer);
+</script>

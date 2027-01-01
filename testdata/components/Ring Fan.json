@@ -1,0 +1,7 @@
+{
+  "ProductName": "Sample Ring Fan", "DisplayName": "Ring Fan", "Brand": "Sample", "Type": "Fan",
+  "LedCount": 4, "Width": 3, "Height": 3,
+  "LedMapping": [0, 1, 2, 3],
+  "LedCoordinates": [[1, 0], [2, 1], [1, 2], [0, 1]],
+  "LedNames": ["Top", "Right", "Bottom", "Left"]
+}

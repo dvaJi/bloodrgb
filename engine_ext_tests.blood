@@ -8,13 +8,13 @@ struct GainSnap {
     mode: str,
 }
 
-fn load_rival_info() -> PluginInfo needs { std.sys.Fs, Qjs } {
-    let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+fn load_mouse_info() -> PluginInfo needs { std.sys.Fs, Qjs } {
+    let src = std.sys.Fs.read_text("testdata/sample_mouse.js") ?? ""
     if src.is_empty() { return PluginInfo { name: "" } }
     let h = Qjs.new_host()
     if h == 0 { return PluginInfo { name: "" } }
     defer Qjs.free_host(h)
-    let rc = qjs_load_module(h, "testdata/Steelseries_Rival_650_Mouse.js", src)
+    let rc = qjs_load_module(h, "testdata/sample_mouse.js", src)
     if rc != 0 { return PluginInfo { name: "" } }
     let info: PluginInfo = try {
         std.json.decode<PluginInfo>(qjs_describe_json(h))?
@@ -153,37 +153,37 @@ test "run_js_with_params applies override globals before Render on a temp-dir pl
     }
 }
 
-test "run_js_with_params and run_js_layout_params match run_js on the Rival 650 plugin" {
+test "run_js_with_params and run_js_layout_params match run_js on the sample mouse" {
     provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
-        let info = load_rival_info()
-        assert info.name == "SteelSeries Rival 650"
+        let info = load_mouse_info()
+        assert info.name == "Sample Mouse"
         assert info.has_render && info.has_shutdown
         let effect = parse_effect("solid:#112233")
         let plain = run_js(
-            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            "testdata/sample_mouse.js", info, "", 0, 0, effect,
             1u32, 1000u32, true, 0, 0, 0,
         )
         assert plain > 0u64
         let overrides: Vec<ParamOverride> = [
             ParamOverride {
-                plugin: "SteelSeries Rival 650",
+                plugin: "Sample Mouse",
                 property: "send_delay1",
                 value: "0",
             },
         ]
         let forced = run_js_with_params(
-            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            "testdata/sample_mouse.js", info, "", 0, 0, effect,
             1u32, 1000u32, true, 0, 0, 0, overrides,
         )
         assert forced == plain
         let entry = default_entry(64, 32, 240, 120, 1.5)
         let lplain = run_js_layout(
-            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            "testdata/sample_mouse.js", info, "", 0, 0, effect,
             1u32, 1000u32, true, 0, 0, 0, entry, 64, 32,
         )
         assert lplain == plain
         let lforced = run_js_layout_params(
-            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            "testdata/sample_mouse.js", info, "", 0, 0, effect,
             1u32, 1000u32, true, 0, 0, 0, entry, 64, 32, overrides,
         )
         assert lforced == plain
@@ -192,11 +192,11 @@ test "run_js_with_params and run_js_layout_params match run_js on the Rival 650 
 
 test "run_multi_js drives two bindings from one global canvas at 2x single writes" {
     provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
-        let info = load_rival_info()
-        assert info.name == "SteelSeries Rival 650"
+        let info = load_mouse_info()
+        assert info.name == "Sample Mouse"
         let effect = parse_effect("gradient:#ff0000:#0000ff")
         let single = run_js(
-            "testdata/Steelseries_Rival_650_Mouse.js", info, "", 0, 0, effect,
+            "testdata/sample_mouse.js", info, "", 0, 0, effect,
             1u32, 1000u32, true, 0, 0, 0,
         )
         assert single > 0u64
@@ -204,18 +204,18 @@ test "run_multi_js drives two bindings from one global canvas at 2x single write
             global_w: 64,
             global_h: 32,
             entries: [
-                LayoutEntry { device: "SteelSeries Rival 650", x: 0, y: 0, scale: 1.0 },
-                LayoutEntry { device: "SteelSeries Rival 650", x: 20, y: 10, scale: 1.0 },
+                LayoutEntry { device: "Sample Mouse", x: 0, y: 0, scale: 1.0 },
+                LayoutEntry { device: "Sample Mouse", x: 20, y: 10, scale: 1.0 },
             ],
         }
         let bindings: Vec<DeviceBinding> = [
             DeviceBinding {
-                path: "testdata/Steelseries_Rival_650_Mouse.js",
+                path: "testdata/sample_mouse.js",
                 info: info.clone(),
                 native: false,
             },
             DeviceBinding {
-                path: "testdata/Steelseries_Rival_650_Mouse.js",
+                path: "testdata/sample_mouse.js",
                 info: info.clone(),
                 native: false,
             },
@@ -225,7 +225,7 @@ test "run_multi_js drives two bindings from one global canvas at 2x single write
         // A binding whose plugin file is missing is skipped, leaving one device.
         let mixed: Vec<DeviceBinding> = [
             DeviceBinding {
-                path: "testdata/Steelseries_Rival_650_Mouse.js",
+                path: "testdata/sample_mouse.js",
                 info: info.clone(),
                 native: false,
             },

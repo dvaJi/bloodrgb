@@ -63,16 +63,16 @@ test "ambience effect spec parses monitor index into r" {
 
 test "run_js_ambience renders a sampled screen into a plugin" {
     provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
-        let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+        let src = std.sys.Fs.read_text("testdata/sample_mouse.js") ?? ""
         assert src.len() > 0u64
         let h = Qjs.new_host()
         assert h != 0
         defer Qjs.free_host(h)
-        let rc = qjs_load_module(h, "testdata/Steelseries_Rival_650_Mouse.js", src)
+        let rc = qjs_load_module(h, "testdata/sample_mouse.js", src)
         assert rc == 0
         let info = std.json.decode<PluginInfo>(qjs_describe_json(h))?
         let writes = run_js_ambience(
-            "testdata/Steelseries_Rival_650_Mouse.js",
+            "testdata/sample_mouse.js",
             info,
             "",
             0,

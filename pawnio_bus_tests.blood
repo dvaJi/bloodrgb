@@ -313,7 +313,7 @@ test "bus load_module rejects missing and non-module files" {
     provide { Bus } {
         assert bus_load_module("") < 0
         assert bus_load_module(r"C:\__bloodrgb_no_such_pawnio_module__.bin") < 0
-        assert bus_load_module("testdata/Steelseries_Rival_650_Mouse.js") < 0
+        assert bus_load_module("testdata/sample_mouse.js") < 0
         assert bus_load_module("testdata") < 0
     }
 }

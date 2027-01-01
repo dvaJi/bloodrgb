@@ -31,11 +31,9 @@ priv struct XmlOut {
 }
 
 const SYN_NET_PATH: str = "testdata/services/syn_net.js"
-const WLED_PLUGIN_PATH: str = "testdata/services/WLED.js"
-const WLC_PLUGIN_PATH: str = "testdata/services/SRGBmods-WLC.js"
+const NET_PLUGIN_PATH: str = "testdata/services/sample_net.js"
 
-const WLED_TEST_CTRL: str = r#"{"id":"wled-test","name":"WLED Test","ip":"127.0.0.1","port":80,"streamingPort":9,"mac":"AA:BB","hostname":"wled-test","deviceledcount":16,"defaultOn":true,"defaultBri":128}"#
-const WLC_TEST_CTRL: str = r#"{"id":"wlc-test","name":"WLC Test","ip":"127.0.0.1","port":80,"streamingPort":9,"mac":"CC:DD","hostname":"wlc-test","deviceledcount":16,"arch":"ESP32","defaultOn":true,"defaultBri":128}"#
+const NET_TEST_CTRL: str = r#"{"id":"net-test","name":"Net Test","ip":"127.0.0.1","port":80,"streamingPort":9,"mac":"AA:BB","hostname":"net-test","deviceledcount":16,"defaultOn":true,"defaultBri":128}"#
 const SYN_TEST_CTRL: str = r#"{"id":"syn-1","name":"SynWLED","ip":"127.0.0.1","port":80,"streamingPort":9,"mac":"AA","hostname":"syn","deviceledcount":8,"defaultOn":true,"defaultBri":128}"#
 
 test "ServiceController JSON round-trips camelCase and skips unknown keys" {
@@ -112,14 +110,14 @@ test "XmlHttp global shim invokes callbacks offline" {
     }
 }
 
-test "shipped WLED forced discovery offline is graceful" {
+test "network plugin forced discovery offline is graceful" {
     provide { Qjs, std.sys.SystemFs } {
-        let src = read_exact_bytes(WLED_PLUGIN_PATH)
+        let src = read_exact_bytes(NET_PLUGIN_PATH)
         assert src.len() > 0u64
         let h = Qjs.new_host()
         assert h != 0
         defer Qjs.free_host(h)
-        let rc = qjs_load_module_bytes(h, WLED_PLUGIN_PATH, src.view_of())
+        let rc = qjs_load_module_bytes(h, NET_PLUGIN_PATH, src.view_of())
         assert rc == 0
         let _ = qjs_defaults(h)
         assert qjs_service_setup(h) == 1
@@ -129,37 +127,26 @@ test "shipped WLED forced discovery offline is graceful" {
         assert cj == "[]"
         let cs = std.json.decode<Vec<ServiceController>>(cj) ?? []
         assert cs.len() == 0u64
-        let wrapped = discover_service_controllers(WLED_PLUGIN_PATH, "127.0.0.1")
+        let wrapped = discover_service_controllers(NET_PLUGIN_PATH, "127.0.0.1")
         assert wrapped.len() == 0u64
     }
 }
 
-test "shipped WLED renders solid over UDP for one frame" {
+test "network plugin renders solid over UDP for one frame" {
     provide { Qjs, std.sys.SystemFs, std.sys.Clock.Live } {
         let effect = parse_effect("solid:#ff0000")
-        let (sends, frames) = run_network_plugin(WLED_PLUGIN_PATH, WLED_TEST_CTRL, effect, 1u32, 1000u32)
+        let (sends, frames) = run_network_plugin(NET_PLUGIN_PATH, NET_TEST_CTRL, effect, 1u32, 1000u32)
         assert frames == 1u64
-        assert sends >= 1u64
+        assert sends == 2u64
     }
 }
 
-test "shipped WLED gradient renders every frame over UDP" {
+test "network plugin gradient renders every frame over UDP" {
     provide { Qjs, std.sys.SystemFs, std.sys.Clock.Live } {
         let effect = parse_effect("gradient:#ff0000:#0000ff")
-        let (sends, frames) = run_network_plugin(WLED_PLUGIN_PATH, WLED_TEST_CTRL, effect, 2u32, 1000u32)
+        let (sends, frames) = run_network_plugin(NET_PLUGIN_PATH, NET_TEST_CTRL, effect, 2u32, 1000u32)
         assert frames == 2u64
-        assert sends >= 2u64
-    }
-}
-
-test "shipped SRGBmods-WLC discovery and run work offline" {
-    provide { Qjs, std.sys.SystemFs, std.sys.Clock.Live } {
-        let cs = discover_service_controllers(WLC_PLUGIN_PATH, "127.0.0.1")
-        assert cs.len() == 0u64
-        let effect = parse_effect("solid:#ff0000")
-        let (sends, frames) = run_network_plugin(WLC_PLUGIN_PATH, WLC_TEST_CTRL, effect, 1u32, 1000u32)
-        assert frames == 1u64
-        assert sends >= 1u64
+        assert sends == 4u64
     }
 }
 
@@ -177,11 +164,11 @@ test "missing plugin and invalid controller JSON return empty results" {
         let missing = discover_service_controllers("testdata/services/does_not_exist.js", "127.0.0.1")
         assert missing.len() == 0u64
         let effect = parse_effect("solid:#ff0000")
-        let (s1, f1) = run_network_plugin("testdata/services/does_not_exist.js", WLED_TEST_CTRL, effect, 2u32, 1000u32)
+        let (s1, f1) = run_network_plugin("testdata/services/does_not_exist.js", NET_TEST_CTRL, effect, 2u32, 1000u32)
         assert s1 == 0u64 && f1 == 0u64
-        let (s2, f2) = run_network_plugin(WLED_PLUGIN_PATH, "{not valid json", effect, 2u32, 1000u32)
+        let (s2, f2) = run_network_plugin(NET_PLUGIN_PATH, "{not valid json", effect, 2u32, 1000u32)
         assert s2 == 0u64 && f2 == 0u64
-        let (s3, f3) = run_network_plugin(WLED_PLUGIN_PATH, r#"{"id":"only"}"#, effect, 1u32, 1000u32)
+        let (s3, f3) = run_network_plugin(NET_PLUGIN_PATH, r#"{"id":"only"}"#, effect, 1u32, 1000u32)
         assert f3 == 1u64 && s3 == 0u64
     }
 }

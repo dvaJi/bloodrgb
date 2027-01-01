@@ -26,114 +26,48 @@ fn px_diff(c: Canvas, x1: u64, y1: u64, x2: u64, y2: u64) -> i32 {
         + iabs(c.rgb[o1 + 2u64].to_i32() - c.rgb[o2 + 2u64].to_i32())
 }
 
-test "parse_html_effect reads Solid Color title, meta, canvas and script" {
+test "parse_html_effect reads title, meta, canvas and script" {
     provide { std.sys.SystemFs } {
-        let e = load_effect("Solid Color.html")
-        assert e.title == "Solid Color"
-        assert e.publisher == "SignalRGB"
-        assert e.description.contains("Solid Color")
+        let e = load_effect("Pulse.html")
+        assert e.title == "Pulse" && e.publisher == "bloodrgb"
+        assert e.description.contains("One color")
         assert e.width == 320 && e.height == 200
         assert e.props.len() == 3u64
-        assert e.props[0].property == "color"
-        assert e.props[0].label == "Color"
-        assert e.props[0].kind == "color"
-        assert e.props[0].min == "0" && e.props[0].max == "360"
-        assert e.props[0].default == "#00BBff"
-        assert e.props[1].property == "breathe"
-        assert e.props[1].label == "Breathing"
-        assert e.props[1].kind == "boolean"
-        assert e.props[1].default == "1"
-        assert e.props[2].property == "speed"
-        assert e.props[2].kind == "number"
-        assert e.props[2].min == "0" && e.props[2].max == "100"
-        assert e.props[2].default == "75"
-        assert e.script.contains("requestAnimationFrame(update)")
-        assert e.script.contains("function oncolorChanged")
+        assert e.props[0].property == "color" && e.props[0].label == "Color" && e.props[0].kind == "color"
+        assert e.props[0].min == "0" && e.props[0].max == "360" && e.props[0].default == "#00BBff"
+        assert e.props[1].property == "pulse" && e.props[1].kind == "boolean" && e.props[1].default == "1"
+        assert e.props[2].property == "speed" && e.props[2].kind == "number"
+        assert e.props[2].min == "0" && e.props[2].max == "100" && e.props[2].default == "75"
+        assert e.script.contains("requestAnimationFrame(step)") && e.script.contains("function oncolorChanged")
     }
 }
 
-test "parse_html_effect reads Rainbow multi-line meta and canvas" {
+test "parse_html_effect reads multi-line meta and canvas" {
     provide { std.sys.SystemFs } {
-        let e = load_effect("Rainbow.html")
-        assert e.title == "Rainbow"
-        assert e.publisher == "SignalRGB"
-        assert e.description.contains("Rainbow")
+        let e = load_effect("Bands.html")
+        assert e.title == "Bands" && e.publisher == "bloodrgb" && e.description.contains("hue")
         assert e.width == 320 && e.height == 200
         assert e.props.len() == 2u64
-        assert e.props[0].property == "speed"
-        assert e.props[0].label == "Rainbow Speed"
-        assert e.props[0].kind == "number"
-        assert e.props[0].min == "0" && e.props[0].max == "100"
-        assert e.props[0].default == "50"
-        assert e.props[1].property == "vertical"
-        assert e.props[1].label == "Vertical"
-        assert e.props[1].kind == "boolean"
-        assert e.props[1].default == "0"
-        assert e.script.contains("drawOgRainbow")
-    }
-}
-
-test "parse_html_effect reads Screen Ambience seven props and combobox values" {
-    provide { std.sys.SystemFs } {
-        let e = load_effect("Screen Ambience.html")
-        assert e.title == "Screen Ambience"
-        assert e.publisher == "WhirlwindFX"
-        assert e.description.contains("Screen Ambience")
-        assert e.width == 320 && e.height == 200
-        assert e.props.len() == 7u64
-        assert e.props[0].property == "picture_mode"
-        assert e.props[0].label == "Picture Mode"
-        assert e.props[0].kind == "combobox"
-        assert e.props[0].values == "Standard,Cinema,Mono,Vivid,Dominant,HD"
-        assert e.props[0].default == "Standard"
-        assert e.props[1].property == "blur_amount"
-        assert e.props[1].label == "Blur"
-        assert e.props[1].min == "0" && e.props[1].max == "20"
-        assert e.props[1].default == "4"
-        assert e.props[2].property == "motion_smoothing" && e.props[2].default == "50"
-        assert e.props[3].property == "boost"
-        assert e.props[3].min == "-180" && e.props[3].max == "180"
-        assert e.props[3].default == "0"
-        assert e.props[4].property == "brightness"
-        assert e.props[4].min == "-100" && e.props[4].max == "100"
-        assert e.props[5].property == "saturation"
-        assert e.props[6].property == "contrast"
-        assert e.script.contains("engine.zone.imagedata")
-        assert e.script.contains("canvas.style.filter")
+        assert e.props[0].property == "speed" && e.props[0].label == "Band speed" && e.props[0].default == "50"
+        assert e.props[1].property == "upright" && e.props[1].label == "Top to bottom"
+        assert e.props[1].kind == "boolean" && e.props[1].default == "0"
+        assert e.script.contains("drawBands")
     }
 }
 
 test "parse_html_effect skips HTML comments and reads single-quoted attributes" {
     provide { std.sys.SystemFs } {
-        let s = load_effect("Side To Side.html")
-        assert s.title == "Side to Side"
-        assert s.publisher == "SignalRGB"
-        assert s.width == 320 && s.height == 200
-        assert s.props.len() == 5u64
-        assert s.props[0].property == "direction"
-        assert s.props[0].kind == "combobox"
-        assert s.props[0].values == "Side to Side,Up and Down,All Directions"
-        assert s.props[0].default == "All Directions"
-        assert s.props[1].property == "color1"
-        assert s.props[1].default == "#082EFF"
-        assert s.props[2].property == "color2"
-        assert s.props[2].default == "#FF03AF"
-        assert s.props[3].property == "rainbow"
-        assert s.props[3].kind == "boolean"
-        assert s.props[3].default == "0"
-        assert s.props[4].property == "speed"
-        assert s.props[4].default == "15"
-        assert s.script.contains("oncolor1Changed")
-        assert s.script.contains("oncolor2Changed")
-        let n = load_effect("Neon Shift.html")
-        assert n.title == "Neon Shift"
-        assert n.width == 320 && n.height == 200
-        assert n.props.len() == 1u64
-        assert n.props[0].property == "speed"
-        assert n.props[0].label == "Shift Speed"
-        assert n.props[0].kind == "number"
-        assert n.props[0].default == "50"
-        assert n.script.contains("drawSignalRgbShift")
+        let e = load_effect("Options.html")
+        assert e.title == "Options" && e.publisher == "bloodrgb"
+        assert e.width == 320 && e.height == 200
+        assert e.props.len() == 5u64
+        assert e.props[0].property == "style" && e.props[0].kind == "combobox"
+        assert e.props[0].values == "Plain,Soft,Side to Side" && e.props[0].default == "Soft"
+        assert e.props[1].property == "blur" && e.props[1].max == "20" && e.props[1].default == "4"
+        assert e.props[2].property == "tilt" && e.props[2].min == "-180" && e.props[2].max == "180"
+        assert e.props[3].property == "first" && e.props[3].default == "#082EFF"
+        assert e.props[4].property == "loop" && e.props[4].kind == "boolean" && e.props[4].default == "0"
+        assert e.script.contains("onfirstChanged") && e.script.contains("engine.zone.imagedata")
     }
 }
 
@@ -152,17 +86,9 @@ test "parse_html_effect defaults and clamps the canvas size" {
 
 test "html_effect_props_json coerces defaults deterministically" {
     provide { std.sys.SystemFs } {
-        let solid = load_effect("Solid Color.html")
-        let j = html_effect_props_json(solid)
-        assert j == "{\"color\":\"#00BBff\",\"breathe\":true,\"speed\":75}"
-        let rain = load_effect("Rainbow.html")
-        assert html_effect_props_json(rain) == "{\"speed\":50,\"vertical\":false}"
-        let amb = load_effect("Screen Ambience.html")
-        let j3 = html_effect_props_json(amb)
-        assert j3.contains("\"picture_mode\":\"Standard\"")
-        assert j3.contains("\"blur_amount\":4")
-        assert j3.contains("\"boost\":0")
-        assert j3.contains("\"contrast\":0")
+        assert html_effect_props_json(load_effect("Pulse.html")) == "{\"color\":\"#00BBff\",\"pulse\":true,\"speed\":75}"
+        assert html_effect_props_json(load_effect("Bands.html")) == "{\"speed\":50,\"upright\":false}"
+        assert html_effect_props_json(load_effect("Options.html")) == "{\"style\":\"Soft\",\"blur\":4,\"tilt\":0,\"first\":\"#082EFF\",\"loop\":false}"
         let html = "<meta property=\"n\" type=\"number\" default=\"12.5\" /><meta property=\"i\" type=\"number\" default=\"-3\" /><meta property=\"b0\" type=\"boolean\" default=\"0\" /><meta property=\"b1\" type=\"boolean\" default=\"1\" /><meta property=\"bt\" type=\"boolean\" default=\"true\" /><meta property=\"be\" type=\"boolean\" default=\"\" /><meta property=\"m\" type=\"combobox\" values=\"A,B\" default=\"B\" /><meta property=\"q\" type=\"color\" default=\"#fff\" />"
         let e = parse_html_effect(html)
         assert e.props.len() == 8u64
@@ -170,13 +96,13 @@ test "html_effect_props_json coerces defaults deterministically" {
     }
 }
 
-test "Solid Color renders red-dominant non-black pixels after color change" {
+test "Pulse renders red-dominant non-black pixels after color change" {
     provide { HtmlFx, std.sys.SystemFs } {
-        let e = load_effect("Solid Color.html")
+        let e = load_effect("Pulse.html")
         let h = html_effect_open(e)
         assert h != 0
         defer HtmlFx.free(h)
-        // Default #00BBff with breathing: blue-dominant, non-black.
+        // Default #00BBff, pulsing: blue-dominant, non-black.
         let c0 = html_effect_frame(h, 4, 2)
         assert c0.w == 4 && c0.h == 2 && c0.rgb.len() == 24u64
         let blue_px: u64 = 0u64
@@ -204,9 +130,9 @@ test "Solid Color renders red-dominant non-black pixels after color change" {
     }
 }
 
-test "Rainbow renders non-black hues varying along x and along y when vertical" {
+test "Bands renders non-black hues varying along x and along y when vertical" {
     provide { HtmlFx, std.sys.SystemFs } {
-        let e = load_effect("Rainbow.html")
+        let e = load_effect("Bands.html")
         let h = html_effect_open(e)
         assert h != 0
         defer HtmlFx.free(h)
@@ -223,8 +149,8 @@ test "Rainbow renders non-black hues varying along x and along y when vertical" 
         assert px_diff(c, 0u64, 0u64, 4u64, 0u64) > 100
         assert px_diff(c, 0u64, 0u64, 0u64, 2u64) == 0
 
-        // Vertical variant: flip the vertical prop default to "1".
-        let e2 = load_effect("Rainbow.html")
+        // Vertical variant: flip the upright prop default to "1".
+        let e2 = load_effect("Bands.html")
         e2.props[1].default = "1"
         let h2 = html_effect_open(e2)
         assert h2 != 0
@@ -244,9 +170,9 @@ test "Rainbow renders non-black hues varying along x and along y when vertical" 
     }
 }
 
-test "Neon Shift accumulates non-black pixels over frames" {
+test "Build Up accumulates non-black pixels over frames" {
     provide { HtmlFx, std.sys.SystemFs } {
-        let e = load_effect("Neon Shift.html")
+        let e = load_effect("Build Up.html")
         let h = html_effect_open(e)
         assert h != 0
         defer HtmlFx.free(h)
@@ -270,15 +196,15 @@ test "Neon Shift accumulates non-black pixels over frames" {
     }
 }
 
-test "Side To Side renders non-black pixels after a few frames" {
+test "Sweep renders non-black pixels after a few frames" {
     provide { HtmlFx, std.sys.SystemFs } {
-        let e = load_effect("Side To Side.html")
+        let e = load_effect("Sweep.html")
         let h = html_effect_open(e)
         assert h != 0
         defer HtmlFx.free(h)
         let c = html_effect_frame(h, 8, 4)
         assert c.w == 8 && c.h == 4 && c.rgb.len() == 96u64
-        // First frame paints color1 (#082EFF) across the whole canvas.
+        // First frame paints the back color (#082EFF) across the whole canvas.
         assert px_sum(c, 0u64, 0u64) > 200
         let cur = c
         let k: u32 = 0
@@ -296,24 +222,24 @@ test "Side To Side renders non-black pixels after a few frames" {
     }
 }
 
-test "run_js_html renders Solid Color into the Rival 650 plugin and missing HTML returns 0" {
+test "run_js_html renders Pulse into the sample mouse and missing HTML returns 0" {
     provide { Qjs, HtmlFx, std.sys.SystemFs, std.sys.Clock.Live } {
-        let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+        let src = std.sys.Fs.read_text("testdata/sample_mouse.js") ?? ""
         assert src.len() > 0u64
         let probe = Qjs.new_host()
         assert probe != 0
         defer Qjs.free_host(probe)
-        let rc = qjs_load_module(probe, "testdata/Steelseries_Rival_650_Mouse.js", src)
+        let rc = qjs_load_module(probe, "testdata/sample_mouse.js", src)
         assert rc == 0
         let info = std.json.decode<PluginInfo>(qjs_describe_json(probe))?
-        assert info.name == "SteelSeries Rival 650"
+        assert info.name == "Sample Mouse"
         let writes = run_js_html(
-            "testdata/Steelseries_Rival_650_Mouse.js",
+            "testdata/sample_mouse.js",
             info,
             "",
             0,
             0,
-            "testdata/effects/Solid Color.html",
+            "testdata/effects/Pulse.html",
             1u32,
             1000u32,
             true,
@@ -323,8 +249,8 @@ test "run_js_html renders Solid Color into the Rival 650 plugin and missing HTML
         )
         assert writes > 0u64
         let missing = run_js_html(
-            "testdata/Steelseries_Rival_650_Mouse.js",
-            PluginInfo { name: "SteelSeries Rival 650", size: [8, 1] },
+            "testdata/sample_mouse.js",
+            PluginInfo { name: "Sample Mouse", size: [8, 1] },
             "",
             0,
             0,

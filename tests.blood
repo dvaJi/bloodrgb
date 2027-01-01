@@ -50,19 +50,19 @@ test "matches by vendor and product id" {
     assert !info_matches_device(info, dev2)
 }
 
-test "quickjs loads a signal-plugins plugin and renders into a canvas" {
+test "quickjs loads a plugin and renders into a canvas" {
     provide { Qjs, std.sys.SystemFs } {
-        let src = std.sys.Fs.read_text("testdata/Steelseries_Rival_650_Mouse.js") ?? ""
+        let src = std.sys.Fs.read_text("testdata/sample_mouse.js") ?? ""
         assert src.len() > 0u64
         let h = Qjs.new_host()
         assert h != 0
         defer Qjs.free_host(h)
-        let rc = qjs_load_module(h, "testdata/Steelseries_Rival_650_Mouse.js", src)
+        let rc = qjs_load_module(h, "testdata/sample_mouse.js", src)
         assert rc == 0
         let d = qjs_describe_json(h)
         let info = std.json.decode<PluginInfo>(d)?
-        assert info.name == "SteelSeries Rival 650"
-        assert info.vendor_ids.len() == 1 && info.vendor_ids[0] == 4152u32
+        assert info.name == "Sample Mouse"
+        assert info.vendor_ids.len() == 1 && info.vendor_ids[0] == 4660u32
         assert info.product_ids.len() == 2
         assert info.led_names.len() == 8
         assert info.led_positions.len() == 8

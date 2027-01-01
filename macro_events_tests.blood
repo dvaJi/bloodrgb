@@ -1,5 +1,5 @@
 /// Tests for the event-driven Macroscripts Input API (onApplication / onKey).
-/// Fixtures are SignalRGB Input scripts copied under
+/// Fixtures are our own Input scripts under
 /// testdata/macroscripts/inputs/events (kept out of the direct inputs scan so the
 /// legacy 2-input sample assertions in macros_tests/macro_runtime_tests/
 /// macro_daemon_tests stay unchanged). Deterministic: no test depends on real

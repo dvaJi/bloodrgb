@@ -81,7 +81,7 @@ test "audio_spectrum_canvas draws colored bars from band energies" {
 test "run with an audio effect renders through Capture without crashing" {
     provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
         let info = PluginInfo {
-            name: "Audio Rival",
+            name: "Audio Mouse",
             size: [8, 1],
             vendor_ids: [1133u32],
             product_ids: [49301u32],
@@ -91,7 +91,7 @@ test "run with an audio effect renders through Capture without crashing" {
         }
         let entry = LayoutEntry { x: 0, y: 0, scale: 1.0 }
         let writes = run_js_layout_params(
-            "testdata/Steelseries_Rival_650_Mouse.js",
+            "testdata/sample_mouse.js",
             info,
             "",
             1133,
@@ -115,7 +115,7 @@ test "run with an audio effect renders through Capture without crashing" {
 test "run with audio_spectrum renders through Capture" {
     provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
         let info = PluginInfo {
-            name: "Spectrum Rival",
+            name: "Spectrum Mouse",
             size: [8, 1],
             vendor_ids: [1133u32],
             product_ids: [49301u32],
@@ -125,7 +125,7 @@ test "run with audio_spectrum renders through Capture" {
         }
         let entry = LayoutEntry { x: 0, y: 0, scale: 1.0 }
         let writes = run_js_layout_params(
-            "testdata/Steelseries_Rival_650_Mouse.js",
+            "testdata/sample_mouse.js",
             info,
             "",
             1133,

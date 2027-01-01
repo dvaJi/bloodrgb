@@ -1,25 +1,11 @@
-export function Action()
-{
+export function Action() {
   this.Name = "Play/Pause Canvas";
-  this.Description = "Plays or Pauses the currently playing Effect."
-  this.actions = {
-    "Toggle": () => {
-      signalrgb.SetCanvasPauseState(!signalrgb.GetCanvasPauseState())
-    },
-    "Play": () => {signalrgb.SetCanvasPauseState(false);},
-    "Pause": () => {signalrgb.SetCanvasPauseState(true);}
-  }
-
+  this.Description = "Stops the lights, or lets them go on.";
   this.Options = [
-    {"property":"TargetMode", "label":"Mode","type":"combobox",
-     "values": [
-       {"key":"Toggle", "label":"Toggle"},
-       {"key":"Play",   "label":"Play"},
-       {"key":"Pause",  "label":"Pause"}
-     ], "default": "Toggle"},
+    { property: "TargetMode", label: "Mode", type: "combobox", default: "Toggle", values: [{ key: "Toggle", label: "Switch" }, { key: "Play", label: "Play" }, { key: "Pause", label: "Pause" }] },
   ];
-
-  this.onExecute = function(){
-      this.actions[this.TargetMode]();
-  }
+  this.onExecute = function () {
+    const paused = this.TargetMode === "Toggle" ? !signalrgb.GetCanvasPauseState() : this.TargetMode === "Pause";
+    signalrgb.SetCanvasPauseState(paused);
+  };
 }

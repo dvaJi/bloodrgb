@@ -1,0 +1,19 @@
+<head>
+  <title>Sweep</title>
+  <meta property="front" label="Front color" type="color" default="#FF03AF" />
+  <meta property="back" label="Back color" type="color" default="#082EFF" />
+</head>
+<body><canvas id="stage" width="320" height="200"></canvas></body>
+<script>
+  const pen = document.getElementById("stage").getContext("2d");
+  let at = 0;
+  function sweep() {
+    pen.fillStyle = back;
+    pen.fillRect(0, 0, 320, 200);
+    pen.fillStyle = front;
+    pen.fillRect(0, 0, at, 200);
+    at = (at + 40) % 360;
+    window.requestAnimationFrame(sweep);
+  }
+  window.requestAnimationFrame(sweep);
+</script>
