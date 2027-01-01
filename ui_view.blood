@@ -1442,7 +1442,16 @@ pub fn ui_unique_devices(s: UiState) -> Vec<UiDevice> {
             out.push(UiDevice { name: d.product.trim(), vendor_id: d.vendor_id, product_id: d.product_id, plugin })
         }
     }
-    out
+    // A mouse on its cable and its receiver are one device.
+    let one: Vec<UiDevice> = []
+    for d in out {
+        let twin = false
+        if d.plugin is .Some(k) && s.plugins[k].path == DRIVER_G502 && d.product_id == G502_RECEIVER {
+            for o in out { if o.product_id == G502_CABLE && o.vendor_id == d.vendor_id { twin = true } }
+        }
+        if !twin { one.push(d.clone()) }
+    }
+    one
 }
 
 /// Four lowercase hex digits, as USB ids are written.

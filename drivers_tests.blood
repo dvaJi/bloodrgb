@@ -43,29 +43,29 @@ test "only keyboards with these keys get the driver" {
     let other = dr_part("AK820", 3, 0xFF13u32)
     other.vendor_id = 1u32
     assert !sonix_part(other)
-    let found = driver_entries(dr_keyboard())
+    let found = driver_entries(dr_keyboard(), [])
     assert found.len() == 1u64 && found[0].info.name == "Ajazz AK820" && found[0].path.starts_with(DRIVER_PREFIX)
-    assert driver_entries([dr_part("AK980 PRO", 3, 0xFF13u32)]).is_empty()
+    assert driver_entries([dr_part("AK980 PRO", 3, 0xFF13u32)], []).is_empty()
 }
 
 test "a driver takes the place and switch of the plugin before it" {
-    let entries = driver_entries(dr_keyboard())
+    let entries = driver_entries(dr_keyboard(), [])
     let s = Settings { lights: [LightChoice { id: ui_plugin_light_id("SONIX Device 2"), on: false }] }
     s.layout.entries.push(LayoutEntry { device: "SONIX Device 2", x: 4, y: 9, scale: 3.5 })
-    driver_adopt(mut s, entries)
+    assert driver_adopt(mut s, entries, "Other") == "Other"
     let at = layout_entry_for(s.layout, entries[0].info)
     assert at.x == 4 && at.y == 9 && at.scale == 3.5
     assert s.lights.len() == 2u64 && s.lights[1].id == ui_plugin_light_id("Ajazz AK820") && !s.lights[1].on
     // Once is enough, and what was set since then stays.
     s.lights[1].on = true
-    driver_adopt(mut s, entries)
+    assert driver_adopt(mut s, entries, "Other") == "Other"
     assert s.lights.len() == 2u64 && s.lights[1].on && s.layout.entries.len() == 2u64
 }
 
 test "playing lights the keyboard with its driver, not with a plugin" {
     provide { std.sys.MemFs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
         let st = UiState { devices: dr_keyboard(), running: true, settings: Settings { effect: "solid:#102030" } }
-        st.plugins = driver_entries(st.devices)
+        st.plugins = driver_entries(st.devices, [])
         st.plugins.push(PluginEntry { path: "none.js", info: PluginInfo { name: "SONIX Device 2", vendor_ids: [SONIX_VENDOR], product_ids: [0x800Au32] }, native: false })
         ui_set_effect_spec(mut st, "solid:#102030")
         assert ui_targets(st).len() == 1u64 && ui_targets(st)[0] == 0u64
@@ -96,7 +96,7 @@ test "the driver thread reports a missing keyboard and ends when told" {
         let post = std.sync.Mutex.new(DriverPost { lights: [DriverLight { driver: DRIVER_SONIX.clone(), path: "no-such-keyboard", rgb: Vec.filled<u8>(270u64, 0u8) }], seq: 1u64 })
         let failed = false
         scope {
-            let work = fork { drivers_work(post) }
+            let work = fork { drivers_work(post, DRIVER_SONIX) }
             for _ in 0..200 {
                 failed = post.with { mut p => p.failed.contains("no-such-keyboard") }
                 if failed { break }
