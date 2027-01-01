@@ -79,3 +79,25 @@ test "playing looks for devices but keeps the plugins" {
         assert slow == 1
     }
 }
+
+test "in the tray playback goes on without a window until it is asked for" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, Qjs, Native, Hid, Capture, HtmlFx, std.sys.Clock.Live, Tray, Bus, NvBus, Sys, Providers, Fonts, Desktop, WinRtLights, Macro, OsEvents } {
+        let post = std.sync.Mutex.new(OutputPost {})
+        let drivers = std.sync.Mutex.new(DriverPost {})
+        let closing = std.sync.Mutex.new(ClosingPost {})
+        let st = UiState { running: true, hidden: true, raise: true }
+        ui_set_effect_spec(mut st, "solid:#102030")
+        let sent = ""
+        assert ui_in_tray(mut st, post, drivers, closing, mut sent, false)
+        assert !st.hidden && !st.raise
+        assert st.running && st.tick == 1u32
+        // Playing was asked for on the way in.
+        let idle = UiState { hidden: true, raise: true }
+        ui_set_effect_spec(mut idle, "solid:#102030")
+        assert ui_in_tray(mut idle, post, drivers, closing, mut sent, true)
+        assert idle.running
+        let _ = std.sync.Mutex.into_inner(move post)
+        let _ = std.sync.Mutex.into_inner(move drivers)
+        let _ = std.sync.Mutex.into_inner(move closing)
+    }
+}
