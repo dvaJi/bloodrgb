@@ -1,38 +1,15 @@
-export function Input()
-{
+export function Input() {
   this.Name = "LCD Dial Turned";
-  this.Description = "Triggers when a dial on an LCD device (for example a Stream Deck +) is turned.";
-
+  this.Description = "When a dial is turned.";
   this.Options = [
-    {"property":"TargetDevice", "label":"LCD Device","type":"lcddevice","default":""},
-    {"property":"DialIndex", "label":"Dial (0 = first)","type":"number","default":"0","min":"0","max":"15"},
-    {"property":"Direction", "label":"Direction","type":"combobox","values":["Any","Clockwise","Counter-clockwise"],"default":"Any"},
+    { property: "TargetDevice", label: "Device, empty for any", type: "lcddevice", default: "" },
+    { property: "DialIndex", label: "Dial, from 0", type: "number", default: "0", min: "0", max: "15" },
+    { property: "Direction", label: "Direction", type: "combobox", default: "Any", values: ["Any", "Clockwise", "Counter-clockwise"] },
   ];
-
-  this.onLcdInput = function(event) {
-    const data = event.data;
-
-    if(data.control !== "dial" || data.ticks === 0){
-      return;
-    }
-
-    if(this.TargetDevice !== "" && data.device !== this.TargetDevice){
-      return;
-    }
-
-    if(Number(this.DialIndex) !== data.index){
-      return;
-    }
-
-    // Positive ticks are clockwise, matching every encoder report we decode.
-    if(this.Direction === "Clockwise" && data.ticks < 0){
-      return;
-    }
-
-    if(this.Direction === "Counter-clockwise" && data.ticks > 0){
-      return;
-    }
-
-    block.trigger();
-  }
+  this.onLcdInput = function (event) {
+    const { control, device, index, ticks } = event.data;
+    if (control !== "dial" || (this.TargetDevice && device !== this.TargetDevice) || index !== Number(this.DialIndex)) return;
+    const way = { Any: ticks !== 0, Clockwise: ticks > 0, "Counter-clockwise": ticks < 0 };
+    if (way[this.Direction]) block.trigger();
+  };
 }

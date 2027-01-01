@@ -1,27 +1,11 @@
-export function Input()
-{
+export function Input() {
   this.Name = "Layout Applied";
-  this.Description = "Triggers when the target layout is selected.";
-  this.Options = [    
-    {"property":"TargetLayout", "label":"Target Layout","type":"layoutname","default":""},
-    {"property":"TriggerOnAny", "label":"Trigger on any effect change","type":"boolean","default":"false"},
-
+  this.Description = "When a layout is chosen.";
+  this.Options = [
+    { property: "TargetLayout", label: "Layout", type: "layoutname", default: "" },
+    { property: "TriggerOnAny", label: "On every change", type: "boolean", default: "false" },
   ];
-
-  this.onApplication = function(event){
-    //console.log(JSON.stringify(event))
-
-    if(event.EventType != "Layout Changed"){
-      return;
-    }
-
-    if(this.TriggerOnAny){
-      block.trigger();
-      return;
-    }
-
-    if(event.Data.LayoutName == this.TargetLayout){
-      block.trigger();
-    }
-  }
+  this.onApplication = function (event) {
+    if (event.EventType === "Layout Changed" && (this.TriggerOnAny || event.Data.LayoutName === this.TargetLayout)) block.trigger();
+  };
 }

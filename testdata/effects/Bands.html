@@ -1,0 +1,44 @@
+<head>
+  <title>Bands</title>
+  <meta
+    description="Bands of every hue that move along."
+  />
+  <meta
+    publisher="bloodrgb"
+  />
+  <meta
+    property="speed"
+    label="Band speed"
+    type="number"
+    min="0"
+    max="100"
+    default="50"
+  />
+  <meta
+    property="upright"
+    label="Top to bottom"
+    type="boolean"
+    default="0"
+  />
+</head>
+<body>
+  <canvas
+    id="stage"
+    width="320"
+    height="200"
+  ></canvas>
+</body>
+<script>
+  const pen = document.getElementById("stage").getContext("2d");
+  let shift = 0;
+  function drawBands() {
+    for (let i = 0; i < 40; i++) {
+      pen.fillStyle = `hsl(${(i * 9 + shift) % 360}, 100%, 50%)`;
+      if (upright) pen.fillRect(0, i * 5, 320, 5);
+      else pen.fillRect(i * 8, 0, 8, 200);
+    }
+    shift += speed / 25;
+    window.requestAnimationFrame(drawBands);
+  }
+  window.requestAnimationFrame(drawBands);
+</script>

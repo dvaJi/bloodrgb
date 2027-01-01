@@ -1,0 +1,28 @@
+<head>
+  <title>Pulse</title>
+  <meta description="One color that swells and fades." />
+  <meta publisher="bloodrgb" />
+  <meta property="color" label="Color" type="color" min="0" max="360" default="#00BBff" />
+  <meta property="pulse" label="Pulse" type="boolean" default="1" />
+  <meta property="speed" label="Speed" type="number" min="0" max="100" default="75" />
+</head>
+<body><canvas id="stage" width="320" height="200"></canvas></body>
+<script>
+  const pen = document.getElementById("stage").getContext("2d");
+  let phase = 0;
+  function paint() {
+    pen.globalAlpha = 1;
+    pen.fillStyle = "#000000";
+    pen.fillRect(0, 0, 320, 200);
+    pen.globalAlpha = pulse ? 0.7 + 0.3 * Math.cos(phase) : 1;
+    pen.fillStyle = color;
+    pen.fillRect(0, 0, 320, 200);
+  }
+  function oncolorChanged() { paint(); }
+  function step() {
+    phase += speed / 1000;
+    paint();
+    window.requestAnimationFrame(step);
+  }
+  window.requestAnimationFrame(step);
+</script>

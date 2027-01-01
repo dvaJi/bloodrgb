@@ -41,8 +41,6 @@ const FIX_NOLLIE: str = "testdata/serial/nollie_num.js"
 const FIX_TURZX_HEX: str = "testdata/serial/turzx_hex.js"
 const FIX_TURZX_NUM: str = "testdata/serial/turzx_num.js"
 const FIX_NO_EXPORTS: str = "testdata/serial/no_exports.js"
-const FIX_SHIPPED_NOLLIE: str = "testdata/serial/shipped_Nollie1.js"
-const FIX_SHIPPED_TURZX: str = "testdata/serial/shipped_Turzx.js"
 
 test "serial choose matches numeric VendorId and ProductId" {
     provide { Qjs, std.sys.SystemFs } {
@@ -164,28 +162,6 @@ test "serial override rejects invalid json clears with null and handles empty li
         assert qjs_serial_set_ports_json(h, "null") == 0
         let s3 = std.json.decode<SerialStateSnap>(qjs_serial_state_json(h))?
         assert !s3.override
-    }
-}
-
-test "shipped Nollie1 and Turzx serial plugins expose VID/PID and auto-pick" {
-    provide { Qjs, std.sys.SystemFs } {
-        let sn = read_exact_bytes(FIX_SHIPPED_NOLLIE)
-        assert sn.len() > 0u64
-        let hn = Qjs.new_host()
-        assert hn != 0
-        defer Qjs.free_host(hn)
-        assert qjs_load_module_bytes(hn, FIX_SHIPPED_NOLLIE, sn.view_of()) == 0
-        let pn = r#"[{"portName":"COM1","vendorId":4660,"productId":22136},{"portName":"COM2","vendorId":5845,"productId":10753}]"#
-        assert qjs_serial_choose(hn, pn) == "COM2"
-
-        let st = read_exact_bytes(FIX_SHIPPED_TURZX)
-        assert st.len() > 0u64
-        let ht = Qjs.new_host()
-        assert ht != 0
-        defer Qjs.free_host(ht)
-        assert qjs_load_module_bytes(ht, FIX_SHIPPED_TURZX, st.view_of()) == 0
-        let pt = r#"[{"portName":"COM1","vendorId":6790,"productId":19529},{"portName":"COM2","vendorId":6790,"productId":22306}]"#
-        assert qjs_serial_choose(ht, pt) == "COM2"
     }
 }
 

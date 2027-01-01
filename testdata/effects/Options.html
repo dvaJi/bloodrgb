@@ -1,0 +1,21 @@
+<head>
+  <title>Options</title>
+  <!-- <title>Not this one</title>
+       <meta property="ghost" label="Ghost" type="boolean" default="1" /> -->
+  <meta description='Every kind of option, and a page that wants the screen.' />
+  <meta publisher='bloodrgb' />
+  <meta property='style' label='Style' type='combobox' values='Plain,Soft,Side to Side' default='Soft' />
+  <meta property='blur' label='Blur' type='number' min='0' max='20' default='4' />
+  <meta property='tilt' label='Tilt' type='number' min='-180' max='180' default='0' />
+  <meta property='first' label='First color' type='color' default='#082EFF' />
+  <meta property='loop' label='Loop' type='boolean' default='0' />
+</head>
+<body>
+  <!-- <canvas id="old" width="10" height="10"></canvas> -->
+  <canvas id='stage' width='320' height='200'></canvas>
+</body>
+<script>
+  const pen = document.getElementById("stage").getContext("2d");
+  function onfirstChanged() { look(); }
+  function look() { return engine.zone.imagedata; }
+</script>

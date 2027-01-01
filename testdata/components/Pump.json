@@ -1,0 +1,8 @@
+{
+  "ProductName": "Sample Pump", "DisplayName": "Pump Cap", "Brand": "Sample", "Type": "Water Block",
+  "LedCount": 2, "Width": 2, "Height": 1,
+  "LedMapping": [1, 0],
+  "LedCoordinates": [[0, 0], [1, 0]],
+  "LedNames": ["Logo", "Edge"],
+  "Image": ""
+}

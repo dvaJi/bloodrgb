@@ -1,6 +1,6 @@
 # Installs the pinned Blood compiler and, on GitHub, puts it and clang on PATH.
 # The archive's SHA-256 is checked before anything is unpacked. To move to a new
-# Blood release, change both values below and the version in README.md.
+# Blood release, change both values below and the version in docs/development.md.
 [CmdletBinding()]
 param(
     [string]$Dest = (Join-Path ($env:RUNNER_TEMP ?? [IO.Path]::GetTempPath()) 'blood-toolchain'),
