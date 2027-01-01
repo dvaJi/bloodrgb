@@ -16,6 +16,7 @@ extern service Desktop {
     fn guard_begin(path: std.ffi.CStr, limit: i32, settle_ms: i32) -> i32 = "app_guard_begin"
     fn guard_retry(settle_ms: i32) -> i32 = "app_guard_retry"
     fn guard_end() -> i32 = "app_guard_end"
+    fn reg_list(key: std.ffi.CStr, mut out: [u8]) -> i32 = "app_reg_list"
     fn open_url(url: std.ffi.CStr) -> i32 = "app_open_url"
 }
 

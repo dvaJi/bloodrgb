@@ -339,6 +339,15 @@ Everything else is listed for later waves.
       fields; Save replaces the matching plugin+property entry in place and persists
 - [x] LCD page (`UiPage.Lcd`): makes profiles (face, screen, name), shows the active one, and
       applies, stops, turns, dims and removes the rows of `lcd_profiles.json`
+- [x] import from an installed SignalRGB (`signalrgb.blood`): offered once, and again from Settings > Folders; plugins
+      and effects stay in its folder and follow its updates; positions, header LED counts (`channel:NAME` parameter),
+      effect settings and brightness are copied; [~] not taken: memory (left off), playlists, macros, LCD faces,
+      cooling, separate positions of headers and zones, and effects that use `engine.*` (live sound, screen, sensors)
+- [x] one copy of a plugin drives a whole HID device: `device.set_endpoint` switches between its collections,
+      `getHidEndpoints` lists them, `getDeviceInfo().product` is the real name, `send_report`/`get_report` are feature
+      reports (output ones where a collection has none); accepted in full by an Ajazz AK820, a wired Logitech
+      G502 X PLUS and a Gigabyte X870 EAGLE WIFI7; the window says when a device refuses everything
+- [x] a plugin that calls `device.setSize` after meeting its device gets a canvas of that size
 - [x] first-run Welcome dialog (`UiState.welcome`; `ui_main` opens with it while
       `Settings.onboarding_done` is false; "Get started" sets the flag, closes it, persists)
 - [x] tray icon (`vendor/tray_win.c` + `tray.blood`, dyn Win32 hidden message window + Shell_NotifyIconW):

@@ -139,6 +139,71 @@ int32_t app_autostart_repair(const char *base) {
     return RegSetKeyValueW(HKEY_CURRENT_USER, key, L"bloodrgb", REG_SZ, now, bytes) == ERROR_SUCCESS;
 }
 
+// ---- reading settings ---------------------------------------------------------
+
+// Writes `w` as UTF-8 with tabs and line breaks as spaces; the bytes written or -1.
+static int app_reg_text(const wchar_t *w, uint8_t *out, int cap) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, (char *)out, cap, NULL, NULL);
+    if (n <= 0) return -1;
+    for (int i = 0; i < n - 1; i++) if (out[i] < 32) out[i] = ' ';
+    return n - 1;
+}
+
+// Lists a key under the current user, one line each: "K<tab>subkey", then
+// "V<tab>name<tab>value" for text, numbers and the colors Qt programs keep as
+// "@Variant(...)", written as "#rrggbb". Other values, and what no longer fits, are left
+// out. Returns the bytes written, or -1 when the key cannot be read.
+int32_t app_reg_list(const char *key, uint8_t *out, size_t cap) {
+    wchar_t path[1024], name[1024];
+    HKEY h;
+    if (!key || !out || cap > INT32_MAX || !MultiByteToWideChar(CP_UTF8, 0, key, -1, path, 1024)) return -1;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &h) != ERROR_SUCCESS) return -1;
+    int end = (int)cap, at = 0;
+    for (DWORD i = 0;; i++) {
+        DWORD n = 1024;
+        LSTATUS rc = RegEnumKeyExW(h, i, name, &n, NULL, NULL, NULL, NULL);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        if (end - at < 8) break;
+        int w = app_reg_text(name, out + at + 2, end - at - 3);
+        if (w < 0) continue;
+        out[at] = 'K'; out[at + 1] = '\t'; out[at + 2 + w] = '\n';
+        at += w + 3;
+    }
+    DWORD most = 0;
+    (void)RegQueryInfoKeyW(h, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &most, NULL, NULL);
+    if (most > 4u * 1024u * 1024u) most = 4u * 1024u * 1024u;
+    BYTE *data = (BYTE *)calloc(1, (size_t)most + 4);
+    for (DWORD i = 0; data; i++) {
+        DWORD n = 1024, type = 0, bytes = most;
+        LSTATUS rc = RegEnumValueW(h, i, name, &n, NULL, &type, data, &bytes);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        wchar_t text[32];
+        const wchar_t *value = text;
+        const wchar_t *d = (const wchar_t *)(void *)data;
+        if (type == REG_SZ || type == REG_EXPAND_SZ) {
+            memset(data + bytes, 0, 4);
+            value = d;
+        } else if (type == REG_DWORD && bytes == 4) {
+            _snwprintf_s(text, 32, _TRUNCATE, L"%lu", *(const DWORD *)(const void *)data);
+        } else if (type == REG_BINARY && bytes == 50 && !wmemcmp(d, L"@Variant(\0\0\0C\1", 14)) {
+            // A QColor: kind 1 is RGB, then 16 bits each of alpha, red, green and blue.
+            _snwprintf_s(text, 32, _TRUNCATE, L"#%02x%02x%02x", d[16] & 255, d[18] & 255, d[20] & 255);
+        } else continue;
+        if (end - at < 8) break;
+        int a = app_reg_text(name, out + at + 2, end - at - 4);
+        if (a < 0) continue;
+        int b = app_reg_text(value, out + at + 3 + a, end - at - 4 - a);
+        if (b < 0) continue;
+        out[at] = 'V'; out[at + 1] = '\t'; out[at + 2 + a] = '\t'; out[at + 3 + a + b] = '\n';
+        at += a + b + 4;
+    }
+    free(data);
+    RegCloseKey(h);
+    return at;
+}
+
 // ---- one window per user ----------------------------------------------------
 
 static HANDLE g_instance = NULL;

@@ -24,6 +24,7 @@ pub struct DeviceBinding {
     info: PluginInfo,
     native: bool,
     dev_path: str = "",
+    group: str = "",
     vid: i32 = 0,
     pid: i32 = 0,
     dev_iface: i32 = 0,
@@ -217,6 +218,31 @@ priv fn bind_js_device(h: i64, dev_path: str, vid: i32, pid: i32) needs { Qjs } 
     }
 }
 
+/// The first of `devs` that plugin `path` is for and accepts (`Validate`).
+pub fn accepted_device(path: str, info: PluginInfo, devs: Vec<HidDevice>) -> Option<HidDevice> needs { std.sys.Fs, Qjs } {
+    let h: i64 = 0i64
+    if info.has_validate {
+        let src: Vec<u8> = read_exact_bytes(path)
+        if src.len() > 0u64 { h = Qjs.new_host() }
+        if h != 0i64 && qjs_load_module_bytes(h, path, src.view_of()) != 0 {
+            Qjs.free_host(h)
+            h = 0i64
+        }
+    }
+    let out: Option<HidDevice> = .None
+    for d in devs {
+        if !info_matches_device(info, d) { continue }
+        if h != 0i64 && qjs_validate(h, d.interface, d.usage.to_i32(), d.usage_page.to_i32()) != 1 { continue }
+        out = .Some(d.clone())
+        break
+    }
+    if h != 0i64 { Qjs.free_host(h) }
+    out
+}
+
+/// How many writes of `h` reached the device; all of them when it is simulated.
+priv fn writes_taken(h: i64) -> u64 needs { Qjs } { Qjs.write_count(h) - Qjs.write_fails(h) }
+
 /// Public wrapper: binds a host to `dev_path`. `usb:` prefix opens a WinUSB raw
 /// device; `both:<hid>|<raw>` opens independent HID + raw-USB handles; anything
 /// else (including "") binds the HID device (or simulated when empty).
@@ -264,11 +290,11 @@ priv fn run_js_core(
     }
     bind_js_device(h, dev_path, vid, pid)
     if info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
-    let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
-    let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
+    let usual: (i32, i32) = if info.size.len() >= 2 { (info.size[0], info.size[1]) } else { (16, 8) }
     let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
     let tick: u32 = 0
     while tick < frames {
+        let (w, hh) = qjs_device_size(h, usual)
         if use_layout {
             let gcanvas = frame_canvas(effect, layout_w, layout_h, tick)
             let canvas = transform_canvas(gcanvas, layout, w, hh)
@@ -282,7 +308,7 @@ priv fn run_js_core(
         tick += 1u32
     }
     if info.has_shutdown { let _ = qjs_call_json(h, "Shutdown") }
-    Qjs.write_count(h)
+    writes_taken(h)
 }
 
 /// Renders one JS plugin over `frames` ticks on the prepared device path ("" = simulated).
@@ -478,7 +504,10 @@ pub fn run_multi_js(
     let device_entries: Vec<LayoutEntry> = []
     let renders: Vec<bool> = []
     let shutdowns: Vec<bool> = []
+    // One copy of a plugin drives the whole device.
+    let begun: Vec<str> = []
     for b in bindings {
+        if !b.group.is_empty() && begun.contains("${b.path}|${b.group}") { continue }
         let src: Vec<u8> = read_exact_bytes(b.path)
         if src.len() > 0u64 {
             let h = Qjs.new_host()
@@ -493,11 +522,11 @@ pub fn run_multi_js(
                     }
                 }
                 if accepted {
+                    begun.push("${b.path}|${b.group}")
                     let _ = qjs_defaults(h)
                     bind_js_device(h, b.dev_path, b.vid, b.pid)
                     if b.info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
-                    let w: i32 = if b.info.size.len() >= 2 { b.info.size[0] } else { 16 }
-                    let hh: i32 = if b.info.size.len() >= 2 { b.info.size[1] } else { 8 }
+                    let (w, hh) = qjs_device_size(h, if b.info.size.len() >= 2 { (b.info.size[0], b.info.size[1]) } else { (16, 8) })
                     hosts.push(h)
                     ws.push(w)
                     hs.push(hh)
@@ -530,7 +559,7 @@ pub fn run_multi_js(
     let j: u64 = 0u64
     while j < count {
         if shutdowns[j] { let _ = qjs_call_json(hosts[j], "Shutdown") }
-        total += Qjs.write_count(hosts[j])
+        total += writes_taken(hosts[j])
         Qjs.free_host(hosts[j])
         j += 1u64
     }
@@ -637,8 +666,7 @@ pub fn run_js_ambience(
     let _ = qjs_defaults(h)
     bind_js_device(h, dev_path, vid, pid)
     if info.has_initialize { let _ = qjs_call_json(h, "Initialize") }
-    let w: i32 = if info.size.len() >= 2 { info.size[0] } else { 16 }
-    let hh: i32 = if info.size.len() >= 2 { info.size[1] } else { 8 }
+    let (w, hh) = qjs_device_size(h, if info.size.len() >= 2 { (info.size[0], info.size[1]) } else { (16, 8) })
     let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
     let tick: u32 = 0
     while tick < frames {
@@ -649,7 +677,7 @@ pub fn run_js_ambience(
         tick += 1u32
     }
     if info.has_shutdown { let _ = qjs_call_json(h, "Shutdown") }
-    Qjs.write_count(h)
+    writes_taken(h)
 }
 
 /// Renders one native Blood plugin DLL over `frames` ticks on `dev_path` like

@@ -566,6 +566,8 @@ pub fn ui_draw(s: UiState, mut v: ui.View<UiMsg>) {
         }
         if s.welcome {
             ui_draw_welcome(mut v)
+        } else if !(s.signal is .Hidden) {
+            ui_draw_signal(s, mut v)
         } else if s.settings_open {
             ui_draw_settings(s, mut v, vw, vh)
         }
@@ -2181,6 +2183,7 @@ fn ui_draw_set_folders(s: UiState, mut v: ui.View<UiMsg>) {
     }
     v.row("dir_acts", ui.Box { gap: 14.0, align: .Center }) { mut v =>
         ui_fill_button(mut v, "add_folder", "Add folder", p.red, .Pick(.PluginFolder))
+        if !s.signal_home.is_empty() { ui_fill_button(mut v, "signal_again", "Import from SignalRGB", p.field, .AskSignal) }
         ui_note(mut v, "found", "plugins found: ${s.plugins.len()}")
     }
 }
@@ -2190,6 +2193,38 @@ fn ui_draw_set_about(s: UiState, mut v: ui.View<UiMsg>) {
     ui_note(mut v, "about_2", "no accounts, no cloud, no Pro features.")
     ui_fact(mut v, "plugins", "plugins loaded", "${s.plugins.len()}")
     ui_fact(mut v, "hid", "HID interfaces", "${s.devices.len()}")
+}
+
+/// The offer to bring a SignalRGB setup over, and what came of it.
+fn ui_draw_signal(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = ui_pal()
+    ui_modal(mut v, "signal", 520.0, .Hug, .None) { mut v =>
+        v.col("words", ui.Box { gap: 12.0, pad: ui.Insets.all(28.0) }) { mut v =>
+            let big = ui_ink(mut v, 24.0, UI_FACE_COND, p.text)
+            v.text("signal_title", if s.signal is .Done { "YOUR SETUP IS HERE" } else { "SIGNALRGB FOUND" }, big)
+            v.describe_heading()
+            match s.signal {
+                .Done => { for i in 0..s.signal_notes.len() { ui_note(mut v, "signal_note${i}", s.signal_notes[i]) } },
+                .Working => ui_note(mut v, "signal_busy", "reading your setup. the first time takes a few seconds."),
+                _ => {
+                    ui_note(mut v, "signal_1", "bring your setup over? bloodrgb takes its plugins, effects and their settings, where your devices are on the canvas, the LEDs on each header, and the brightness.")
+                    ui_note(mut v, "signal_2", "plugins and effects are used from SignalRGB's folder, so keep it installed. nothing in SignalRGB changes. this can take a few seconds.")
+                    if !s.settings.layout.entries.is_empty() { ui_note(mut v, "signal_3", "your present layout is kept under saved layouts.") }
+                },
+            }
+            v.spacer("gap", .Fixed(0.0), .Fixed(4.0))
+            v.row("signal_acts", ui.Box { gap: 10.0 }) { mut v =>
+                match s.signal {
+                    .Done => ui_fill_button(mut v, "signal_done", "done", p.red, .CloseSignal),
+                    .Working => {},
+                    _ => {
+                        ui_fill_button(mut v, "signal_yes", "bring it over", p.red, .ImportSignal)
+                        ui_fill_button(mut v, "signal_no", "not now", p.field, .CloseSignal)
+                    },
+                }
+            }
+        }
+    }
 }
 
 fn ui_draw_welcome(mut v: ui.View<UiMsg>) {

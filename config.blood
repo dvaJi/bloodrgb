@@ -45,6 +45,8 @@ pub struct Settings {
     layout_before: str = "",
     /// Playlists play in a random order.
     shuffle: bool = false,
+    /// The offer to bring a SignalRGB setup over was answered.
+    signal_asked: bool = false,
 }
 
 /// Whether to light the plugin, network light or lamp array called `id`.

@@ -1,0 +1,179 @@
+/// Tests for bringing a SignalRGB setup over.
+namespace bloodrgb
+
+priv fn sig_state() -> UiState {
+    UiState {
+        devices: [HidDevice { path: "p", vendor_id: 0x048du32, product_id: 0x5711u32, usage_page: 1u32, usage: 1u32, interface: 0 }],
+        plugins: [
+            PluginEntry { path: "o.js", info: PluginInfo { name: "Other", vendor_ids: [1u32], product_ids: [2u32] }, native: false },
+            PluginEntry { path: "b.js", info: PluginInfo { name: "Board", vendor_ids: [0x048du32], product_ids: [0x5711u32], default_scale: 8.0 }, native: false },
+        ],
+    }
+}
+
+test "SignalRGB device names give their USB ids" {
+    assert signal_ids("048d:5711:8-6C00884-0-11") is .Some(ids) && ids.0 == 0x048du32 && ids.1 == 0x5711u32
+    assert signal_ids("048d:5711:8-6C00884-0-11:Led 1") is .None
+    assert signal_ids("I2CBUS:113") is .None
+    assert signal_ids("10d2ec43-d5ef-45d8-a70c-be0b652e2f8b") is .None
+    assert signal_ids("zzzz:5711:1") is .None
+}
+
+test "SignalRGB values are read" {
+    assert signal_header_leds("[{\"DisplayName\":\"Strip\",\"LedCount\":60},{\"LedCount\":8}]") == 68
+    assert signal_header_leds("[]") == 0
+    assert signal_header_leds("Canvas") == 0
+    assert signal_header_leds("[{broken") == 0
+    assert signal_scale("{\"x\":18.5,\"y\":18.5}") == 18.5
+    assert signal_scale("") == 0.0
+    assert signal_literal("true") == "true"
+    assert signal_literal("60") == "60"
+    assert signal_literal("#ff0000") == "\"#ff0000\""
+}
+
+test "the newest SignalRGB is found and its paths follow an update" {
+    provide { std.sys.MemFs } {
+        assert signal_home("/v") == ""
+        for d in ["/v/app-2.5.9/Signal-x64/Plugins", "/v/app-2.5.86/Signal-x64/Plugins", "/v/app-2.6.0", "/v/packages"] { std.sys.Fs.make_dir_all(d) ?? () }
+        std.sys.write_text("/v/app-2.5.9/Signal-x64/Plugins/a.js", "x")?
+        std.sys.write_text("/v/app-2.5.86/Signal-x64/Plugins/a.js", "x")?
+        std.sys.write_text("/v/app-2.6.0/readme.txt", "no plugins yet")?
+        std.sys.write_text("/v/packages/a.txt", "x")?
+        let home = signal_home("/v")
+        assert home == "/v/app-2.5.86/Signal-x64"
+        assert signal_follow("/v/app-2.5.9/Signal-x64/Effects/A.html", "/v", home) == "${home}/Effects/A.html"
+        assert signal_follow("/v/app-2.5.86/Signal-x64/Plugins", "/v", home) == "${home}/Plugins"
+        assert signal_follow("/mine/Plugins", "/v", home) == "/mine/Plugins"
+        let s = Settings { effect: "html:/v/app-2.5.9/Signal-x64/E.html", plugin_dirs: ["/v/app-2.5.9/Signal-x64/Plugins"] }
+        signal_follow_settings(mut s, "/v", home)
+        assert s.effect == "html:${home}/E.html" && s.plugin_dirs[0] == "${home}/Plugins"
+    }
+}
+
+test "the registry reader lists keys and text" {
+    provide { Desktop } {
+        let (keys, values) = registry_read(r"Software\Microsoft\Windows")
+        assert keys.contains("CurrentVersion")
+        let (none, nothing) = registry_read(r"Software\bloodrgb-tests-missing")
+        assert none.is_empty() && nothing.is_empty()
+        let _ = values.len()
+    }
+}
+
+test "importing places connected devices and sets their headers" {
+    let s = sig_state()
+    s.settings.layout.entries.push(LayoutEntry { device: "Old" })
+    let setup = SignalSetup {
+        devices: [SignalValues { name: "048d:5711:8-A", values: [
+            ("5v ARGB Header 1", "[{\"LedCount\":60}]"), ("LightingMode", "Canvas"), ("notes", "hello"),
+        ] }],
+        places: [
+            SignalPlace { name: "048d:5711:8-A:Led 1", x: 100, y: 40, scale: 40.0 },
+            SignalPlace { name: "048d:5711:8-A", x: 75, y: 15 },
+            SignalPlace { name: "aaaa:bbbb:1", x: 5, y: 5, scale: 5.0 },
+        ],
+    }
+    let lit = ui_signal_devices(mut s, setup, [("Board", "{property:\"LightingMode\"}")])
+    assert lit.len() == 1u64 && lit[0] == "Board"
+    assert s.plugin_choice == 1u64
+    let l = s.settings.layout.clone()
+    assert l.global_w == 64 && l.global_h == 40 && l.entries.len() == 1u64
+    assert l.entries[0].device == "Board" && l.entries[0].x == 15 && l.entries[0].y == 3 && l.entries[0].scale == 1.6
+    let p = params_for(s.settings, "Board")
+    assert p.len() == 2u64
+    assert p[0].property == "channel:5v ARGB Header 1" && p[0].value == "60"
+    assert p[1].property == "LightingMode" && p[1].value == "\"Canvas\""
+    assert s.settings.layouts.len() == 1u64 && s.settings.layouts[0].name == UI_SIGNAL_BEFORE
+    // A second import does not double anything.
+    let _ = ui_signal_devices(mut s, setup, [("Board", "{property:\"LightingMode\"}")])
+    assert params_for(s.settings, "Board").len() == 2u64 && s.settings.layouts.len() == 1u64
+}
+
+test "importing with no matching device changes nothing" {
+    let s = sig_state()
+    s.devices = []
+    s.settings.layout.entries.push(LayoutEntry { device: "Old" })
+    assert ui_signal_devices(mut s, SignalSetup {}, []).is_empty()
+    assert s.settings.layout.entries.len() == 1u64 && s.settings.layouts.is_empty()
+}
+
+test "importing effects keeps their settings and skips the ones that need SignalRGB" {
+    provide { std.sys.MemFs, HtmlFx } {
+        let page = "<head><title>Plain</title><meta property=\"tint\" label=\"Tint\" type=\"color\" default=\"#00ff00\"/></head><canvas id=\"exCanvas\" width=\"320\" height=\"200\"></canvas><script>var x = 1;</script>"
+        std.sys.Fs.make_dir_all("/h/Effects/Static") ?? ()
+        std.sys.Fs.make_dir_all("/c/-Mabc") ?? ()
+        std.sys.write_text("/h/Effects/Static/Plain.html", page)?
+        std.sys.write_text("/c/-Mabc/effect.html", "<head><title>Loud</title></head><script>var a = engine.audio.level;</script>")?
+        let found = signal_effects("/h", "/c", "")
+        assert found.len() == 2u64
+        let s = UiState {}
+        let setup = SignalSetup { effect: "-Mabc", effect_name: "Loud", effects: [SignalValues { name: "Plain.html", values: [("tint", "#ff0000"), ("-RemoteFileByteSize", "12")] }] }
+        assert ui_signal_effects(mut s, setup, found) == 1u64
+        assert s.settings.html_effects.len() == 1u64 && s.html[0].title == "Plain"
+        assert ui_effect_spec(s) == "rainbow" && s.signal_notes.len() == 1u64 && s.signal_notes[0].contains("Loud")
+        assert s.settings.html_params.len() == 1u64 && s.settings.html_params[0].value == "#ff0000"
+        // The selected effect plays when it works.
+        setup.effect = "Plain.html"
+        assert ui_signal_effects(mut s, setup, found) == 1u64
+        assert ui_effect_spec(s).starts_with("html:/h/Effects/Static")
+        assert s.settings.html_effects.len() == 1u64 && s.settings.html_params.len() == 1u64
+    }
+}
+
+test "the SignalRGB question is asked once" {
+    provide { std.sys.MemFs } {
+        let s = UiState { signal: .Asking, signal_home: "/h" }
+        uil_do(mut s, .CloseSignal)
+        assert s.signal is .Hidden
+        assert load_settings_at("/cfg/settings.json").signal_asked
+        uil_do(mut s, .AskSignal)
+        assert s.signal is .Asking
+        uil_do(mut s, .ImportSignal)
+        assert s.signal is .Working
+    }
+}
+
+test "playing to nothing says so" {
+    let s = UiState { running: true }
+    assert ui_notice(s).contains("no plugins are loaded")
+    let t = sig_state()
+    t.running = true
+    assert ui_notice(t) == ""
+    t.devices = []
+    assert ui_notice(t).contains("no connected light")
+    t.running = false
+    assert ui_notice(t) == ""
+}
+
+test "a header's LED count reaches the plugin" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let source = "export function Name() { return 'Headers'; }\nexport function Initialize() { device.addChannel('Header 1', 256); device.addChannel('Header 2', 256); }\nexport function Counts() { return [device.channel('Header 1').LedCount(), device.channel('Header 2').LedCount(), device.channel('Header 1').getColors('Inline').length]; }"
+        assert qjs_load_module(h, "/virtual/headers.js", source) == 0
+        qjs_set_param_json(h, "${CHANNEL_PARAM}Header 1", "60")
+        let _ = qjs_call_json(h, "Initialize")
+        let n = std.json.decode<Vec<i32>>(qjs_call_json(h, "Counts"))?
+        assert n[0] == 60 && n[1] == 256 && n[2] == 180
+    }
+}
+
+test "a plugin that learns its size late gets a picture of that size" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
+        let dir = std.test.TempDir.new_in(std.path.resolve("testdata") ?? "", "ui_size")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.join(dir, "late.js")?
+        std.sys.write_text(path, "let c = [];\nexport function Initialize() { device.setSize([14, 6]); }\nexport function Render() { c = device.color(13, 5); }\nexport function Color() { return c.join(','); }\n")?
+        let info = PluginInfo { name: "Late", size: [1, 1], has_initialize: true, has_render: true }
+        let st = UiState { plugins: [PluginEntry { path, info, native: false }], running: true }
+        ui_set_effect_spec(mut st, "solid:#ff8000")
+        for _ in 0..3 {
+            ui_live_frame(mut st)
+            Qjs.wait(st.live[0].js)
+        }
+        assert st.live[0].w == 14 && st.live[0].h == 6
+        assert qjs_call_json(st.live[0].js, "Color") == "\"255,128,0\""
+        ui_live_close(mut st)
+    }
+}

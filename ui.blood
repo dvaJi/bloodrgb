@@ -182,6 +182,10 @@ pub enum UiMsg {
     ApplyLcdProfile(str)
     RemoveLcdProfile(str)
     FinishOnboarding
+    /// Brings the SignalRGB setup over, asks about it again, or puts the question away.
+    ImportSignal
+    AskSignal
+    CloseSignal
     ApplyPreset(str)
     PlaylistNext
     PlaylistPrev
@@ -317,6 +321,11 @@ pub struct UiState {
     pub settings_tab: UiSettingsTab = .General
     /// First-run dialog over the page until `FinishOnboarding`.
     pub welcome: bool = false
+    /// The SignalRGB program folder, "" when it is not installed.
+    pub signal_home: str = ""
+    pub signal: UiSignal = .Hidden
+    /// What the import did, a line each.
+    pub signal_notes: Vec<str> = []
     pub sidebar_collapsed: bool = false
     /// Search text shared by the Library and Devices pages.
     pub search_f: ui.TextField = ui.TextField {}
@@ -424,6 +433,12 @@ pub struct UiHtmlEffect {
     pub thumb: Canvas = Canvas { w: 0, h: 0, rgb: [] }
     pub props: Vec<HtmlEffectProp> = []
 }
+
+/// Where the offer to bring a SignalRGB setup over is.
+pub enum UiSignal { Hidden, Asking, Working, Done }
+
+/// The saved layout that keeps the canvas from before a SignalRGB import.
+pub const UI_SIGNAL_BEFORE: str = "before SignalRGB"
 
 /// One option of a macro script or HTML effect. `values` holds the choices of a
 /// "combobox"; every other kind but "boolean" is typed. A number with `max` over `min`
@@ -748,7 +763,7 @@ pub fn ui_persist_on(msg: UiMsg) -> bool {
         .SetBrightness(_) => true,
         .RemoveParam(_) => true,
         .AddParamFromFields => true,
-        .FinishOnboarding => true,
+        .FinishOnboarding | .CloseSignal => true,
         .ToggleCloseToTray => true,
         .PlayHtml(_) => true,
         .EffectNext | .EffectPrev | .HexField { .. } => true,
@@ -793,6 +808,15 @@ pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.
 /// What the strip over the player warns about, "" for nothing.
 pub fn ui_notice(s: UiState) -> str {
     if s.safe { return "bloodrgb did not finish starting twice in a row, so it left your lights alone." }
+    if s.running && ui_light_count(s) == 0u64 {
+        return if s.plugins.is_empty() { "playing, but no plugins are loaded, so no light can change. add them in Settings > Folders." }
+        else { "playing, but no connected light is switched on. look in Devices." }
+    }
+    if s.running {
+        for l in s.live {
+            if l.refused { return "${l.info.name} refuses everything its plugin sends, so its lights cannot change." }
+        }
+    }
     if s.rivals.is_empty() { return "" }
     let names = ""
     for r in s.rivals { names = if names.is_empty() { r.clone() } else { "${names}, ${r}" } }
@@ -2243,6 +2267,13 @@ pub fn ui_apply(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> bo
             s.welcome = false
             false
         },
+        .ImportSignal => { s.signal = .Working; false },
+        .AskSignal => { s.settings_open = false; s.signal = .Asking; false },
+        .CloseSignal => {
+            s.settings.signal_asked = true
+            s.signal = .Hidden
+            false
+        },
         .EffectNext => { ui_step_effect(mut s, 1u64); false },
         .EffectPrev => { ui_step_effect(mut s, UI_EFFECT_SPECS.len() - 1u64); false },
         .DragBrightness(v) => { s.brightness = clamp_brightness(v); false },
@@ -2411,6 +2442,7 @@ priv fn ui_bus_targets(mut s: UiState, path: str, info: PluginInfo) -> Vec<UiBus
 /// The HID device a plugin renders to; `sim` with an empty path when none matches.
 struct UiHidTarget {
     path: str = ""
+    group: str = "",
     vid: i32 = 0
     pid: i32 = 0
     iface: i32 = 0
@@ -2427,6 +2459,7 @@ priv fn ui_hid_targets(s: UiState, info: PluginInfo) -> Vec<UiHidTarget> {
         if info_matches_device(info, d) && (out.is_empty() || info.has_validate) {
             out.push(UiHidTarget {
                 path: d.path.clone(),
+                group: d.group.clone(),
                 vid: d.vendor_id.to_i32(),
                 pid: d.product_id.to_i32(),
                 iface: d.interface,
@@ -2496,6 +2529,8 @@ pub struct UiLive {
     pub has_shutdown: bool = true
     /// Writes the JS host had reported at the last frame.
     pub writes: u64 = 0u64
+    /// The device has refused all of them.
+    pub refused: bool = false
     /// The face on its LCD (0 when the lighting is) and what it was opened for.
     pub lcd: i64 = 0i64
     pub lcd_key: str = ""
@@ -2545,6 +2580,139 @@ priv fn ui_lcd_sense(mut s: UiState) needs { Providers } {
         let t = temperatures()
         s.celsius = if t.len() > 0u64 { t[0].celsius } else { -1 }
     }
+}
+
+/// Takes the devices of `setup` that are connected into the settings: where they are on
+/// the canvas, how many LEDs their headers have, and their plugins' own settings. Returns
+/// the names of the plugins that will light them.
+pub fn ui_signal_devices(mut s: UiState, setup: SignalSetup, sources: Vec<(str, str)>) -> Vec<str> {
+    let lit: Vec<str> = []
+    let first: Option<u64> = .None
+    for d in ui_unique_devices(s) {
+        if d.plugin is .Some(i) {
+            let info = s.plugins[i].info.clone()
+            if lit.contains(info.name) { continue }
+            lit.push(info.name.clone())
+            if first is .None { first = .Some(i) }
+        }
+    }
+    if lit.is_empty() { return lit }
+    // Keeps what was set up before, to go back to.
+    if !s.settings.layout.entries.is_empty() {
+        s.settings.layouts.retain(|l: NamedLayout| { l.name != UI_SIGNAL_BEFORE })
+        s.settings.layouts.push(NamedLayout { name: UI_SIGNAL_BEFORE.clone(), layout: s.settings.layout.clone() })
+    }
+    // The same shape as SignalRGB's canvas.
+    let layout = Layout { global_w: SIGNAL_W / 5, global_h: SIGNAL_H / 5, entries: [] }
+    for i in 0..s.plugins.len() {
+        let info = s.plugins[i].info.clone()
+        if !lit.contains(info.name) { continue }
+        for p in setup.places {
+            if signal_ids(p.name) is .Some(ids) && ui_match_ids(info, ids.0, ids.1) {
+                let scale = (if p.scale > 0.0 { p.scale } else { info.default_scale }) / 5.0
+                layout.entries.push(LayoutEntry { device: info.name.clone(), x: p.x / 5, y: p.y / 5, scale: if scale > 0.0 { scale } else { 1.0 } })
+                break
+            }
+        }
+        let source = ""
+        for (name, text) in sources { if name == info.name { source = text.clone() } }
+        for d in setup.devices {
+            if signal_ids(d.name) is .Some(ids) && ui_match_ids(info, ids.0, ids.1) {
+                for (name, value) in d.values {
+                    let leds = signal_header_leds(value)
+                    if leds > 0 { ui_signal_param(mut s, info.name, "${CHANNEL_PARAM}${name}", "${leds}") }
+                    else if source.contains("\"${name}\"") && !value.starts_with("[") && !value.starts_with("{") {
+                        ui_signal_param(mut s, info.name, name, signal_literal(value))
+                    }
+                }
+            }
+        }
+    }
+    s.settings.layout = layout
+    s.settings.layout_name = ""
+    s.layout_sel = 0u64
+    if first is .Some(i) { s.plugin_choice = i }
+    lit
+}
+
+priv fn ui_signal_param(mut s: UiState, plugin: str, property: str, value: str) {
+    for i in 0..s.settings.params.len() {
+        if s.settings.params[i].plugin == plugin && s.settings.params[i].property == property {
+            s.settings.params[i].value = value.clone()
+            return
+        }
+    }
+    s.settings.params.push(ParamOverride { plugin: plugin.clone(), property: property.clone(), value: value.clone() })
+}
+
+/// Adds SignalRGB's effects that work here, with their settings, and plays the selected
+/// one, or the rainbow when that one does not work. Returns how many were added.
+pub fn ui_signal_effects(mut s: UiState, setup: SignalSetup, effects: Vec<SignalEffect>) -> u64 needs { std.sys.Fs, HtmlFx } {
+    let n: u64 = 0
+    let play = ""
+    for e in effects {
+        if signal_effect_needs_engine(std.sys.Fs.read_text(e.path) ?? "") { continue }
+        n += 1u64
+        if !s.settings.html_effects.contains(e.path) {
+            s.settings.html_effects.push(e.path.clone())
+            s.html.push(ui_html_load(e.path))
+        }
+        if e.name == setup.effect { play = e.path.clone() }
+        let props: Vec<HtmlEffectProp> = []
+        for h in s.html { if h.path == e.path { props = h.props.clone() } }
+        for saved in setup.effects {
+            if saved.name != e.name { continue }
+            for (name, value) in saved.values {
+                for p in props {
+                    if p.property != name { continue }
+                    s.settings.html_params.retain(|o: ParamOverride| { o.plugin != e.path || o.property != name })
+                    s.settings.html_params.push(ParamOverride { plugin: e.path.clone(), property: name.clone(), value: value.clone() })
+                    break
+                }
+            }
+        }
+    }
+    ui_set_effect_spec(mut s, if play.is_empty() { "rainbow" } else { "html:${play}" })
+    s.html_opts_for = ""
+    ui_html_sync(mut s)
+    if play.is_empty() && !setup.effect_name.is_empty() {
+        s.signal_notes.push("${setup.effect_name} needs SignalRGB's live sound or screen data, which bloodrgb does not have for HTML effects. rainbow plays instead.")
+    }
+    n
+}
+
+/// Brings the SignalRGB setup over, then tells in `s.signal_notes` what came along.
+priv fn ui_signal_import(mut s: UiState) needs { Desktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, Hid, Qjs, Native, HtmlFx, Sys } {
+    let setup = signal_setup(SIGNAL_KEY)
+    s.signal_notes = []
+    let folders: Vec<str> = ["${s.signal_home}/Plugins"]
+    let mine: Vec<str> = []
+    collect_files("${setup.user_dir}/Plugins", ".js", mut mine)
+    if !mine.is_empty() { folders.push("${setup.user_dir}/Plugins") }
+    for f in folders { if !s.plugin_dirs.contains(f) { s.plugin_dirs.push(f.clone()) } }
+    s.settings.plugin_dirs = s.plugin_dirs.clone()
+    ui_refresh(mut s)
+    let sources: Vec<(str, str)> = []
+    for d in ui_unique_devices(s) {
+        if d.plugin is .Some(i) && !s.plugins[i].native { sources.push((s.plugins[i].info.name.clone(), std.sys.Fs.read_text(s.plugins[i].path) ?? "")) }
+    }
+    let lit = ui_signal_devices(mut s, setup, sources)
+    if lit.is_empty() {
+        s.signal_notes.push("none of SignalRGB's ${s.plugins.len()} plugins matches a connected device.")
+    } else {
+        let names = ""
+        for n in lit { names = if names.is_empty() { n.clone() } else { "${names}, ${n}" } }
+        s.signal_notes.push("will light: ${names}.")
+    }
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
+    let cache = "${base.replace("\\", "/")}/WhirlwindFX/SignalRgb/cache/effects"
+    let n = ui_signal_effects(mut s, setup, signal_effects(s.signal_home, cache, setup.user_dir.replace("\\", "/")))
+    s.signal_notes.push("effects in your Library: ${n}, with their settings.")
+    if setup.brightness >= 0 { s.brightness = clamp_brightness(setup.brightness) }
+    s.signal_notes.push("memory and graphics cards stay off. switch them on in Devices.")
+    s.rivals = rgb_programs_in(process_names())
+    if s.rivals.contains("SignalRGB") { s.signal_notes.push("SignalRGB is open. close it before you press play, or both will drive the lights.") }
+    s.signal = .Done
 }
 
 /// Everything that can change which plugins should be open, cheap enough to compare
@@ -2609,7 +2777,11 @@ priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bu
     }
     let opened = false
     let src: Vec<u8> = if s.plugins[i].native { [] } else { read_exact_bytes(path) }
+    // A plugin drives a whole device: it starts on the first part it accepts and reaches
+    // the others with `set_endpoint`.
+    let begun: Vec<str> = []
     for t in ui_hid_targets(s, info) {
+        if !t.group.is_empty() && begun.contains(t.group) { continue }
         let live = UiLive { info: info.clone(), has_render: info.has_render, has_shutdown: info.has_shutdown }
         if info.size.len() >= 2 {
             live.w = info.size[0]
@@ -2644,6 +2816,7 @@ priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bu
             Qjs.free_host(h)
             continue
         }
+        begun.push(t.group.clone())
         if info.has_initialize { let _ = qjs_start(h, "Initialize") }
         live.js = h
         s.live.push(live)
@@ -2766,6 +2939,12 @@ pub fn ui_live_frame(mut s: UiState)
     for i in 0..s.live.len() {
         let h = s.live[i].js
         if if h != 0i64 { Qjs.busy(h) == 1 } else { Native.play_busy(s.live[i].native) == 1 } { continue }
+        // A plugin may only know its size once it has met the device.
+        if h != 0i64 {
+            let (dw, dh) = qjs_device_size(h, (s.live[i].w, s.live[i].h))
+            s.live[i].w = dw
+            s.live[i].h = dh
+        }
         let lw = s.live[i].w
         let lh = s.live[i].h
         // The screen fills each device; everything else follows the layout.
@@ -2780,6 +2959,7 @@ pub fn ui_live_frame(mut s: UiState)
             let total = Qjs.write_count(h)
             if total > s.live[i].writes { s.writes += total - s.live[i].writes }
             s.live[i].writes = total
+            s.live[i].refused = total > 0u64 && Qjs.write_fails(h) == total
             qjs_set_canvas(h, canvas.rgb, lw, lh)
             ui_live_lcd(mut s, i)
             if s.live[i].has_render { let _ = qjs_start(h, "Render") }
@@ -3021,6 +3201,8 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         settings.plugin_dirs = full
         save_settings_at(ui_settings_path(), settings)
     }
+    let home = signal_home(signal_root())
+    signal_follow_settings(mut settings, signal_root(), home)
     let default_dirs = default_plugin_dirs(app_exe_dir(), config_dir())
     let dirs: Vec<str> = if settings.plugin_dirs.len() > 0u64 { settings.plugin_dirs.clone() } else { default_dirs.clone() }
     if !background && splash_enabled() {
@@ -3051,6 +3233,8 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         macros: load_bindings_at(bindings_path()),
         inputs_dir: std.path.join(std.path.join(app_exe_dir(), "Macroscripts"), "Inputs"),
         welcome: !settings.onboarding_done,
+        signal: if home.is_empty() || settings.signal_asked { .Hidden } else { .Asking },
+        signal_home: home,
         net_error: if netleds is .None { UI_NET_BROKEN.clone() } else { "" },
         netleds: netleds ?? NetLedStore {},
         fusion_boards: if safe { [] } else { fusion2_find_devices() },
@@ -3124,6 +3308,13 @@ priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, backgrou
                 |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
         }
         ui_exchange(mut state, post, mut sent)
+        if state.signal is .Working {
+            ui_signal_import(mut state)
+            ui_persist_settings_at(mut state, ui_settings_path())
+            // Draws the change.
+            let _ = runner.send(mut state, ui.app.MAIN, .DragBrightness(state.brightness),
+                |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
+        }
         // The dialog and the tray wake this thread, so they are seen here at once.
         if !(state.pick is .None) {
             if app_picked() is .Some(path) {

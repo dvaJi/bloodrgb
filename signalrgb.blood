@@ -1,0 +1,222 @@
+/// Brings a SignalRGB setup over: where its plugins and effects are, and what its
+/// registry settings say about devices, headers, effects and brightness. It only reads;
+/// nothing of SignalRGB is changed or copied.
+namespace bloodrgb
+
+/// Where SignalRGB keeps its settings, under the current user.
+pub const SIGNAL_KEY: str = r"Software\WhirlwindFX\SignalRgb"
+/// The canvas SignalRGB places devices on.
+pub const SIGNAL_W: i32 = 320
+pub const SIGNAL_H: i32 = 200
+/// A parameter with this prefix is the LED count of the channel named after it.
+pub const CHANNEL_PARAM: str = "channel:"
+
+/// The values under one registry key; `name` is the key's own.
+pub struct SignalValues {
+    pub name: str = ""
+    pub values: Vec<(str, str)> = []
+}
+
+/// Where a device is on SignalRGB's canvas; `scale` is 0 when it was never changed.
+pub struct SignalPlace {
+    pub name: str = ""
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub scale: f64 = 0.0
+}
+
+/// What was read from SignalRGB's settings. Devices are named "vid:pid:instance".
+pub struct SignalSetup {
+    pub effect: str = ""
+    pub effect_name: str = ""
+    pub brightness: i32 = -1
+    pub user_dir: str = ""
+    pub effects: Vec<SignalValues> = []
+    pub devices: Vec<SignalValues> = []
+    pub places: Vec<SignalPlace> = []
+}
+
+/// An HTML effect file, and the name its settings are kept under.
+pub struct SignalEffect {
+    pub name: str = ""
+    pub path: str = ""
+}
+
+/// One registry key under the current user: the names of its subkeys, and its values as
+/// text (a color as "#rrggbb"). Values of other kinds are left out.
+pub fn registry_read(key: str) -> (Vec<str>, Vec<(str, str)>) needs { Desktop } {
+    let keys: Vec<str> = []
+    let values: Vec<(str, str)> = []
+    let buf = Vec.filled<u8>(1048576u64, 0u8)
+    let n: i32 = 0
+    provide { std.mem.Arena } { n = Desktop.reg_list(std.ffi.CStr.from_str(key) ?? c"", mut buf) }
+    if n <= 0 { return (keys, values) }
+    for line in (std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) ?? "").split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split("\t") { parts.push(p.clone()) }
+        if parts.len() == 2u64 && parts[0] == "K" { keys.push(parts[1].clone()) }
+        if parts.len() == 3u64 && parts[0] == "V" { values.push((parts[1].clone(), parts[2].clone())) }
+    }
+    (keys, values)
+}
+
+priv fn signal_value(values: Vec<(str, str)>, name: str) -> str {
+    for (n, v) in values { if n == name { return v.clone() } }
+    ""
+}
+
+/// Reads SignalRGB's settings under `key` (`SIGNAL_KEY` outside tests).
+pub fn signal_setup(key: str) -> SignalSetup needs { Desktop } {
+    let out = SignalSetup {}
+    out.user_dir = signal_value(registry_read(key).1, "UserDirectory")
+    let selected = registry_read("${key}\\effects\\selected").1
+    out.effect = signal_value(selected, "id")
+    out.effect_name = signal_value(selected, "name")
+    let bright = signal_value(registry_read("${key}\\layouts").1, "brightness")
+    out.brightness = std.num.parse_i32(bright) ?? -1
+    for name in registry_read("${key}\\effects").0 {
+        if name == "selected" { continue }
+        out.effects.push(SignalValues { name: name.clone(), values: registry_read("${key}\\effects\\${name}").1 })
+    }
+    for name in registry_read("${key}\\devices").0 {
+        out.devices.push(SignalValues { name: name.clone(), values: registry_read("${key}\\devices\\${name}").1 })
+    }
+    for name in registry_read("${key}\\lighting\\endpoint").0 {
+        let base = "${key}\\lighting\\endpoint\\${name}"
+        let at = registry_read("${base}\\position").1
+        let x: Option<i32> = try std.num.parse_i32(signal_value(at, "x"))
+        let y: Option<i32> = try std.num.parse_i32(signal_value(at, "y"))
+        if x is .Some(px) && y is .Some(py) {
+            out.places.push(SignalPlace { name: name.clone(), x: px, y: py, scale: signal_scale(signal_value(registry_read(base).1, "scale")) })
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct SignalScale { x: f64 = 0.0 }
+
+/// The scale in `{"x":18.1,"y":18.1}`, 0 when there is none.
+pub fn signal_scale(text: str) -> f64 {
+    if text.is_empty() { return 0.0 }
+    let read = std.json.decode<SignalScale>(text) ?? SignalScale {}
+    if std.f64.is_finite(read.x) && read.x > 0.0 { read.x } else { 0.0 }
+}
+
+/// The USB ids in "vid:pid:instance"; a part of a device, which has a fourth field, and
+/// anything else give `.None`.
+pub fn signal_ids(name: str) -> Option<(u32, u32)> {
+    let parts: Vec<str> = []
+    for p in name.split(":") { parts.push(p.clone()) }
+    if parts.len() != 3u64 { return .None }
+    let vid = signal_hex(parts[0])
+    let pid = signal_hex(parts[1])
+    if vid == 0u32 || pid == 0u32 { .None } else { .Some((vid, pid)) }
+}
+
+priv fn signal_hex(text: str) -> u32 {
+    if text.len() != 4u64 { return 0u32 }
+    let n = 0u32
+    for b in std.bytes.of_str(std.text.ascii_lower_str(text)) {
+        let d: u32 = if b >= 48u8 && b <= 57u8 { b.to_u32() - 48u32 } else if b >= 97u8 && b <= 102u8 { b.to_u32() - 87u32 } else { return 0u32 }
+        n = n * 16u32 + d
+    }
+    n
+}
+
+@derive(std.Json)
+priv struct SignalPart { LedCount: i32 = 0 }
+
+/// The LEDs on a header, from the list of parts SignalRGB keeps for it; 0 when `text`
+/// is not such a list.
+pub fn signal_header_leds(text: str) -> i32 {
+    if !text.starts_with("[{") { return 0 }
+    let parts: Vec<SignalPart> = std.json.decode<Vec<SignalPart>>(text) ?? []
+    let n: i64 = 0i64
+    for p in parts { if p.LedCount > 0 { n += p.LedCount.to_i64() } }
+    if n > 2048i64 { 2048 } else { n.to_i32() }
+}
+
+/// `text` as the JSON a parameter is kept as.
+pub fn signal_literal(text: str) -> str {
+    if text == "true" || text == "false" { return text.clone() }
+    let read: Option<f64> = try std.num.parse_f64(text)
+    if read is .Some(n) && std.f64.is_finite(n) { return text.clone() }
+    std.json.encode<str>(text.clone())
+}
+
+/// The numbers of "app-2.5.86", so versions compare by value and not as text.
+priv fn signal_version(name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !name.starts_with("app-") { return out }
+    for p in name[4u64..].clone().split(".") { out.push(std.num.parse_u32(p) ?? 0u32) }
+    out
+}
+
+/// The program folder of the newest SignalRGB in `root`, "" when it is not installed.
+pub fn signal_home(root: str) -> str needs { std.sys.Fs } {
+    let best: Vec<u32> = []
+    let out = ""
+    for e in std.sys.Fs.list(root) ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .Dir) { continue }
+        let v = signal_version(e.name)
+        let newer = false
+        for i in 0..v.len() {
+            let old = if i < best.len() { best[i] } else { 0u32 }
+            if v[i] != old { newer = v[i] > old; break }
+        }
+        if !newer { continue }
+        let home = "${root}/${e.name}/Signal-x64"
+        if (std.sys.Fs.list("${home}/Plugins") ?? Vec.new<std.sys.DirEntry>()).is_empty() { continue }
+        best = v
+        out = home
+    }
+    out
+}
+
+/// `root` of `signal_home` on this computer.
+pub fn signal_root() -> str needs { std.sys.Env } {
+    "${(std.sys.Env.var("LOCALAPPDATA") ?? ".").replace("\\", "/")}/VortxEngine"
+}
+
+/// SignalRGB moves to a new folder with each update. Points `path` at `home` when it is
+/// in the folder of another version.
+pub fn signal_follow(path: str, root: str, home: str) -> str {
+    let start = "${root}/app-"
+    if home.is_empty() || !path.starts_with(start) || path.starts_with("${home}/") { return path.clone() }
+    let mark = "/Signal-x64/"
+    let at: Option<u64> = try path.find(mark)
+    if at is .Some(i) { "${home}/${path[i + mark.len()..]}" } else { path.clone() }
+}
+
+/// Moves every saved path of `settings` to the SignalRGB version in `home`.
+pub fn signal_follow_settings(mut settings: Settings, root: str, home: str) {
+    for i in 0..settings.plugin_dirs.len() { settings.plugin_dirs[i] = signal_follow(settings.plugin_dirs[i], root, home) }
+    for i in 0..settings.html_effects.len() { settings.html_effects[i] = signal_follow(settings.html_effects[i], root, home) }
+    for i in 0..settings.html_params.len() { settings.html_params[i].plugin = signal_follow(settings.html_params[i].plugin, root, home) }
+    if settings.effect.starts_with("html:") { settings.effect = "html:${signal_follow(settings.effect[5u64..].clone(), root, home)}" }
+}
+
+/// The HTML effects SignalRGB has: its own, the downloaded ones and the user's.
+pub fn signal_effects(home: str, cache: str, user_dir: str) -> Vec<SignalEffect> needs { std.sys.Fs } {
+    let out: Vec<SignalEffect> = []
+    for e in std.sys.Fs.list(cache) ?? Vec.new<std.sys.DirEntry>() {
+        let path = "${cache}/${e.name}/effect.html"
+        if e.kind is .Dir && !(std.sys.Fs.read_text(path) ?? "").is_empty() { out.push(SignalEffect { name: e.name.clone(), path }) }
+    }
+    let files: Vec<str> = []
+    if !user_dir.is_empty() { collect_files("${user_dir}/Effects", ".html", mut files) }
+    collect_files("${home}/Effects", ".html", mut files)
+    for f in files {
+        let path = f.replace("\\", "/")
+        let name = path.clone()
+        let cut: Option<u64> = try path.rfind("/")
+        if cut is .Some(at) { name = path[at + 1u64..].clone() }
+        out.push(SignalEffect { name, path })
+    }
+    out
+}
+
+/// Whether an effect asks SignalRGB for live sound, screen or sensor data, which
+/// bloodrgb does not give to HTML effects: it would stay dark.
+pub fn signal_effect_needs_engine(text: str) -> bool { text.contains("engine.") }
