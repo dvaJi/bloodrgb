@@ -1916,6 +1916,7 @@ pub fn ui_html_load(path: str) -> UiHtmlEffect needs { std.sys.Fs, HtmlFx } {
     out.props = e.props.clone()
     let h = html_effect_open(e)
     if h == 0i64 { return out }
+    HtmlFx.demo_sound(h)
     // Many effects start from black, so let it run for a moment.
     for _ in 0..30 { out.thumb = html_effect_frame(h, 16, 8) }
     HtmlFx.free(h)
@@ -2564,6 +2565,7 @@ pub fn ui_lcd_preview(mut s: UiState) needs { std.sys.Fs, HtmlFx } {
     s.lcd_shot = Canvas { w: 0, h: 0, rgb: [] }
     let h = lcd_face_open(p.face, 320, 320)
     if h == 0i64 { return }
+    HtmlFx.demo_sound(h)
     // HTML pages often start from black, so let them run for a moment.
     let warm: u32 = if p.face.starts_with(LCD_FACE_HTML) { 29u32 } else { 1u32 }
     for _ in 0u32..warm { let _ = html_effect_frame(h, 8, 8) }
@@ -2676,7 +2678,7 @@ pub fn ui_signal_effects(mut s: UiState, setup: SignalSetup, effects: Vec<Signal
     s.html_opts_for = ""
     ui_html_sync(mut s)
     if play.is_empty() && !setup.effect_name.is_empty() {
-        s.signal_notes.push("${setup.effect_name} needs SignalRGB's live sound or screen data, which bloodrgb does not have for HTML effects. rainbow plays instead.")
+        s.signal_notes.push("${setup.effect_name} needs SignalRGB's screen or sensor data, which bloodrgb does not have for HTML effects. rainbow plays instead.")
     }
     n
 }

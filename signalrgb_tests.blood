@@ -103,7 +103,7 @@ test "importing effects keeps their settings and skips the ones that need Signal
         std.sys.Fs.make_dir_all("/h/Effects/Static") ?? ()
         std.sys.Fs.make_dir_all("/c/-Mabc") ?? ()
         std.sys.write_text("/h/Effects/Static/Plain.html", page)?
-        std.sys.write_text("/c/-Mabc/effect.html", "<head><title>Loud</title></head><script>var a = engine.audio.level;</script>")?
+        std.sys.write_text("/c/-Mabc/effect.html", "<head><title>Loud</title></head><script>var a = engine.zone.hue;</script>")?
         let found = signal_effects("/h", "/c", "")
         assert found.len() == 2u64
         let s = UiState {}
@@ -118,6 +118,11 @@ test "importing effects keeps their settings and skips the ones that need Signal
         assert ui_effect_spec(s).starts_with("html:/h/Effects/Static")
         assert s.settings.html_effects.len() == 1u64 && s.settings.html_params.len() == 1u64
     }
+}
+
+test "effects that listen come along, ones that look at the screen do not" {
+    assert !signal_effect_needs_engine("let f = new Uint8Array(engine.audio.freq); engine.audio.level")
+    assert signal_effect_needs_engine("engine.audio.level + engine.zone.hue")
 }
 
 test "the SignalRGB question is asked once" {

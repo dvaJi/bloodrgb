@@ -362,6 +362,8 @@ extern service HtmlFx {
     fn new(script: std.ffi.CStr, props: std.ffi.CStr, w: i32, h: i32) -> i64 = "htmlfx_new"
     fn frame(h: i64, mut out: [u8], w: i32, hh: i32) -> i32 = "htmlfx_frame"
     fn set_prop(h: i64, name: std.ffi.CStr, lit: std.ffi.CStr) -> i32 = "htmlfx_set_prop"
+    /// From now on `h` hears a made-up chord instead of the PC, for still pictures.
+    fn demo_sound(h: i64) = "htmlfx_demo_sound"
     fn free(h: i64) = "htmlfx_free"
     fn error(h: i64, mut out: [u8]) -> i32 = "htmlfx_error"
 }

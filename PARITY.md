@@ -342,7 +342,11 @@ Everything else is listed for later waves.
 - [x] import from an installed SignalRGB (`signalrgb.blood`): offered once, and again from Settings > Folders; plugins
       and effects stay in its folder and follow its updates; positions, header LED counts (`channel:NAME` parameter),
       effect settings and brightness are copied; [~] not taken: memory (left off), playlists, macros, LCD faces,
-      cooling, separate positions of headers and zones, and effects that use `engine.*` (live sound, screen, sensors)
+      cooling, separate positions of headers and zones, and effects that use `engine.*` other than `engine.audio` (screen, sensors)
+- [x] `engine.audio` for HTML effects (`level`, `density`, `freq`): WASAPI loopback of the default playback device,
+      listening only while an effect asks (`vendor/audio_win.c`); `freq` is linear, 47 Hz per value, at most 127, a scale
+      worked out from SignalRGB's own effects; with it `Path2D`, `DOMMatrix`, `getTransform` and `clip` (to the path's
+      bounding box) in the canvas
 - [x] one copy of a plugin drives a whole HID device: `device.set_endpoint` switches between its collections,
       `getHidEndpoints` lists them, `getDeviceInfo().product` is the real name, `send_report`/`get_report` are feature
       reports (output ones where a collection has none); accepted in full by an Ajazz AK820, a wired Logitech

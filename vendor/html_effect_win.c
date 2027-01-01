@@ -138,6 +138,8 @@ typedef struct {
     char font_family[64];
     char font_str[96];
     int32_t text_align;    // 0 left/start, 1 right/end, 2 center
+    // Pixels that may change, x0 <= x < x1: the box around every clip() path.
+    int32_t clip_x0, clip_y0, clip_x1, clip_y1;
     int32_t text_baseline; // 0 alphabetic,1 top,2 hanging,3 middle,4 bottom,5 ideographic
 } GState;
 
@@ -240,6 +242,9 @@ typedef struct HtmlFx {
     int32_t fam_n;
     FontEnt font_cache[HTMLFX_MAX_FONTC];
     int32_t font_n;
+    char *held; // the current path while a Path2D is drawn: points, then subpaths
+    int32_t held_npts, held_nsubs, held_cur;
+    int32_t demo; // engine.audio is made up: this run is for a still picture
 } HtmlFx;
 
 // ------------------------------------------------------------------ helpers
@@ -875,10 +880,12 @@ static void state_init(GState *s) {
     snprintf(s->font_str, sizeof s->font_str, "%s", "10px sans-serif");
     s->text_align = 0;
     s->text_baseline = 0;
+    s->clip_x1 = s->clip_y1 = HTMLFX_MAX_DIM;
 }
 
 static inline void blend_px(HtmlFx *h, int32_t x, int32_t y, uint8_t sr, uint8_t sg, uint8_t sb,
                             uint8_t sa8, double galpha) {
+    if (x < h->st.clip_x0 || y < h->st.clip_y0 || x >= h->st.clip_x1 || y >= h->st.clip_y1) return;
     if (x < 0 || y < 0 || x >= h->w || y >= h->h) return;
     double sa = ((double)sa8 / 255.0) * galpha;
     if (sa <= 0.0) return;
@@ -901,6 +908,7 @@ static inline void blend_px(HtmlFx *h, int32_t x, int32_t y, uint8_t sr, uint8_t
 }
 
 static inline void clear_px(HtmlFx *h, int32_t x, int32_t y) {
+    if (x < h->st.clip_x0 || y < h->st.clip_y0 || x >= h->st.clip_x1 || y >= h->st.clip_y1) return;
     if (x < 0 || y < 0 || x >= h->w || y >= h->h) return;
     uint8_t *p = h->fb + ((size_t)y * (size_t)h->w + (size_t)x) * 4;
     p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0;
@@ -2137,6 +2145,71 @@ static JSValue js_fx_stroke(JSContext *ctx, JSValueConst th, int argc, JSValueCo
     return JS_UNDEFINED;
 }
 
+// __htmlfx_hold_path(1) puts the current path aside and starts an empty one;
+// __htmlfx_hold_path(0) brings it back. For drawing a Path2D.
+static JSValue js_fx_hold_path(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
+    (void)th;
+    HtmlFx *h = fx_of(ctx);
+    if (!h) return JS_UNDEFINED;
+    if (arg_num(ctx, argc, argv, 0, 0.0) != 0.0) {
+        size_t pts = (size_t)h->path_npts * sizeof(PathPt), subs = (size_t)h->path_nsubs * sizeof(PathSub);
+        free(h->held);
+        h->held = (char *)malloc(pts + subs + 1u);
+        if (!h->held) return JS_UNDEFINED;
+        memcpy(h->held, h->path_pts, pts);
+        memcpy(h->held + pts, h->path_subs, subs);
+        h->held_npts = h->path_npts;
+        h->held_nsubs = h->path_nsubs;
+        h->held_cur = h->path_cur;
+        path_reset(h);
+    } else if (h->held) {
+        size_t pts = (size_t)h->held_npts * sizeof(PathPt);
+        memcpy(h->path_pts, h->held, pts);
+        memcpy(h->path_subs, h->held + pts, (size_t)h->held_nsubs * sizeof(PathSub));
+        h->path_npts = h->held_npts;
+        h->path_nsubs = h->held_nsubs;
+        h->path_cur = h->held_cur;
+        free(h->held);
+        h->held = NULL;
+    }
+    return JS_UNDEFINED;
+}
+
+// __htmlfx_clip(): from now on only the box around the current path is drawn in.
+static JSValue js_fx_clip(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
+    (void)th; (void)argc; (void)argv;
+    HtmlFx *h = fx_of(ctx);
+    if (!h) return JS_UNDEFINED;
+    GState *s = &h->st;
+    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (int32_t i = 0; i < h->path_npts; i++) {
+        double x = h->path_pts[i].x, y = h->path_pts[i].y;
+        double dx = s->a * x + s->c * y + s->e, dy = s->b * x + s->d * y + s->f;
+        if (!(fabs(dx) < 1e8) || !(fabs(dy) < 1e8)) return JS_UNDEFINED;
+        x0 = fmin(x0, dx); x1 = fmax(x1, dx);
+        y0 = fmin(y0, dy); y1 = fmax(y1, dy);
+    }
+    if (x0 > x1) x0 = y0 = x1 = y1 = 0.0; // an empty path leaves nothing
+    int32_t cx0 = (int32_t)floor(x0 + 0.5), cy0 = (int32_t)floor(y0 + 0.5);
+    int32_t cx1 = (int32_t)floor(x1 + 0.5), cy1 = (int32_t)floor(y1 + 0.5);
+    if (cx0 > s->clip_x0) s->clip_x0 = cx0;
+    if (cy0 > s->clip_y0) s->clip_y0 = cy0;
+    if (cx1 < s->clip_x1) s->clip_x1 = cx1;
+    if (cy1 < s->clip_y1) s->clip_y1 = cy1;
+    return JS_UNDEFINED;
+}
+
+// __htmlfx_get_transform() -> [a, b, c, d, e, f]
+static JSValue js_fx_get_transform(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
+    (void)th; (void)argc; (void)argv;
+    HtmlFx *h = fx_of(ctx);
+    JSValue a = JS_NewArray(ctx);
+    if (!h) return a;
+    const double m[6] = {h->st.a, h->st.b, h->st.c, h->st.d, h->st.e, h->st.f};
+    for (uint32_t i = 0; i < 6u; i++) JS_SetPropertyUint32(ctx, a, i, JS_NewFloat64(ctx, m[i]));
+    return a;
+}
+
 static JSValue js_fx_save(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
     (void)th; (void)argc; (void)argv;
     HtmlFx *h = fx_of(ctx);
@@ -2640,6 +2713,37 @@ static JSValue js_fx_measure_text(JSContext *ctx, JSValueConst th, int argc, JSV
     return JS_NewFloat64(ctx, w);
 }
 
+// ------------------------------------------------------------------ engine.audio
+
+// vendor/audio_win.c: what the PC is playing.
+void audio_hear(double *level, double *density, uint8_t *freq);
+
+// __htmlfx_audio(0 level | 1 density | 2 frequencies)
+static JSValue js_fx_audio(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
+    (void)th;
+    HtmlFx *h = (HtmlFx *)JS_GetContextOpaque(ctx);
+    int32_t what = 0;
+    double level = -8.0, density = 0.3;
+    uint8_t freq[200];
+    if (argc > 0) JS_ToInt32(ctx, &what, argv[0]);
+    if (h && h->demo) {
+        // Still pictures show a made-up chord, and nobody listens for them.
+        for (int i = 0; i < 200; i++) freq[i] = (uint8_t)(110.0 * exp(-i / 40.0) * (0.55 + 0.45 * cos(i * 0.9)));
+    } else {
+        audio_hear(&level, &density, freq);
+    }
+    if (what == 0) return JS_NewFloat64(ctx, level);
+    if (what == 1) return JS_NewFloat64(ctx, density);
+    JSValue a = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < 200u; i++) JS_SetPropertyUint32(ctx, a, i, JS_NewInt32(ctx, freq[i]));
+    return a;
+}
+
+void htmlfx_demo_sound(int64_t hh) {
+    HtmlFx *h = (HtmlFx *)(intptr_t)hh;
+    if (h) h->demo = 1;
+}
+
 // ------------------------------------------------------------------ bootstrap JS
 
 static const char HTMLFX_BOOTSTRAP_JS[] =
@@ -2659,6 +2763,11 @@ static const char HTMLFX_BOOTSTRAP_JS[] =
     "  G.clearInterval = noop;\n"
     "  G.setLineDash = noop;\n"
     "  G.alert = noop;\n"
+    "  G.engine = { audio: {\n"
+    "    get level() { return G.__htmlfx_audio(0); },\n"
+    "    get density() { return G.__htmlfx_audio(1); },\n"
+    "    get freq() { return G.__htmlfx_audio(2); },\n"
+    "  } };\n"
     "  G.window = G;\n"
     "  G.self = G;\n"
     "\n"
@@ -2755,9 +2864,31 @@ static const char HTMLFX_BOOTSTRAP_JS[] =
     "  ctx.arcTo = function (x1, y1, x2, y2, r) { G.__htmlfx_arc_to(+x1 || 0, +y1 || 0, +x2 || 0, +y2 || 0, +r || 0); };\n"
     "  ctx.quadraticCurveTo = function (cpx, cpy, x, y) { G.__htmlfx_quadratic_curve_to(+cpx || 0, +cpy || 0, +x || 0, +y || 0); };\n"
     "  ctx.bezierCurveTo = function (c1x, c1y, c2x, c2y, x, y) { G.__htmlfx_bezier_curve_to(+c1x || 0, +c1y || 0, +c2x || 0, +c2y || 0, +x || 0, +y || 0); };\n"
-    "  ctx.fill = function (rule) { G.__htmlfx_fill(rule === 'evenodd' ? 1 : 0); };\n"
-    "  ctx.stroke = function () { G.__htmlfx_stroke(); };\n"
-    "  ctx.clip = noop;\n"
+    "  // A Path2D keeps its calls and repeats them on the canvas to be drawn.\n"
+    "  class Path2D {\n"
+    "    constructor(p) { this.calls = p instanceof Path2D ? p.calls.slice() : []; }\n"
+    "    addPath(p) { if (p instanceof Path2D) for (const c of p.calls.slice()) this.calls.push(c); }\n"
+    "  }\n"
+    "  for (const n of ['rect', 'roundRect', 'moveTo', 'lineTo', 'closePath', 'arc', 'ellipse', 'arcTo', 'quadraticCurveTo', 'bezierCurveTo']) {\n"
+    "    Path2D.prototype[n] = function (...a) { this.calls.push([n, a]); };\n"
+    "  }\n"
+    "  G.Path2D = Path2D;\n"
+    "  const withPath = function (p, draw) {\n"
+    "    G.__htmlfx_hold_path(1);\n"
+    "    try { for (const [n, a] of p.calls) ctx[n](...a); draw(); } finally { G.__htmlfx_hold_path(0); }\n"
+    "  };\n"
+    "  ctx.fill = function (path, rule) {\n"
+    "    if (!(path instanceof Path2D)) { G.__htmlfx_fill(path === 'evenodd' ? 1 : 0); return; }\n"
+    "    withPath(path, function () { G.__htmlfx_fill(rule === 'evenodd' ? 1 : 0); });\n"
+    "  };\n"
+    "  ctx.stroke = function (path) {\n"
+    "    if (path instanceof Path2D) withPath(path, function () { G.__htmlfx_stroke(); });\n"
+    "    else G.__htmlfx_stroke();\n"
+    "  };\n"
+    "  ctx.clip = function (path) {\n"
+    "    if (path instanceof Path2D) withPath(path, function () { G.__htmlfx_clip(); });\n"
+    "    else G.__htmlfx_clip();\n"
+    "  };\n"
     "  ctx.fillRect = function (x, y, w, h) { G.__htmlfx_fill_rect(+x || 0, +y || 0, +w || 0, +h || 0); };\n"
     "  ctx.clearRect = function (x, y, w, h) { G.__htmlfx_clear_rect(+x || 0, +y || 0, +w || 0, +h || 0); };\n"
     "  ctx.strokeRect = function (x, y, w, h) { G.__htmlfx_stroke_rect(+x || 0, +y || 0, +w || 0, +h || 0); };\n"
@@ -2767,7 +2898,23 @@ static const char HTMLFX_BOOTSTRAP_JS[] =
     "  ctx.scale = function (x, y) { G.__htmlfx_scale(+x || 0, +y || 0); };\n"
     "  ctx.rotate = function (a) { G.__htmlfx_rotate(+a || 0); };\n"
     "  ctx.transform = function (a, b, c, d, e, f) { G.__htmlfx_transform(+a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0); };\n"
-    "  ctx.setTransform = function (a, b, c, d, e, f) { G.__htmlfx_set_transform(+a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0); };\n"
+    "  // The flat matrix: a..f under both of their names.\n"
+    "  class DOMMatrix {\n"
+    "    constructor(m) {\n"
+    "      const v = m && m.length === 6 ? m : m && m.length === 16 ? [m[0], m[1], m[4], m[5], m[12], m[13]] : [1, 0, 0, 1, 0, 0];\n"
+    "      [this.a, this.b, this.c, this.d, this.e, this.f] = v;\n"
+    "    }\n"
+    "  }\n"
+    "  for (const [name, key] of [['m11', 'a'], ['m12', 'b'], ['m21', 'c'], ['m22', 'd'], ['m41', 'e'], ['m42', 'f']]) {\n"
+    "    Object.defineProperty(DOMMatrix.prototype, name, { get() { return this[key]; }, set(v) { this[key] = v; } });\n"
+    "  }\n"
+    "  G.DOMMatrix = DOMMatrix;\n"
+    "  ctx.getTransform = function () { return new DOMMatrix(G.__htmlfx_get_transform()); };\n"
+    "  ctx.setTransform = function (a, b, c, d, e, f) {\n"
+    "    if (a && typeof a === 'object') { ctx.setTransform(a.a, a.b, a.c, a.d, a.e, a.f); return; }\n"
+    "    if (a === undefined) { G.__htmlfx_reset_transform(); return; }\n"
+    "    G.__htmlfx_set_transform(+a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0);\n"
+    "  };\n"
     "  ctx.resetTransform = function () { G.__htmlfx_reset_transform(); };\n"
     "  ctx.putImageData = function (img, dx, dy) {\n"
     "    if (!img) return;\n"
@@ -2890,6 +3037,10 @@ static void install_natives(HtmlFx *h) {
     ADDFN("__htmlfx_draw_image", js_fx_draw_image, 9);
     ADDFN("__htmlfx_fill_text", js_fx_fill_text, 4);
     ADDFN("__htmlfx_stroke_text", js_fx_stroke_text, 4);
+    ADDFN("__htmlfx_audio", js_fx_audio, 1);
+    ADDFN("__htmlfx_hold_path", js_fx_hold_path, 1);
+    ADDFN("__htmlfx_clip", js_fx_clip, 0);
+    ADDFN("__htmlfx_get_transform", js_fx_get_transform, 0);
     ADDFN("__htmlfx_measure_text", js_fx_measure_text, 1);
     ADDFN("__htmlfx_create_linear_gradient", js_fx_create_linear_gradient, 4);
     ADDFN("__htmlfx_create_radial_gradient", js_fx_create_radial_gradient, 6);
@@ -3097,6 +3248,7 @@ void htmlfx_free(int64_t hh) {
     gdip_free_host(h);
     if (h->ctx) JS_FreeContext(h->ctx);
     if (h->rt) JS_FreeRuntime(h->rt);
+    free(h->held);
     free(h->fb);
     free(h);
 }
