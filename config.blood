@@ -36,6 +36,15 @@ pub struct Settings {
     fusion_leds: str = "",
     /// SignalRGB HTML effect files added to the library.
     html_effects: Vec<str> = [],
+    /// Settings changed in an HTML effect: `plugin` is the effect's file.
+    html_params: Vec<ParamOverride> = [],
+    /// Saved canvas layouts; `layout` is the one in use, `layout_name` the saved one it
+    /// came from and `layout_before` the one before that.
+    layouts: Vec<NamedLayout> = [],
+    layout_name: str = "",
+    layout_before: str = "",
+    /// Playlists play in a random order.
+    shuffle: bool = false,
 }
 
 /// Whether to light the plugin, network light or lamp array called `id`.

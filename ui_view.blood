@@ -894,6 +894,7 @@ fn ui_draw_lib_playlist(s: UiState, mut v: ui.View<UiMsg>) {
         ui_section(mut v, "playlist_head", "Playlist", if used { s.playlist.name } else { "effects that take turns while playing." })
         ui_fill_button(mut v, "playlist_add", "Add current effect", p.field, .PlaylistAdd)
         ui_fill_button(mut v, "playlist_open", "Open file", p.field, .Pick(.PlaylistFile))
+        if used { ui_fill_button(mut v, "playlist_shuffle", if s.settings.shuffle { "Shuffle on" } else { "Shuffle off" }, if s.settings.shuffle { p.red } else { p.field }, .ToggleShuffle) }
         if used { ui_fill_button(mut v, "playlist_close", "Stop using", p.field, .PlaylistClose) }
     }
     if !s.playlist_note.is_empty() { ui_note(mut v, "playlist_note", s.playlist_note) }
@@ -1143,7 +1144,8 @@ fn ui_draw_effect_panel(s: UiState, mut v: ui.View<UiMsg>) {
     let spec = ui_effect_spec(s)
     let kind = parse_effect(spec).kind
     let n = if ui_html_path(spec).is_empty() { ui_color_count(kind) } else { 0u64 }
-    if n == 0u64 {
+    if s.html_opts.len() > 0u64 { ui_draw_html_opts(s, mut v, card) }
+    if n == 0u64 && s.html_opts.is_empty() {
         v.col("no_colors", ui.Box { style: card }) { mut v =>
             ui_note(mut v, "text", "this effect picks its own colors.")
         }
@@ -1157,6 +1159,82 @@ fn ui_draw_effect_panel(s: UiState, mut v: ui.View<UiMsg>) {
 }
 
 /// Hue dial, saturation and brightness sliders and a hex field for one color.
+/// The settings an HTML effect brings: sliders, switches, choices and colors.
+fn ui_draw_html_opts(s: UiState, mut v: ui.View<UiMsg>, card: ui.StyleId) {
+    let p = ui_pal()
+    v.col("html_opts", ui.Box { gap: 9.0, style: card }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            v.text("name", "effect settings", ui_ink(mut v, 13.5, UI_FACE_TEXT, p.soft))
+            v.space()
+            ui_link(mut v, "reset", "reset", .ResetHtmlOpts)
+        }
+        for i in 0..s.html_opts.len() {
+            let o = s.html_opts[i]
+            v.col("opt${i}", ui.Box { gap: 4.0 }) { mut v =>
+                let small = ui_ink(mut v, 12.5, UI_FACE_TEXT, p.soft)
+                let text = o.field.value
+                if o.kind == "boolean" {
+                    let on = text == "true"
+                    v.row("line", ui.Box { align: .Center }) { mut v =>
+                        v.text("label", ui_fit(o.label, 30u64), small)
+                        v.space()
+                        ui_switch(mut v, "on", o.label, on, .SetHtmlOpt { i, value: if on { "false" } else { "true" }, commit: true })
+                    }
+                } else if o.kind == "number" && o.max > o.min {
+                    let now = std.f64.clamp(std.num.parse_f64(text.trim()) ?? o.min, o.min, o.max)
+                    v.row("line", ui.Box { align: .Center }) { mut v =>
+                        v.text("label", ui_fit(o.label, 26u64), small)
+                        v.space()
+                        v.text("value", ui_range_text(now, o.max - o.min), ui_ink(mut v, 12.5, UI_FACE_MEDIUM, p.text))
+                    }
+                    let span = o.max - o.min
+                    ui_slider(mut v, "bar", o.label, ((now - o.min) / span).to_f32(), UI_PANEL_W - 26.0, 0.05, p.red, |x, commit|
+                        .SetHtmlOpt { i, value: ui_range_text(o.min + x.to_f64() * span, span), commit })
+                } else if o.values.len() > 0u64 {
+                    v.text("label", ui_fit(o.label, 34u64), small)
+                    for k in 0..o.values.len() {
+                        let on = o.values[k] == text
+                        let st = v.style(ui.Style {
+                            font: ui.Font.sized(13.0, UI_FACE_MEDIUM), color: .Some(if on { p.bg } else { p.text }),
+                            bg: .Some(if on { p.red } else { p.field }), hover_bg: .Some(if on { p.red } else { p.hover }),
+                            pad: ui_mid_pad(10.0, 26.0, 13.0),
+                        })
+                        v.button_box("value${k}", ui_fit(o.values[k], 30u64), .Fill, .Fixed(26.0), st, .SetHtmlOpt { i, value: o.values[k].clone(), commit: true })
+                        v.describe_label(if on { "${o.values[k]}, chosen" } else { o.values[k].clone() })
+                    }
+                } else {
+                    v.row("line", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("label", ui_fit(o.label, 22u64), small)
+                        v.space()
+                        let hue: Option<UiHsv> = if o.kind == "color" && parse_hex_color(text) is .Some((r, g, b)) { .Some(ui_rgb_to_hsv(r, g, b)) } else { .None }
+                        if hue is .Some(c) {
+                            let (r, g, b) = ui_hsv_to_rgb(c)
+                            let chip = v.style(ui.Style { bg: .Some(ui_c(r, g, b)), border_w: 1.0, border: .Some(p.muted) })
+                            v.rect("chip", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: chip })
+                        }
+                        let box = ui_field_box(mut v, .Fixed(96.0), 28.0, text.is_empty())
+                        ui_text_input(mut v, "value", o.label, o.field, UI_FIELD_HTML_OPT + i, box)
+                    }
+                    if o.kind == "color" && parse_hex_color(text) is .Some((r, g, b)) {
+                        // A gray has no hue to turn, so it becomes the full color.
+                        let c = ui_rgb_to_hsv(r, g, b)
+                        let (sat, val) = if c.s < 0.02 { (1.0f32, std.f32.max(c.v, 0.5)) } else { (c.s, c.v) }
+                        ui_slider(mut v, "hue", "${o.label} hue", c.h / 360.0, UI_PANEL_W - 26.0, 0.02, ui_c(r, g, b), |x, commit| {
+                            let (nr, ng, nb) = ui_hsv_to_rgb(UiHsv { h: std.f32.min(x, 0.999) * 360.0, s: sat, v: val })
+                            .SetHtmlOpt { i, value: ui_hex(nr, ng, nb), commit }
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A slider's value as text: whole numbers unless the range is a small one.
+fn ui_range_text(n: f64, span: f64) -> str {
+    if span >= 10.0 { "${std.f64.to_i32_sat(std.f64.round(n))}" } else { std.text.show(std.f64.round(n * 100.0) / 100.0) }
+}
+
 fn ui_draw_color_card(s: UiState, mut v: ui.View<UiMsg>, card: ui.StyleId, which: u64, title: str) {
     let p = ui_pal()
     let (r, g, b) = ui_color_rgb(s, which)
@@ -1284,6 +1362,28 @@ fn ui_draw_layout_panel(s: UiState, mut v: ui.View<UiMsg>) {
             }
         }
     }
+    v.col("layout_saved", ui.Box { gap: 7.0, style: card }) { mut v =>
+        v.text("name", "saved layouts", head)
+        if s.settings.layouts.is_empty() { ui_note(mut v, "none", "save this one to switch back to it, by hand or with a macro.") }
+        for i in 0..s.settings.layouts.len() {
+            let name = s.settings.layouts[i].name
+            let on = name == s.settings.layout_name
+            v.row("saved${i}", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, UI_FACE_MEDIUM), color: .Some(if on { p.bg } else { p.text }),
+                    bg: .Some(if on { p.red } else { p.field }), hover_bg: .Some(if on { p.red } else { p.hover }),
+                    pad: ui_mid_pad(10.0, 30.0, 13.0),
+                })
+                v.button_box("use", ui_fit(name, 26u64), .Fill, .Fixed(30.0), st, .UseLayout(name.clone()))
+                ui_icon_button(mut v, "gone", UI_ICON_DELETE, "Delete ${name}", 30.0, 14.0, p.muted, .RemoveLayout(name.clone()))
+            }
+        }
+        v.row("save_row", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            let spec = ui_field_box(mut v, .Fill, 30.0, s.layout_name_f.value.is_empty())
+            ui_text_input(mut v, "layout_name", "layout name", s.layout_name_f, UI_FIELD_LAYOUT_NAME, spec)
+            ui_icon_button(mut v, "layout_save", UI_ICON_SAVE, "Save layout", 30.0, 15.0, p.text, .SaveLayout)
+        }
+    }
     v.col("layout_global", ui.Box { gap: 7.0, style: card }) { mut v =>
         v.text("name", "canvas size", head)
         ui_stepper(mut v, "gw", "width", "${s.settings.layout.global_w}", ("gw_minus", .GlobalWMinus), ("gw_plus", .GlobalWPlus))
@@ -1390,6 +1490,7 @@ fn ui_draw_devices(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
             ui_draw_netleds(s, mut v)
             ui_draw_fusion(s, mut v)
             ui_draw_lamps(s, mut v)
+            ui_draw_bus(s, mut v)
             if other.len() > 0u64 {
                 ui_section(mut v, "other_head", "Other Hardware", "connected, but no loaded plugin supports it.")
                 ui_device_grid(s, mut v, "other", list, other, cols, card_w)
@@ -1470,6 +1571,21 @@ fn ui_hardware_card(s: UiState, mut v: ui.View<UiMsg>, key: str, name: str, kind
     }
 }
 
+/// A switch for every address of the bus plugins that found more than one, like memory
+/// sticks.
+fn ui_draw_bus(s: UiState, mut v: ui.View<UiMsg>) {
+    let n: u64 = 0
+    for b in s.bus_seen {
+        if b.at.len() < 2u64 { continue }
+        if n == 0u64 { ui_section(mut v, "bus_head", "Memory And Graphics", "one switch for each address found.") }
+        for t in b.at {
+            ui_light_row(s, mut v, "bus${n}", UI_ICON_CHIP, "${b.plugin} at ${ui_bus_label(t)}", if t.is_gpu { "graphics card" } else { "SMBus" },
+                ui_bus_light_id(b.plugin, t), true, .None)
+            n += 1u64
+        }
+    }
+}
+
 fn ui_draw_plugins(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
     let p = ui_pal()
     let shown: Vec<u64> = []
@@ -1530,7 +1646,7 @@ fn ui_light_row(s: UiState, mut v: ui.View<UiMsg>, key: str, icon: u32, name: st
             v.text("name", ui_fit(name, 48u64), ink)
             if lost {
                 let red = ui_ink(mut v, 13.0, UI_FACE_TEXT, p.ink)
-                v.text("detail", "no answer. check that it is on, then press refresh.", red)
+                v.text("detail", if id.starts_with("net:") { "no answer. check that it is on; bloodrgb keeps trying." } else { "no answer. check that it is on, then press refresh." }, red)
             } else {
                 ui_note(mut v, "detail", detail)
             }
@@ -1703,7 +1819,10 @@ pub fn ui_script_name(path: str) -> str {
     let clean = path.replace("\\", "/")
     let at = clean.rfind("/") ?? clean.len()
     let base = if at < clean.len() { clean[at + 1u64..clean.len()].clone() } else { clean }
-    if base.ends_with(".js") { base[0u64..base.len() - 3u64].clone() } else { base }
+    for end in [".js", ".json", ".html"] {
+        if base.ends_with(end) && base.len() > end.len() { return base[0u64..base.len() - end.len()].clone() }
+    }
+    base
 }
 
 fn ui_switch(mut v: ui.View<UiMsg>, key: str, label: str, on: bool, move msg: UiMsg) {
@@ -1809,23 +1928,57 @@ fn ui_draw_lcd(s: UiState, mut v: ui.View<UiMsg>, h: f32) {
     v.col("lcd", ui.Box { h: .Fixed(h) }) { mut v =>
         ui_header(mut v, "LCD") { mut _v => () }
         v.scroll("body", ui_body_box(h)) { mut v =>
-            ui_section(mut v, "lcd_head", "Profiles", "what your LCD devices show.")
-            if s.lcd_store.profiles.len() == 0u64 {
-                ui_note(mut v, "lcd_none", "no LCD profiles yet. add them to lcd_profiles.json.")
+            let screens = ui_lcd_devices(s)
+            ui_section(mut v, "lcd_new", "New Profile", if screens.is_empty() { "no connected device with a screen was found. profiles are kept for when there is one." } else { "what a screen shows while playing." })
+            v.row("faces", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("what", "show", .Fixed(64.0), .Hug, ui_ink(mut v, 13.0, UI_FACE_TEXT, p.muted))
+                for face in [LCD_FACE_CLOCK, LCD_FACE_TEMPERATURE, LCD_FACE_LIGHTS] {
+                    let on = s.lcd_face == face
+                    ui_fill_button(mut v, "face_${face}", lcd_face_label(face), if on { p.red } else { p.field }, .SetLcdFace(face.clone()))
+                }
+                let html = s.lcd_face.starts_with(LCD_FACE_HTML)
+                ui_fill_button(mut v, "face_html", if html { ui_fit(lcd_face_label(s.lcd_face), 24u64) } else { "HTML page" }, if html { p.red } else { p.field }, .Pick(.LcdFace))
             }
+            if screens.len() > 0u64 {
+                v.row("screens", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("what", "on", .Fixed(64.0), .Hug, ui_ink(mut v, 13.0, UI_FACE_TEXT, p.muted))
+                    ui_fill_button(mut v, "all", "every screen", if s.lcd_device.is_empty() { p.red } else { p.field }, .SetLcdDevice(""))
+                    for i in 0..std.num.min(screens.len(), 4u64) {
+                        ui_fill_button(mut v, "screen${i}", ui_fit(screens[i], 26u64), if s.lcd_device == screens[i] { p.red } else { p.field }, .SetLcdDevice(screens[i].clone()))
+                    }
+                }
+            }
+            v.row("save_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("what", "name", .Fixed(64.0), .Hug, ui_ink(mut v, 13.0, UI_FACE_TEXT, p.muted))
+                let box = ui_field_box(mut v, .Fixed(260.0), 34.0, s.lcd_name_f.value.is_empty())
+                ui_text_input(mut v, "lcd_name", lcd_face_label(s.lcd_face), s.lcd_name_f, UI_FIELD_LCD_NAME, box)
+                ui_fill_button(mut v, "lcd_add", "Save profile", p.red, .AddLcdProfile)
+            }
+            ui_section(mut v, "lcd_head", "Profiles", "one at a time. macros can switch them.")
+            if s.lcd_store.profiles.len() == 0u64 { ui_note(mut v, "lcd_none", "no LCD profiles yet.") }
+            if s.lcd_shot.w > 0 { ui_draw_shot(s.lcd_shot, mut v, 192.0) }
             for i in 0..s.lcd_store.profiles.len() {
                 let pr = s.lcd_store.profiles[i]
                 let on = pr.name == s.lcd_store.active
                 let st = ui_card_style(mut v, on)
-                v.row("lcdrow${i}", ui.Box { h: .Fixed(66.0), gap: 14.0, align: .Center, style: st, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.row("lcdrow${i}", ui.Box { h: .Fixed(66.0), gap: 10.0, align: .Center, style: st, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
                     ui_glyph(mut v, "icon", UI_ICON_SCREEN, 20.0, p.soft)
                     v.col("words", ui.Box { gap: 3.0 }) { mut v =>
                         let ink = ui_ink(mut v, 14.0, UI_FACE_MEDIUM, p.text)
                         v.text("name", ui_fit(pr.name, 40u64), ink)
-                        ui_note(mut v, "face", if pr.device.is_empty() { pr.face } else { "${pr.face} on ${pr.device}" })
+                        ui_note(mut v, "face", ui_fit("${lcd_face_label(pr.face)} on ${if pr.device.is_empty() { "every screen" } else { pr.device }}", 60u64))
                     }
+                    v.space()
+                    ui_fill_button(mut v, "less", "-", p.field, .LcdDim { name: pr.name.clone(), up: false })
+                    v.describe_label("Dim ${pr.name}")
+                    let val = v.style(ui.Style { font: ui.Font.sized(13.0, UI_FACE_TEXT), color: .Some(p.muted), text_align: .Some(ui.TextAlign.Center) })
+                    v.text_box("level", "${pr.brightness}%", .Fixed(46.0), .Hug, val)
+                    ui_fill_button(mut v, "more", "+", p.field, .LcdDim { name: pr.name.clone(), up: true })
+                    v.describe_label("Brighten ${pr.name}")
+                    ui_fill_button(mut v, "turn", "Turn ${lcd_turns(pr.orientation) * 90u64}°", p.field, .LcdTurn(pr.name.clone()))
                     if on {
                         ui_stamp(mut v, "active", "ACTIVE", 11.0)
+                        ui_fill_button(mut v, "lcd_stop", "Stop", p.field, .StopLcd)
                     } else {
                         ui_fill_button(mut v, "lcd_apply", "Apply", p.red, .ApplyLcdProfile(pr.name.clone()))
                     }
@@ -1835,6 +1988,36 @@ fn ui_draw_lcd(s: UiState, mut v: ui.View<UiMsg>, h: f32) {
         }
     }
 }
+
+/// The square picture `c` at `size` points, black left out and equal neighbours joined.
+fn ui_draw_shot(c: Canvas, mut v: ui.View<UiMsg>, size: f32) {
+    let n = UI_SHOT_CELLS
+    let small = canvas_resize(c, n.to_i32(), n.to_i32())
+    let cell = size / n.to_f32()
+    let tris: Vec<ui.engine.TriInst> = []
+    for y in 0u64..n {
+        let x: u64 = 0
+        while x < n {
+            let at = (y * n + x) * 3u64
+            let (r, g, b) = (small.rgb[at], small.rgb[at + 1u64], small.rgb[at + 2u64])
+            let end = x + 1u64
+            while end < n && small.rgb[(y * n + end) * 3u64] == r && small.rgb[(y * n + end) * 3u64 + 1u64] == g && small.rgb[(y * n + end) * 3u64 + 2u64] == b { end += 1u64 }
+            if r > 4u8 || g > 4u8 || b > 4u8 {
+                let ink = ui_c(r, g, b)
+                let (x0, y0, x1, y1) = (x.to_f32() * cell, y.to_f32() * cell, end.to_f32() * cell, (y + 1u64).to_f32() * cell)
+                tris.push(ui.engine.tri_inst(x0, y0, x1, y0, x0, y1, ink, ink, ink, 1.0, ui.engine.NO_CLIP, UI_MESH_EDGES))
+                tris.push(ui.engine.tri_inst(x1, y0, x1, y1, x0, y1, ink, ink, ink, 1.0, ui.engine.NO_CLIP, UI_MESH_EDGES))
+            }
+            x = end
+        }
+    }
+    let st = v.style(ui.Style { bg: .Some(ui_c(0u8, 0u8, 0u8)), clip_children: true })
+    v.stack("shot", ui.Box { w: .Fixed(size), h: .Fixed(size), style: st }) { mut v => v.tris(tris.view_of()) }
+    v.decorative()
+}
+
+/// Cells a side of the LCD picture.
+const UI_SHOT_CELLS: u64 = 96u64
 
 // ---------------------------------------------------------------- dialogs
 

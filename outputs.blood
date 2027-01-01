@@ -37,7 +37,12 @@ pub struct OutputPost {
     pub sample: LiveSample = LiveSample {}
     /// Ids (`output_*_id`) of the lights that could not be reached.
     pub failed: Vec<str> = []
+    /// Failed network lights that `outputs_retry` found answering again.
+    pub back: Vec<str> = []
 }
+
+/// How long a network light that failed is left alone before it is asked again.
+pub const OUTPUT_RETRY_MS: i64 = 5000i64
 
 pub fn output_net_id(name: str) -> str { "net:${name}" }
 pub fn output_lamp_id(id: str) -> str { "lamp:${id}" }
@@ -78,13 +83,35 @@ pub fn outputs_work(post: std.sync.Mutex<OutputPost>)
         for b in boards { if !b.ok { failed.push(OUTPUT_FUSION_ID.clone()) } }
         let lamps_on: Vec<bool> = Vec.filled<bool>(plan.lamps.len(), true)
         let reported: u64 = failed.len()
-        post.with { mut p => { p.failed = failed.clone() } }
+        post.with { mut p => {
+            p.failed = failed.clone()
+            p.back = []
+        } }
 
         while true {
-            let (gone, now_seq, frame_seq, frame): (bool, u64, u64, Option<OutputFrame>) =
-                post.with { mut p => (p.stop, p.plan_seq, p.frame_seq, p.frame.clone()) }
+            let (gone, now_seq, frame_seq, frame, back): (bool, u64, u64, Option<OutputFrame>, Vec<str>) =
+                post.with { mut p =>
+                    let found = p.back.clone()
+                    p.back = []
+                    (p.stop, p.plan_seq, p.frame_seq, p.frame.clone(), found)
+                }
             stop = gone
             if gone || now_seq != plan_seq { break }
+            if !back.is_empty() {
+                let still: Vec<str> = []
+                for id in failed {
+                    let ok = false
+                    if back.contains(id) {
+                        for d in plan.net {
+                            if output_net_id(d.name) == id { ok = outputs_reopen(d, mut sessions, mut fds, mut net_ids) }
+                        }
+                    }
+                    if !ok { still.push(id.clone()) }
+                }
+                failed = still
+                reported = failed.len()
+                post.with { mut p => { p.failed = failed.clone() } }
+            }
             if frame is .Some(f) && frame_seq != seen_frame {
                 seen_frame = frame_seq
                 let sample = live_sample(f.effect)
@@ -126,6 +153,53 @@ pub fn outputs_work(post: std.sync.Mutex<OutputPost>)
         for i in 0..sessions.len() { netled_end(fds[i], mut sessions[i]) }
         Vec.drain_with(move fds) { move fd => std.sys.Net.close_quiet(move fd) }
         for i in 0..boards.len() { fusion2_session_close(mut boards[i], true) }
+    }
+}
+
+/// Takes a failed network light into use again: its old socket when that still serves
+/// (all but Yeelight, whose connection is gone), else a new one. False when it failed.
+priv fn outputs_reopen(d: NetLedDevice, mut sessions: Vec<NetLedSession>, mut fds: Vec<std.os.Fd>, mut net_ids: Vec<str>) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    let id = output_net_id(d.name)
+    if d.protocol != "yeelight" {
+        for i in 0..sessions.len() {
+            if net_ids[i] == id {
+                netled_resume(fds[i], mut sessions[i])
+                return !sessions[i].failed
+            }
+        }
+    }
+    let before = sessions.len()
+    netled_open(d, mut sessions, mut fds)
+    if sessions.len() == before { return false }
+    // The dead session keeps its place, but not the name.
+    for i in 0..net_ids.len() { if net_ids[i] == id { net_ids[i] = "" } }
+    net_ids.push(id)
+    true
+}
+
+/// Asks the network lights that failed whether they are back, every `retry_ms`, until
+/// `stop`. On a thread of its own: a missing light takes seconds to not answer, and the
+/// others must keep moving meanwhile.
+pub fn outputs_retry(post: std.sync.Mutex<OutputPost>, retry_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    let waited = 0i64
+    while true {
+        let (stop, lost, seq): (bool, Vec<NetLedDevice>, u64) = post.with { mut p =>
+            let out: Vec<NetLedDevice> = []
+            for d in p.plan.net { if p.failed.contains(output_net_id(d.name)) { out.push(d.clone()) } }
+            (p.stop, out, p.plan_seq)
+        }
+        if stop { return }
+        waited = if lost.is_empty() { 0i64 } else { waited + 100i64 }
+        if waited >= retry_ms {
+            waited = 0i64
+            for d in lost {
+                if outputs_moved_on(post, seq) { break }
+                if !netled_answers(d) { continue }
+                post.with { mut p => { if p.plan_seq == seq { p.back.push(output_net_id(d.name)) } } }
+            }
+        }
+        std.time.sleep(std.time.millis(100i64))
     }
 }
 

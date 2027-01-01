@@ -1,0 +1,140 @@
+/// Tests of LCD screens: the image functions plugins call, the faces, and what the LCD
+/// page does.
+namespace bloodrgb
+
+@derive(std.Json)
+struct ScreenLook {
+    bmp_len: i32 = 0,
+    bmp_mark: i32 = 0,
+    jpeg_mark: i32 = 0,
+    jpeg_end: i32 = 0,
+    first: Vec<i32> = [],
+    last: Vec<i32> = [],
+    flipped: Vec<i32> = [],
+    flat: Vec<i32> = [],
+    png: i32 = -1,
+    bad: i32 = -1,
+}
+
+priv fn lcdt_look(h: i64) -> ScreenLook needs { Qjs } {
+    assert qjs_start(h, "Render")
+    Qjs.wait(h)
+    std.json.decode<ScreenLook>(qjs_call_json(h, "Look")) ?? ScreenLook {}
+}
+
+priv fn lcdt_lit(c: Canvas) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.rgb.len() { if c.rgb[i] > 128u8 { n += 1u64 } }
+    n
+}
+
+test "an LCD plugin gets the lighting or the screen picture, as BMP, JPEG and raw pixels" {
+    provide { Qjs, std.sys.SystemFs } {
+        let h = Qjs.new_host()
+        defer Qjs.free_host(h)
+        assert qjs_load_module_bytes(h, "testdata/lcd/screen.js", read_exact_bytes("testdata/lcd/screen.js").view_of()) == 0
+        assert qjs_screen_size(h) == (0, 0)
+        let _ = qjs_call_json(h, "Initialize")
+        // Red on the left, blue on the right.
+        qjs_set_canvas(h, [255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8].to_vec(), 2, 2)
+        let a = lcdt_look(h)
+        assert a.bmp_len == 54 + 16 * 16 * 3 && a.bmp_mark == 0x424D
+        assert a.jpeg_mark == 0xFFD8 && a.jpeg_end == 0xFFD9
+        assert a.first == [255, 0, 0] && a.last == [0, 0, 255] && a.flipped == [0, 0, 255]
+        assert a.flat == [16, 32, 48, 16, 32, 48]
+        assert a.png == 0 && a.bad == 0
+        assert qjs_screen_size(h) == (11, 11)
+        qjs_set_screen(h, Canvas { w: 1, h: 1, rgb: [0u8, 255u8, 0u8] })
+        assert lcdt_look(h).first == [0, 255, 0]
+        qjs_set_screen(h, Canvas { w: 0, h: 0, rgb: [] })
+        assert lcdt_look(h).first == [255, 0, 0]
+    }
+}
+
+test "faces draw, dim and turn" {
+    provide { HtmlFx, std.sys.SystemFs } {
+        for face in [LCD_FACE_CLOCK, LCD_FACE_TEMPERATURE] {
+            let h = lcd_face_open(face, 160, 120)
+            assert h != 0i64
+            let p = LcdProfile { name: "a", face: face.clone() }
+            let c = lcd_face_frame(h, p, (160, 120), 65)
+            assert c.w == 160 && c.h == 120 && lcdt_lit(c) > 100u64
+            p.brightness = 10
+            assert lcdt_lit(lcd_face_frame(h, p, (160, 120), 65)) == 0u64
+            HtmlFx.free(h)
+        }
+        assert lcd_face_open(LCD_FACE_LIGHTS, 160, 120) == 0i64
+        assert lcd_face_open("html:testdata/none.html", 160, 120) == 0i64
+        let page = lcd_face_open("html:testdata/effects/Flat Color.html", 8, 8)
+        assert page != 0i64
+        let shown = lcd_face_frame(page, LcdProfile { face: "html:x" }, (8, 8), -1)
+        assert shown.rgb[0] == 255u8 && shown.rgb[1] == 0u8
+        HtmlFx.free(page)
+    }
+    // 1 2 3 / 4 5 6, one quarter clockwise: 4 1 / 5 2 / 6 3.
+    let rgb: Vec<u8> = []
+    for i in 1u8..7u8 { for _ in 0..3 { rgb.push(i) } }
+    let c = Canvas { w: 3, h: 2, rgb }
+    let one = lcd_turned(c, 1u64)
+    assert one.w == 2 && one.h == 3 && one.rgb[0] == 4u8 && one.rgb[3] == 1u8 && one.rgb[15] == 3u8
+    assert lcd_turned(lcd_turned(one, 1u64), 2u64).rgb == c.rgb
+    assert lcd_turned(c, 2u64).rgb[0] == 6u8
+    assert lcd_face_size((640, 48)) == (480, 36) && lcd_face_size((0, 0)) == (320, 320) && lcd_face_size((240, 240)) == (240, 240)
+    assert lcd_upright((480, 36), 1u64) == (36, 480) && lcd_turns("portrait") == 1u64 && lcd_turns("?") == 0u64
+}
+
+test "the LCD page makes, changes and steps through profiles" {
+    provide { std.sys.MemFs, HtmlFx } {
+        let file = "/cfg/lcd_profiles.json"
+        let st = UiState {}
+        uil_do(mut st, .AddLcdProfile)
+        assert st.lcd_store.active == "clock" && load_lcd_profiles_at(file).profiles[0].face == LCD_FACE_CLOCK
+        uil_do(mut st, .SetLcdFace(LCD_FACE_TEMPERATURE.clone()))
+        uil_do(mut st, .SetLcdDevice("Test Screen"))
+        st.lcd_name_f.set(" Heat ")
+        uil_do(mut st, .AddLcdProfile)
+        assert st.lcd_store.active == "Heat" && st.lcd_name_f.value.is_empty()
+        assert ui_lcd_for(st, "test screen") is .Some(_) && ui_lcd_for(st, "Other") is .None
+        uil_do(mut st, .LcdTurn("Heat"))
+        for _ in 0..12 { uil_do(mut st, .LcdDim { name: "Heat", up: false }) }
+        let saved = find_lcd_profile(load_lcd_profiles_at(file), "Heat") ?? LcdProfile {}
+        assert saved.orientation == "portrait" && saved.brightness == 10
+        let after = ActionState { effect: "rainbow" }
+        let _ = ui_apply_routes(mut st, [.NextLcdProfile], after, "/cfg/settings.json")
+        assert st.lcd_store.active == "clock"
+        let _ = ui_apply_routes(mut st, [.PreviousLcdProfile], after, "/cfg/settings.json")
+        assert load_lcd_profiles_at(file).active == "Heat"
+        ui_lcd_preview(mut st)
+        assert st.lcd_shot.w == 320
+        uil_do(mut st, .StopLcd)
+        assert load_lcd_profiles_at(file).active.is_empty() && ui_lcd_for(st, "Test Screen") is .None
+        ui_lcd_preview(mut st)
+        assert st.lcd_shot.w == 0
+        assert !step_lcd_profile(mut LcdProfileStore {}, 1i64)
+        st.pick = .LcdFace
+        ui_picked(mut st, "C:/x/My Page.html", "/cfg/settings.json")
+        assert st.lcd_face == "html:C:/x/My Page.html" && lcd_face_label(st.lcd_face) == "My Page"
+    }
+}
+
+test "playing puts the active face on the screen and takes it back" {
+    provide { HtmlFx, std.sys.SystemFs, Qjs, Native, Capture, std.sys.Clock.Live, Bus, NvBus } {
+        let entries: Vec<PluginEntry> = []
+        provide { std.sys.SystemStdio } { assert add_js_plugin("testdata/lcd/screen.js", mut entries) }
+        assert entries[0].info.has_screen
+        let st = UiState { plugins: entries, running: true, effect_choice: 0u64 }
+        upsert_lcd_profile(mut st.lcd_store, LcdProfile { name: "t", face: "clock" })
+        let _ = set_active_lcd_profile(mut st.lcd_store, "t")
+        for _ in 0..4 {
+            ui_live_frame(mut st)
+            for l in st.live { Qjs.wait(l.js) }
+            st.tick += 1u32
+        }
+        assert st.live.len() == 1u64 && st.live[0].lcd != 0i64
+        st.lcd_store.active = ""
+        ui_live_frame(mut st)
+        assert st.live[0].lcd == 0i64
+        ui_live_close(mut st)
+        assert st.live.is_empty()
+    }
+}

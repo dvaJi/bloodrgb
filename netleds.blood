@@ -714,6 +714,32 @@ fn netled_open(d: NetLedDevice, mut sessions: Vec<NetLedSession>, mut fds: Vec<s
     sessions.push(move s)
 }
 
+/// Whether opening `d` now would find it. Only WLED and Yeelight lights answer; the
+/// others are sent to blindly, so they always may be tried.
+fn netled_answers(d: NetLedDevice) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if d.protocol == "wled" { return wled_fetch_info(d.address, NETLEDS_PORT_WLED) is .Some(_) }
+    if d.protocol != "yeelight" { return true }
+    let ipv4: std.sys.Ipv4Addr = match (try std.sys.Ipv4Addr.parse(d.address)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let limit = std.os.Timespec { sec: NETLED_CONNECT_SECONDS, nsec: 0i64 }
+    match (try std.sys.Net.connect(std.sys.SocketAddr.v4(ipv4, NETLEDS_PORT_YEELIGHT), .Some(limit))) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Starts a session that failed again on the same socket, sending everything anew.
+fn netled_resume(fd: std.os.Fd, mut s: NetLedSession) needs { std.sys.Net } {
+    s.failed = false
+    s.has_last = false
+    if s.protocol == "lifx" { netled_send(fd, mut s, lifx_set_power_packet(true).view_of()) }
+}
+
 /// Sends one tick's canvas to one device. Single lights skip unchanged colours,
 /// and Yeelight also skips colours that would exceed its command quota.
 fn netled_frame(fd: std.os.Fd, mut s: NetLedSession, rgb: Vec<u8>) needs { std.sys.Net, std.sys.Clock } {

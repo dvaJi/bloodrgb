@@ -26,6 +26,7 @@ Package {
                 "vendor/hid_win.c",
                 "vendor/rjs_host.c",
                 "vendor/native_host.c",
+                "vendor/image_enc.c",
                 "vendor/serial_win.c",
                 "vendor/sys_win.c",
                 "vendor/bus_win.c",

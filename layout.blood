@@ -113,6 +113,13 @@ pub struct Layout {
     entries: Vec<LayoutEntry> = [],
 }
 
+/// A layout saved under a name.
+@derive(std.Json)
+pub struct NamedLayout {
+    name: str = "",
+    layout: Layout = Layout {},
+}
+
 /// The global effect canvas (`l.global_w` x `l.global_h`) painted with `effect` at
 /// tick `t`. Each device samples it through `transform_canvas` and its entry.
 pub fn global_canvas(effect: Effect, t: u32, l: Layout) -> Canvas {

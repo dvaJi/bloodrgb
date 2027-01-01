@@ -1,0 +1,21 @@
+<head>
+  <title>Flat Color</title>
+  <meta property="tint" label="Tint" type="color" default="#ff0000">
+  <meta property="level" label="Level" type="number" min="0" max="100" default="100">
+  <meta property="mode" label="Mode" type="combobox" values="Full,Half" default="Full">
+  <meta property="on" label="Lit" type="boolean" default="1">
+</head>
+<body><canvas id="c" width="32" height="16"></canvas></body>
+<script>
+  var ctx = document.getElementById("c").getContext("2d");
+  function draw() {
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, 32, 16);
+    if (on && level > 0) {
+      ctx.fillStyle = tint;
+      ctx.fillRect(0, 0, mode === "Half" ? 16 : 32, 16);
+    }
+    window.requestAnimationFrame(draw);
+  }
+  window.requestAnimationFrame(draw);
+</script>

@@ -63,6 +63,8 @@ pub fn add_js_plugin(path: str, mut entries: Vec<PluginEntry>) -> bool needs { s
         std.sys.Stdio.eprintln("bloodrgb: bad descriptor in ${path}")
         return false
     } }
+    let text = std.text.from_utf8_slice(src.view_of()) ?? ""
+    info.has_screen = text.contains("getImageBuffer(") || text.contains("@SignalRGB/lcd")
     entries.push(PluginEntry { path: path.clone(), info, native: false })
     true
 }
@@ -105,7 +107,7 @@ pub struct ScanCache {
     entries: Vec<CachedEntry> = [],
 }
 
-const SCAN_CACHE_VERSION: u32 = 1u32
+const SCAN_CACHE_VERSION: u32 = 2u32
 
 /// `(byte size, mtime ns)` for `path`; `(0, 0)` when the filesystem cannot stat it.
 fn file_meta(path: str) -> (u64, i64) needs { std.sys.Fs } {
