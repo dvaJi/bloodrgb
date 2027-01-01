@@ -217,6 +217,6 @@ pub fn signal_effects(home: str, cache: str, user_dir: str) -> Vec<SignalEffect>
     out
 }
 
-/// Whether an effect asks SignalRGB for live sound, screen or sensor data, which
+/// Whether an effect asks SignalRGB for live screen or sensor data, which
 /// bloodrgb does not give to HTML effects: it would stay dark.
-pub fn signal_effect_needs_engine(text: str) -> bool { text.contains("engine.") }
+pub fn signal_effect_needs_engine(text: str) -> bool { text.replace("engine.audio", "").contains("engine.") }

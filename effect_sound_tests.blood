@@ -1,0 +1,71 @@
+/// Tests for what HTML effects hear (`engine.audio`) and the canvas calls sound effects use.
+namespace bloodrgb
+
+/// The test side of `vendor/audio_win.c`.
+extern service HeardSound {
+    fn feed(samples: [i16]) = "audio_feed"
+}
+
+/// 1024 samples of a tone at `hz` (48 kHz), `peak` high.
+priv fn es_tone(hz: f64, peak: f64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for i in 0..1024 { out.push((std.f64.sin(6.283185307179586 * hz * i.to_f64() / 48000.0) * peak * 32767.0).to_i16()) }
+    out
+}
+
+/// One pixel of the first frame of `script` on a 320x200 page drawn at 32x20.
+priv fn es_open(script: str) -> i64 needs { HtmlFx } {
+    html_effect_open(parse_html_effect("<canvas id=\"exCanvas\" width=\"320\" height=\"200\"></canvas><script>const ctx = document.getElementById('exCanvas').getContext('2d'); ${script}</script>"))
+}
+
+priv fn es_px(c: Canvas, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * 32u64 + x) * 3u64
+    (c.rgb[i], c.rgb[i + 1u64], c.rgb[i + 2u64])
+}
+
+// One test, so that runs side by side do not swap each other's sound.
+test "effects hear the level and frequencies of the sound" {
+    provide { HtmlFx, HeardSound } {
+        // Red is the level above -100 dB, green the loudest value's place, blue the number of values.
+        let h = es_open("function draw() { const a = engine.audio, f = new Uint8Array(a.freq); ctx.fillStyle = 'rgb(' + Math.round(a.level + 100) + ',' + f.indexOf(Math.max(...f)) + ',' + f.length + ')'; ctx.fillRect(0, 0, 320, 200); requestAnimationFrame(draw); } requestAnimationFrame(draw);")
+        assert h != 0
+        defer HtmlFx.free(h)
+        HeardSound.feed(es_tone(1000.0, 0.5))
+        // -6 dB; 1000 Hz is the 21st step of 46.9 Hz.
+        assert es_px(html_effect_frame(h, 32, 20), 0u64, 0u64) == (94u8, 21u8, 200u8)
+        HeardSound.feed(es_tone(93.75, 0.4))
+        assert es_px(html_effect_frame(h, 32, 20), 0u64, 0u64) == (92u8, 2u8, 200u8)
+        HeardSound.feed([0i16; 1024].to_vec())
+        assert es_px(html_effect_frame(h, 32, 20), 0u64, 0u64) == (0u8, 0u8, 200u8)
+        // A still picture shows sound even then.
+        HtmlFx.demo_sound(h)
+        assert es_px(html_effect_frame(h, 32, 20), 0u64, 0u64).0 == 92u8
+        assert html_effect_error(h) == ""
+        HeardSound.feed([])
+    }
+}
+
+test "a Path2D is filled under the current transform and keeps the current path" {
+    provide { HtmlFx } {
+        let h = es_open("requestAnimationFrame(() => { ctx.beginPath(); ctx.rect(200, 0, 50, 50); const p = new Path2D(); p.moveTo(0, 0); p.lineTo(50, 0); p.lineTo(50, 50); p.lineTo(0, 50); p.closePath(); const was = ctx.getTransform(); ctx.setTransform(new DOMMatrix([1, 0, 0, 1, 100, 100])); ctx.fillStyle = '#ff0000'; ctx.fill(p); ctx.setTransform(was); ctx.fillStyle = '#00ff00'; ctx.fill(); });")
+        assert h != 0
+        defer HtmlFx.free(h)
+        let c = html_effect_frame(h, 32, 20)
+        assert html_effect_error(h) == ""
+        assert es_px(c, 12u64, 12u64) == (255u8, 0u8, 0u8)
+        assert es_px(c, 2u64, 2u64) == (0u8, 0u8, 0u8)
+        assert es_px(c, 22u64, 2u64) == (0u8, 255u8, 0u8)
+    }
+}
+
+test "clip limits drawing until restore" {
+    provide { HtmlFx } {
+        let h = es_open("requestAnimationFrame(() => { ctx.save(); const p = new Path2D(); p.rect(0, 0, 100, 200); ctx.clip(p); ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 320, 200); ctx.restore(); ctx.fillStyle = '#0000ff'; ctx.fillRect(300, 0, 20, 200); });")
+        assert h != 0
+        defer HtmlFx.free(h)
+        let c = html_effect_frame(h, 32, 20)
+        assert es_px(c, 9u64, 5u64) == (255u8, 0u8, 0u8)
+        assert es_px(c, 10u64, 5u64) == (0u8, 0u8, 0u8)
+        assert es_px(c, 31u64, 5u64) == (0u8, 0u8, 255u8)
+    }
+}

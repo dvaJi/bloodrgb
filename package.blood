@@ -16,7 +16,7 @@ Package {
         Grant { via: ["mcp.http", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["rjs_*", "hid_*", "nat_*", "serial_*", "sys_*", "bus_*", "macro_*", "capture_*", "prov_*", "osev_*", "rusb_*", "tray_*", "htmlfx_*", "splash_*", "wdl_*", "mdns_*", "nvbus_*", "font_*", "app_*"]
+        symbols: ["rjs_*", "hid_*", "nat_*", "serial_*", "sys_*", "bus_*", "macro_*", "capture_*", "prov_*", "osev_*", "rusb_*", "tray_*", "htmlfx_*", "splash_*", "wdl_*", "mdns_*", "nvbus_*", "font_*", "app_*", "audio_*"]
         windows: Link {
             c_sources: [
                 "vendor/quickjs/quickjs.c",
@@ -42,7 +42,8 @@ Package {
                 "vendor/mdns_win.c"
                 , "vendor/nvbus_win.c",
                 "vendor/fonts_win.c",
-                "vendor/app_win.c"
+                "vendor/app_win.c",
+                "vendor/audio_win.c"
             ]
             include_dirs: ["vendor", "vendor/quickjs"]
             c_flags: ["-D_GNU_SOURCE", "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0601", "-DQUICKJS_NG_BUILD"]
