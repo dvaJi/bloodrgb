@@ -137,6 +137,8 @@ pub fn parse_effect(spec: str) -> Effect {
             .Some((p, hi)) => Effect { kind: .AudioSpectrum, r: p.0, g: p.1, b: p.2, r2: hi.0, g2: hi.1, b2: hi.2 },
             .None => Effect { kind: .Rainbow, r: 0, g: 0, b: 0 },
         }
+    } else if spec == "beats" {
+        Effect { kind: .Beats, r: 0, g: 0, b: 0 }
     } else if spec.starts_with("breathing:") {
         let start: u64 = 10
         let hs: u64 = if start < spec.len() && spec.byte(start) == 35u8 { start + 1 } else { start }
@@ -292,10 +294,8 @@ pub fn effect_canvas_color(e: Effect, x: u32, y: u32, w: u32, h: u32, tick: u32)
         // Ambience reads the screen, which a pure fn cannot do: black here, and
         // the engine's run_*_ambience paths substitute `sample_screen` canvases.
         .Ambience => (0u8, 0u8, 0u8),
-        // Audio pulses the base color/rainbow with the live level in the engine.
-        .Audio => (0u8, 0u8, 0u8),
-        // Audio spectrum draws live band bars in the engine's Capture path.
-        .AudioSpectrum => (0u8, 0u8, 0u8),
+        // These draw what the PC is playing: `sampled_canvas`.
+        .Audio | .AudioSpectrum | .Beats => (0u8, 0u8, 0u8),
         .ColorCycle => hue_rgb((tick * 6u32 / 5u32) % 360u32),
         .RadialRainbow => radial_rgb(x, y, w, h, tick),
         .Scanner => scanner_rgb(e, x, tick),

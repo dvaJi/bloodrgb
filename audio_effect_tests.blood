@@ -112,12 +112,8 @@ test "run with an audio effect renders through Capture without crashing" {
     }
 }
 
-test "audio spectrum bands probe returns eight levels and renders through Capture" {
+test "run with audio_spectrum renders through Capture" {
     provide { Qjs, Capture, std.sys.SystemFs, std.sys.Clock.Live } {
-        let bands = audio_spectrum_bands()
-        assert bands.len() == 8u64
-        let live = audio_spectrum_canvas_live(parse_effect("audio_spectrum"), 8, 4)
-        assert live.rgb.len() == 8u64 * 4u64 * 3u64
         let info = PluginInfo {
             name: "Spectrum Rival",
             size: [8, 1],

@@ -56,12 +56,6 @@ pub fn audio_scale_canvas(c: Canvas, level: i32) -> Canvas {
     Canvas { w: c.w, h: c.h, rgb: out }
 }
 
-/// One audio-reactive frame: a solid base color or rainbow modulated by the live
-/// `audio_level()` RMS value (0..255; unavailable audio yields black).
-fn audio_canvas(effect: Effect, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
-    audio_level_canvas(effect, w, hh, tick, audio_level())
-}
-
 /// The audio-reactive frame for an already sampled level `lvl`.
 fn audio_level_canvas(effect: Effect, w: i32, hh: i32, tick: u32, lvl: i32) -> Canvas {
     let base = if effect.audio_solid {
@@ -108,38 +102,44 @@ pub fn audio_spectrum_canvas(effect: Effect, w: i32, hh: i32, bands: Vec<u32>) -
     Canvas { w, h: hh, rgb }
 }
 
-pub fn audio_spectrum_canvas_live(effect: Effect, w: i32, hh: i32) -> Canvas needs { Capture } {
-    let bands = audio_spectrum_bands()
-    audio_spectrum_canvas(effect, w, hh, bands)
-}
-
-/// Frame canvas for an effect: audio-reactive kinds sample `Capture`, everything
-/// else is the pure `make_canvas`.
-fn frame_canvas(effect: Effect, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
-    if effect.kind is .Audio {
-        return audio_canvas(effect, w, hh, tick)
+/// Beats canvas, see `beats_rgb`.
+pub fn beats_canvas(s: LiveSample, w: i32, hh: i32) -> Canvas {
+    let rgb: Vec<u8> = []
+    let uw = std.num.max(w, 0).to_u32()
+    let uh = std.num.max(hh, 0).to_u32()
+    for y in 0u32..uh {
+        for x in 0u32..uw {
+            let (r, g, b) = beats_rgb(s, beats_far(x, y, uw, uh))
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+        }
     }
-    if effect.kind is .AudioSpectrum {
-        return audio_spectrum_canvas_live(effect, w, hh)
+    Canvas { w, h: hh, rgb }
+}
+
+/// Whether `kind` draws what the PC is playing.
+pub fn effect_hears(kind: EffectKind) -> bool {
+    match kind {
+        .Audio | .AudioSpectrum | .Beats => true,
+        _ => false,
     }
-    make_canvas(effect, w, hh, tick)
 }
 
-/// What one tick of an audio effect hears. Sampling records for tens of
-/// milliseconds, so loops over several devices take one sample per tick.
-pub struct LiveSample {
-    level: i32 = 0,
-    bands: Vec<u32> = [],
+/// Frame canvas for an effect: the ones that hear take the next sample of `meter`,
+/// everything else is the pure `make_canvas`.
+fn frame_canvas(effect: Effect, mut meter: SoundMeter, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
+    let sample = live_sample(effect, mut meter)
+    sampled_canvas(effect, sample, w, hh, tick)
 }
 
-/// Samples what `effect` needs for one tick (nothing for non-audio kinds).
-pub fn live_sample(effect: Effect) -> LiveSample needs { Capture } {
-    if effect.kind is .Audio { return LiveSample { level: audio_level() } }
-    if effect.kind is .AudioSpectrum { return LiveSample { bands: audio_spectrum_bands() } }
-    LiveSample {}
+/// What `effect` hears in one tick, nothing when it does not listen. Once per tick, also
+/// for several devices, since `meter` counts ticks.
+pub fn live_sample(effect: Effect, mut meter: SoundMeter) -> LiveSample needs { Capture } {
+    if effect_hears(effect.kind) { sound_step(mut meter, sound_now()) } else { LiveSample {} }
 }
 
-/// The frame of any effect kind for one device: audio kinds draw `sample`,
+/// The frame of any effect kind for one device: the ones that hear draw `sample`,
 /// ambience samples the screen, everything else is the pure `make_canvas`.
 pub fn live_canvas(effect: Effect, sample: LiveSample, w: i32, hh: i32, tick: u32) -> Canvas needs { Capture } {
     if effect.kind is .Ambience { return ambience_canvas(effect.r.to_i32(), w, hh, tick) }
@@ -148,9 +148,12 @@ pub fn live_canvas(effect: Effect, sample: LiveSample, w: i32, hh: i32, tick: u3
 
 /// `live_canvas` for every kind but ambience, which has to look at the screen.
 pub fn sampled_canvas(effect: Effect, sample: LiveSample, w: i32, hh: i32, tick: u32) -> Canvas {
-    if effect.kind is .Audio { return audio_level_canvas(effect, w, hh, tick, sample.level) }
-    if effect.kind is .AudioSpectrum { return audio_spectrum_canvas(effect, w, hh, sample.bands) }
-    make_canvas(effect, w, hh, tick)
+    match effect.kind {
+        .Audio => audio_level_canvas(effect, w, hh, tick, sample.level),
+        .AudioSpectrum => audio_spectrum_canvas(effect, w, hh, sample.bands),
+        .Beats => beats_canvas(sample, w, hh),
+        _ => make_canvas(effect, w, hh, tick),
+    }
 }
 
 /// `c` at `w` x `hh`: each new pixel is the average of the ones it covers, or the
@@ -293,14 +296,15 @@ priv fn run_js_core(
     let usual: (i32, i32) = if info.size.len() >= 2 { (info.size[0], info.size[1]) } else { (16, 8) }
     let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
     let tick: u32 = 0
+    let meter = SoundMeter {}
     while tick < frames {
         let (w, hh) = qjs_device_size(h, usual)
         if use_layout {
-            let gcanvas = frame_canvas(effect, layout_w, layout_h, tick)
+            let gcanvas = frame_canvas(effect, mut meter, layout_w, layout_h, tick)
             let canvas = transform_canvas(gcanvas, layout, w, hh)
             qjs_set_canvas(h, canvas.rgb, w, hh)
         } else {
-            let canvas = frame_canvas(effect, w, hh, tick)
+            let canvas = frame_canvas(effect, mut meter, w, hh, tick)
             qjs_set_canvas(h, canvas.rgb, w, hh)
         }
         if info.has_render { let _ = qjs_call_json(h, "Render") }
@@ -379,8 +383,9 @@ pub fn run_native(
         let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
         let tick: u32 = 0
         let rendered: u64 = 0
+        let meter = SoundMeter {}
         while tick < frames {
-            let canvas = frame_canvas(effect, w, hh, tick)
+            let canvas = frame_canvas(effect, mut meter, w, hh, tick)
             let _ = Native.render(host, dev, canvas.rgb, w, hh)
             rendered += 1
             if interval > 0 { std.time.sleep(std.time.millis(interval)) }
@@ -471,8 +476,9 @@ pub fn run_native_layout(
         let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
         let tick: u32 = 0
         let rendered: u64 = 0
+        let meter = SoundMeter {}
         while tick < frames {
-            let gcanvas = frame_canvas(effect, layout_w, layout_h, tick)
+            let gcanvas = frame_canvas(effect, mut meter, layout_w, layout_h, tick)
             let canvas = transform_canvas(gcanvas, layout, w, hh)
             let _ = Native.render(host, dev, canvas.rgb, w, hh)
             rendered += 1
@@ -543,8 +549,9 @@ pub fn run_multi_js(
     if count == 0u64 { return 0u64 }
     let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
     let tick: u32 = 0u32
+    let meter = SoundMeter {}
     while tick < frames {
-        let gcanvas = frame_canvas(effect, layout.global_w, layout.global_h, tick)
+        let gcanvas = frame_canvas(effect, mut meter, layout.global_w, layout.global_h, tick)
         let k: u64 = 0u64
         while k < count {
             let canvas = transform_canvas(gcanvas, device_entries[k], ws[k], hs[k])
@@ -603,8 +610,9 @@ pub fn run_multi_native(
         let interval: i64 = if fps > 0u32 { 1000i64 / fps.to_i64() } else { 33i64 }
         let tick: u32 = 0u32
         let rendered: u64 = 0u64
+        let meter = SoundMeter {}
         while tick < frames {
-            let gcanvas = frame_canvas(effect, layout.global_w, layout.global_h, tick)
+            let gcanvas = frame_canvas(effect, mut meter, layout.global_w, layout.global_h, tick)
             let k: u64 = 0u64
             while k < count {
                 let canvas = transform_canvas(gcanvas, device_entries[k], ws[k], hs[k])

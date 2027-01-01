@@ -172,8 +172,8 @@ test "macro bindings are added from two chosen scripts and their routes reach th
         st.running = true
         assert !ui_apply_routes(mut st, routes, after, "/cfg/settings.json")
         // Names from the library win over the state's own idea of the effect.
-        let _ = ui_apply_routes(mut st, [.ApplyEffect { name: "audio spectrum" }], after, "/cfg/settings.json")
-        assert ui_effect_spec(st) == "audio_spectrum"
+        let _ = ui_apply_routes(mut st, [.ApplyEffect { name: "beats" }], after, "/cfg/settings.json")
+        assert ui_effect_spec(st) == "beats"
         let _ = ui_apply_routes(mut st, [.NextEffect], after, "/cfg/settings.json")
         assert ui_effect_tile(st) == .Some(0u64)
     }

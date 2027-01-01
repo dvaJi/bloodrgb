@@ -1,5 +1,5 @@
 /// State, messages and render loop of the bloodrgb window (Blood `pkg/ui`). The
-/// drawing lives in `ui_view.blood` (`ui_draw`): a SignalRGB-style shell with a
+/// drawing lives in `ui_view.blood` (`ui_draw`): a shell with a
 /// sidebar, one page at a time, a player bar and a Settings dialog.
 ///
 /// `ui_draw` never touches the host: `ui_main` snapshots the devices, plugins,
@@ -13,7 +13,7 @@
 namespace bloodrgb
 
 /// Effect choices offered by the window, in menu order: one per native EffectKind.
-pub const UI_EFFECT_LABELS: [str; 12] = [
+pub const UI_EFFECT_LABELS: [str; 13] = [
     "Solid Color",
     "Rainbow",
     "Wave",
@@ -26,10 +26,11 @@ pub const UI_EFFECT_LABELS: [str; 12] = [
     "Twinkle",
     "Audio Reactive",
     "Audio Spectrum",
+    "Beats",
 ]
 
 /// One-line description of each effect choice.
-pub const UI_EFFECT_ABOUT: [str; 12] = [
+pub const UI_EFFECT_ABOUT: [str; 13] = [
     "one color on every device.",
     "a diagonal rainbow that scrolls across the canvas.",
     "bands of color that travel down the canvas.",
@@ -40,12 +41,13 @@ pub const UI_EFFECT_ABOUT: [str; 12] = [
     "rainbow rings that spread from the middle.",
     "a bright band that sweeps from side to side.",
     "lights that flicker on over a background.",
-    "a rainbow as bright as the sound that is recorded.",
+    "a rainbow as bright as what the PC is playing.",
     "bars for eight bands of sound, bass to treble.",
+    "a new color bursts from the middle on every beat of your music.",
 ]
 
 /// Effect specs handed to `parse_effect` for each choice.
-pub const UI_EFFECT_SPECS: [str; 12] = [
+pub const UI_EFFECT_SPECS: [str; 13] = [
     "solid:#ff0000",
     "rainbow",
     "wave",
@@ -58,6 +60,7 @@ pub const UI_EFFECT_SPECS: [str; 12] = [
     "twinkle:#ffffff",
     "audio",
     "audio_spectrum",
+    "beats",
 ]
 
 /// Choice index of "rainbow", the fallback for unknown saved specs (matching
@@ -523,6 +526,7 @@ pub fn ui_effect_label_for_kind(kind: EffectKind) -> str {
         .Ambience => "Screen Ambience",
         .Audio => "Audio Reactive",
         .AudioSpectrum => "Audio Spectrum",
+        .Beats => "Beats",
         .ColorCycle => "Color Cycle",
         .RadialRainbow => "Radial Rainbow",
         .Scanner => "Scanner",
@@ -578,6 +582,7 @@ pub fn ui_effect_tile(s: UiState) -> Option<u64> {
         .Twinkle => .Some(9u64),
         .Audio => .Some(10u64),
         .AudioSpectrum => .Some(11u64),
+        .Beats => .Some(12u64),
         .Proof => .None,
     }
 }
@@ -728,6 +733,7 @@ pub fn ui_preview_rgb(s: UiState) -> (u8, u8, u8) {
         .Ambience => (60u8, 80u8, 120u8),
         .Audio => (90u8, 120u8, 90u8),
         .AudioSpectrum => (0u8, 80u8, 120u8),
+        .Beats => (120u8, 40u8, 120u8),
         .ColorCycle => effect_color(eff, 0u32, 0u32, 10u32),
         .RadialRainbow => effect_color(eff, 3u32, 1u32, 10u32),
         .Scanner => (eff.r, eff.g, eff.b),
@@ -2687,11 +2693,19 @@ pub fn ui_signal_effects(mut s: UiState, setup: SignalSetup, effects: Vec<Signal
 priv fn ui_signal_import(mut s: UiState) needs { Desktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, Hid, Qjs, Native, HtmlFx, Sys } {
     let setup = signal_setup(SIGNAL_KEY)
     s.signal_notes = []
-    let folders: Vec<str> = ["${s.signal_home}/Plugins"]
-    let mine: Vec<str> = []
-    collect_files("${setup.user_dir}/Plugins", ".js", mut mine)
-    if !mine.is_empty() { folders.push("${setup.user_dir}/Plugins") }
-    for f in folders { if !s.plugin_dirs.contains(f) { s.plugin_dirs.push(f.clone()) } }
+    let base = (std.sys.Env.var("LOCALAPPDATA") ?? ".").replace("\\", "/")
+    let cache = "${base}/WhirlwindFX/SignalRgb/cache/effects"
+    let user_dir = setup.user_dir.replace("\\", "/")
+    let keep = "${config_dir().replace("\\", "/")}/imported"
+    s.settings.plugin_dirs = s.plugin_dirs.clone()
+    for old in [signal_root(), cache.clone()] { signal_forget(mut s.settings, old) }
+    s.plugin_dirs = s.settings.plugin_dirs.clone()
+    let failed: u64 = 0u64
+    for (from, to) in [("${s.signal_home}/Plugins", "${keep}/plugins"), ("${user_dir}/Plugins", "${keep}/my-plugins")] {
+        let (done, lost) = signal_copy(from, to)
+        failed += lost
+        if done > 0u64 && !s.plugin_dirs.contains(to) { s.plugin_dirs.push(to.clone()) }
+    }
     s.settings.plugin_dirs = s.plugin_dirs.clone()
     ui_refresh(mut s)
     let sources: Vec<(str, str)> = []
@@ -2706,12 +2720,16 @@ priv fn ui_signal_import(mut s: UiState) needs { Desktop, std.sys.Env, std.sys.F
         for n in lit { names = if names.is_empty() { n.clone() } else { "${names}, ${n}" } }
         s.signal_notes.push("will light: ${names}.")
     }
-    let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
-    let cache = "${base.replace("\\", "/")}/WhirlwindFX/SignalRgb/cache/effects"
-    let n = ui_signal_effects(mut s, setup, signal_effects(s.signal_home, cache, setup.user_dir.replace("\\", "/")))
+    let found = signal_effects(s.signal_home, cache, user_dir)
+    let kept = signal_keep_effects(found, "${keep}/effects")
+    failed += found.len() - kept.len()
+    let listed = s.settings.html_effects.clone()
+    s.html.retain(|h: UiHtmlEffect| { listed.contains(h.path) })
+    let n = ui_signal_effects(mut s, setup, kept)
     s.signal_notes.push("effects in your Library: ${n}, with their settings.")
     if setup.brightness >= 0 { s.brightness = clamp_brightness(setup.brightness) }
     s.signal_notes.push("memory and graphics cards stay off. switch them on in Devices.")
+    if failed > 0u64 { s.signal_notes.push("${failed} files could not be copied. try again, or keep SignalRGB installed.") }
     s.rivals = rgb_programs_in(process_names())
     if s.rivals.contains("SignalRGB") { s.signal_notes.push("SignalRGB is open. close it before you press play, or both will drive the lights.") }
     s.signal = .Done
@@ -2893,7 +2911,7 @@ priv fn ui_live_picture(mut s: UiState, spec: str, eff: Effect) -> Canvas needs 
     }
     match eff.kind {
         .Ambience => sample_screen(eff.r.to_i32(), w, h) ?? black,
-        .Audio | .AudioSpectrum => sampled_canvas(eff, s.sample, w, h, s.tick),
+        .Audio | .AudioSpectrum | .Beats => sampled_canvas(eff, s.sample, w, h, s.tick),
         _ => Canvas { w: 0, h: 0, rgb: [] },
     }
 }
@@ -3204,7 +3222,6 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         save_settings_at(ui_settings_path(), settings)
     }
     let home = signal_home(signal_root())
-    signal_follow_settings(mut settings, signal_root(), home)
     let default_dirs = default_plugin_dirs(app_exe_dir(), config_dir())
     let dirs: Vec<str> = if settings.plugin_dirs.len() > 0u64 { settings.plugin_dirs.clone() } else { default_dirs.clone() }
     if !background && splash_enabled() {

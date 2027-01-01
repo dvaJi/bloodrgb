@@ -31,7 +31,7 @@ test "SignalRGB values are read" {
     assert signal_literal("#ff0000") == "\"#ff0000\""
 }
 
-test "the newest SignalRGB is found and its paths follow an update" {
+test "the newest SignalRGB is found" {
     provide { std.sys.MemFs } {
         assert signal_home("/v") == ""
         for d in ["/v/app-2.5.9/Signal-x64/Plugins", "/v/app-2.5.86/Signal-x64/Plugins", "/v/app-2.6.0", "/v/packages"] { std.sys.Fs.make_dir_all(d) ?? () }
@@ -41,13 +41,39 @@ test "the newest SignalRGB is found and its paths follow an update" {
         std.sys.write_text("/v/packages/a.txt", "x")?
         let home = signal_home("/v")
         assert home == "/v/app-2.5.86/Signal-x64"
-        assert signal_follow("/v/app-2.5.9/Signal-x64/Effects/A.html", "/v", home) == "${home}/Effects/A.html"
-        assert signal_follow("/v/app-2.5.86/Signal-x64/Plugins", "/v", home) == "${home}/Plugins"
-        assert signal_follow("/mine/Plugins", "/v", home) == "/mine/Plugins"
-        let s = Settings { effect: "html:/v/app-2.5.9/Signal-x64/E.html", plugin_dirs: ["/v/app-2.5.9/Signal-x64/Plugins"] }
-        signal_follow_settings(mut s, "/v", home)
-        assert s.effect == "html:${home}/E.html" && s.plugin_dirs[0] == "${home}/Plugins"
     }
+}
+
+test "an import keeps its own copies" {
+    provide { std.sys.MemFs } {
+        for d in ["/v/Plugins/Logitech", "/v/Effects/Static", "/u/Effects/Static"] { std.sys.Fs.make_dir_all(d) ?? () }
+        std.sys.write_text("/v/Plugins/a.js", "one")?
+        std.sys.write_text("/v/Plugins/Logitech/b.js", "two")?
+        std.sys.write_text("/v/Effects/Static/Same.html", "theirs")?
+        std.sys.write_text("/u/Effects/Static/Same.html", "mine")?
+        assert signal_copy("/v/Plugins", "/keep/plugins") == (2u64, 0u64)
+        assert std.sys.Fs.read_text("/keep/plugins/Logitech/b.js")? == "two"
+        assert signal_copy("/missing", "/keep/none") == (0u64, 0u64)
+
+        let kept = signal_keep_effects(signal_effects("/v", "/none", "/u"), "/keep/effects")
+        assert kept.len() == 2u64 && kept[0].name == "Same.html" && kept[1].name == "Same.html"
+        assert std.sys.Fs.read_text(kept[0].path)? == "mine" && std.sys.Fs.read_text(kept[1].path)? == "theirs"
+        assert signal_keep_effects([SignalEffect { name: "gone", path: "/v/gone/effect.html" }], "/keep/effects").is_empty()
+        // Importing again takes the same places.
+        assert signal_keep_effects(signal_effects("/v", "/none", "/u"), "/keep/effects")[1].path == kept[1].path
+    }
+}
+
+test "files used in SignalRGB's folder are forgotten, others stay" {
+    let s = Settings {
+        plugin_dirs: ["/v/app-2.5.9/Signal-x64/Plugins", "/mine"],
+        html_effects: ["/v/app-2.5.9/E.html", "/vx/E.html"],
+        html_params: [ParamOverride { plugin: "/v/app-2.5.9/E.html", property: "a", value: "1" }, ParamOverride { plugin: "/vx/E.html", property: "a", value: "1" }],
+    }
+    signal_forget(mut s, "/v")
+    assert s.plugin_dirs.len() == 1u64 && s.plugin_dirs[0] == "/mine"
+    assert s.html_effects.len() == 1u64 && s.html_effects[0] == "/vx/E.html"
+    assert s.html_params.len() == 1u64 && s.html_params[0].plugin == "/vx/E.html"
 }
 
 test "the registry reader lists keys and text" {

@@ -245,6 +245,9 @@ typedef struct HtmlFx {
     char *held; // the current path while a Path2D is drawn: points, then subpaths
     int32_t held_npts, held_nsubs, held_cur;
     int32_t demo; // engine.audio is made up: this run is for a still picture
+    int32_t hears; // engine.audio was read since htmlfx_hears
+    double level, density; // what engine.audio gives, see htmlfx_sound
+    uint8_t freq[200];
 } HtmlFx;
 
 // ------------------------------------------------------------------ helpers
@@ -2715,8 +2718,23 @@ static JSValue js_fx_measure_text(JSContext *ctx, JSValueConst th, int argc, JSV
 
 // ------------------------------------------------------------------ engine.audio
 
-// vendor/audio_win.c: what the PC is playing.
-void audio_hear(double *level, double *density, uint8_t *freq);
+// What html_effect_frame heard for the coming frame (sound.blood).
+void htmlfx_sound(int64_t hh, double level, double density, const uint8_t *freq, size_t n) {
+    HtmlFx *h = (HtmlFx *)(intptr_t)hh;
+    if (!h) return;
+    h->level = level;
+    h->density = density;
+    memset(h->freq, 0, sizeof h->freq);
+    memcpy(h->freq, freq, n < sizeof h->freq ? n : sizeof h->freq);
+}
+
+// Whether the effect asked for the sound since the last call.
+int32_t htmlfx_hears(int64_t hh) {
+    HtmlFx *h = (HtmlFx *)(intptr_t)hh;
+    int32_t yes = h ? h->hears : 0;
+    if (h) h->hears = 0;
+    return yes;
+}
 
 // __htmlfx_audio(0 level | 1 density | 2 frequencies)
 static JSValue js_fx_audio(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
@@ -2724,13 +2742,16 @@ static JSValue js_fx_audio(JSContext *ctx, JSValueConst th, int argc, JSValueCon
     HtmlFx *h = (HtmlFx *)JS_GetContextOpaque(ctx);
     int32_t what = 0;
     double level = -8.0, density = 0.3;
-    uint8_t freq[200];
+    uint8_t freq[200] = {0};
     if (argc > 0) JS_ToInt32(ctx, &what, argv[0]);
     if (h && h->demo) {
         // Still pictures show a made-up chord, and nobody listens for them.
         for (int i = 0; i < 200; i++) freq[i] = (uint8_t)(110.0 * exp(-i / 40.0) * (0.55 + 0.45 * cos(i * 0.9)));
-    } else {
-        audio_hear(&level, &density, freq);
+    } else if (h) {
+        h->hears = 1;
+        level = h->level;
+        density = h->density;
+        memcpy(freq, h->freq, sizeof freq);
     }
     if (what == 0) return JS_NewFloat64(ctx, level);
     if (what == 1) return JS_NewFloat64(ctx, density);
@@ -3078,6 +3099,7 @@ int64_t htmlfx_new(const char *script, const char *props_json, int32_t width, in
     if (height > HTMLFX_MAX_DIM) height = HTMLFX_MAX_DIM;
     h->w = width;
     h->h = height;
+    h->level = -100.0; // nothing heard yet
     h->fb = (uint8_t *)calloc((size_t)width * (size_t)height * 4u, 1);
     if (!h->fb) {
         free(h);

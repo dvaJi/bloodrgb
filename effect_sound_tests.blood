@@ -1,7 +1,7 @@
 /// Tests for what HTML effects hear (`engine.audio`) and the canvas calls sound effects use.
 namespace bloodrgb
 
-/// The test side of `vendor/audio_win.c`.
+/// Stands in for the PC in `vendor/audio_win.c`.
 extern service HeardSound {
     fn feed(samples: [i16]) = "audio_feed"
 }
@@ -31,6 +31,8 @@ test "effects hear the level and frequencies of the sound" {
         assert h != 0
         defer HtmlFx.free(h)
         HeardSound.feed(es_tone(1000.0, 0.5))
+        // The first frame tells that the effect listens.
+        assert es_px(html_effect_frame(h, 32, 20), 0u64, 0u64) == (0u8, 0u8, 200u8)
         // -6 dB; 1000 Hz is the 21st step of 46.9 Hz.
         assert es_px(html_effect_frame(h, 32, 20), 0u64, 0u64) == (94u8, 21u8, 200u8)
         HeardSound.feed(es_tone(93.75, 0.4))

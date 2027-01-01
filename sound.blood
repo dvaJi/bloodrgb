@@ -1,0 +1,191 @@
+/// What the PC is playing: loudness, frequencies, and the bands and beats the sound
+/// effects draw. `vendor/audio_win.c` only hands over the samples.
+namespace bloodrgb
+
+/// Samples looked at together; at 48 kHz each frequency step is 47 Hz.
+pub const SOUND_N: u64 = 1024u64
+/// Frequency steps kept, up to 9.4 kHz.
+pub const SOUND_STEPS: u64 = 200u64
+/// Where each of the eight bands starts, in frequency steps, and where the last one ends.
+const SOUND_BANDS: [u64; 9] = [1u64, 3u64, 5u64, 9u64, 16u64, 30u64, 55u64, 100u64, 200u64]
+/// Sound quieter than this is not turned up any further.
+const SOUND_FLOOR: f64 = 0.004
+/// The fewest ticks between beats: about three flashes a second at 30 frames, as faster
+/// ones can harm people with photosensitive epilepsy.
+pub const SOUND_BEAT_GAP: u32 = 10u32
+const SOUND_TAU: f64 = 6.283185307179586
+
+/// One look at the sound.
+pub struct Sound {
+    /// In dB: -100 for silence, just under 0 for a full-scale tone.
+    pub level: f64 = -100.0
+    /// 0 for a pure tone, 1 for noise.
+    pub density: f64 = 0.0
+    /// How strong each frequency step is, 1 for a full-scale tone; empty in silence.
+    pub steps: Vec<f64> = []
+}
+
+/// What a sound effect draws in one tick.
+pub struct LiveSample {
+    /// Loudness next to the loudest of the last seconds, 0..255.
+    pub level: i32 = 0
+    /// The same for eight bands, bass to treble.
+    pub bands: Vec<u32> = []
+    /// Flashes to 255 on a beat and fades.
+    pub flash: u32 = 0u32
+    /// Ticks since the last beat.
+    pub since: u32 = 1000u32
+    /// Changes with each beat.
+    pub hue: u32 = 0u32
+}
+
+/// What is remembered from tick to tick: how loud it gets, and the bass so far.
+pub struct SoundMeter {
+    pub peak_level: f64 = 0.0
+    pub peak_band: f64 = 0.0
+    pub bass: f64 = 0.0
+    pub shown: LiveSample = LiveSample {}
+}
+
+/// Looks at the first `SOUND_N` samples (-1..1); missing ones are silent.
+pub fn sound_analyse(samples: Vec<f32>) -> Sound {
+    let re: Vec<f64> = Vec.filled<f64>(SOUND_N, 0.0)
+    let im: Vec<f64> = Vec.filled<f64>(SOUND_N, 0.0)
+    let n = SOUND_N.to_f64()
+    let sum: f64 = 0.0
+    for i in 0u64..std.num.min(samples.len(), SOUND_N) {
+        let x = samples[i].to_f64()
+        sum += x * x
+        re[i] = x * (0.5 - 0.5 * std.f64.cos(SOUND_TAU * i.to_f64() / n))
+    }
+    if !(sum > 0.0) { return Sound {} }
+    sound_fft(mut re, mut im)
+    let out = Sound { level: std.f64.clamp(10.0 * std.f64.log10(2.0 * sum / n), -100.0, -0.01) }
+    let logs: f64 = 0.0
+    let powers: f64 = 0.0
+    for i in 0u64..SOUND_STEPS {
+        let power = re[i] * re[i] + im[i] * im[i]
+        out.steps.push(std.f64.sqrt(power) * 4.0 / n)
+        logs += std.f64.ln(power + 0.000000000001)
+        powers += power + 0.000000000001
+    }
+    // How flat the spectrum is; white noise measures 0.56 in a single look.
+    let count = SOUND_STEPS.to_f64()
+    out.density = std.f64.min(std.f64.exp(logs / count) / (powers / count) / 0.56, 1.0)
+    out
+}
+
+/// In-place radix-2 FFT; the length is a power of two.
+priv fn sound_fft(mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n = re.len()
+    let j: u64 = 0u64
+    for i in 1u64..n {
+        let bit = n / 2u64
+        while j & bit != 0u64 {
+            j = j ^ bit
+            bit = bit / 2u64
+        }
+        j = j ^ bit
+        if i < j {
+            let r = re[i]
+            re[i] = re[j]
+            re[j] = r
+            let m = im[i]
+            im[i] = im[j]
+            im[j] = m
+        }
+    }
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len / 2u64
+        for k in 0u64..half {
+            let angle = SOUND_TAU * k.to_f64() / len.to_f64()
+            let wr = std.f64.cos(angle)
+            let wi = 0.0 - std.f64.sin(angle)
+            let a = k
+            while a < n {
+                let b = a + half
+                let xr = re[b] * wr - im[b] * wi
+                let xi = re[b] * wi + im[b] * wr
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] = re[a] + xr
+                im[a] = im[a] + xi
+                a += len
+            }
+        }
+        len = len * 2u64
+    }
+}
+
+/// The frequency steps as the bytes `engine.audio.freq` has. Effects read them as signed
+/// or unsigned, and 127 is the most both agree on.
+pub fn sound_bytes(s: Sound) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(SOUND_STEPS, 0u8)
+    for i in 0u64..s.steps.len() { out[i] = (std.f64.min(s.steps[i] * 255.0, 127.0) + 0.5).to_u8() }
+    out
+}
+
+/// `part` of `whole` as 0..255.
+priv fn sound_share(part: f64, whole: f64) -> u32 {
+    if whole <= 0.0 { 0u32 } else { (std.f64.clamp(part / whole, 0.0, 1.0) * 255.0).to_u32() }
+}
+
+/// One tick later: follows the loudness, so quiet and loud music look alike, and finds
+/// the beats, which are bass well above what it was lately.
+pub fn sound_step(mut m: SoundMeter, s: Sound) -> LiveSample {
+    let level = if s.steps.is_empty() { 0.0 } else { std.f64.exp(s.level * 0.11512925464970229) }
+    let bands: Vec<f64> = []
+    let top: f64 = 0.0
+    for b in 0u64..8u64 {
+        let sum: f64 = 0.0
+        if !s.steps.is_empty() {
+            for i in SOUND_BANDS[b]..SOUND_BANDS[b + 1u64] { sum += s.steps[i] * s.steps[i] }
+        }
+        bands.push(std.f64.sqrt(sum))
+        top = std.f64.max(top, bands[b])
+    }
+    m.peak_level = std.f64.max(std.f64.max(level, m.peak_level * 0.998), SOUND_FLOOR)
+    m.peak_band = std.f64.max(std.f64.max(top, m.peak_band * 0.998), SOUND_FLOOR)
+
+    let out = LiveSample { level: sound_share(level, m.peak_level).to_i32(), hue: m.shown.hue }
+    for b in 0u64..8u64 {
+        // The root brings out the quiet bands. Bars rise at once and sink slowly.
+        let now = sound_share(std.f64.sqrt(bands[b]), std.f64.sqrt(m.peak_band))
+        let was = if b < m.shown.bands.len() { m.shown.bands[b] * 4u32 / 5u32 } else { 0u32 }
+        out.bands.push(std.num.max(now, was))
+    }
+    let bass = std.f64.max(bands[0], bands[1])
+    out.since = std.num.min(m.shown.since + 1u32, 1000u32)
+    out.flash = m.shown.flash * 4u32 / 5u32
+    if bass > m.bass * 1.4 && bass > m.peak_band * 0.25 && out.since >= SOUND_BEAT_GAP {
+        out.since = 0u32
+        out.flash = 255u32
+        out.hue = (out.hue + 47u32) % 360u32
+    }
+    m.bass = m.bass * 0.9 + bass * 0.1
+    m.shown = out.clone()
+    out
+}
+
+/// How far `at` is from the middle of `size` pixels, 0..1.
+priv fn beats_off(at: u32, size: u32) -> f64 {
+    if size < 2u32 { 0.0 } else { std.f64.abs(2.0 * at.to_f64() / (size - 1u32).to_f64() - 1.0) }
+}
+
+/// How far a pixel is from the middle, 0..255 at the far edges.
+pub fn beats_far(x: u32, y: u32, w: u32, h: u32) -> u32 {
+    let dx = beats_off(x, w)
+    let dy = beats_off(y, h)
+    (std.f64.min(std.f64.sqrt(dx * dx + dy * dy), 1.0) * 255.0).to_u32()
+}
+
+/// The Beats effect `far` from the middle: bass in the middle to treble outside. Each beat
+/// flashes and sends a new color outwards over the old one.
+pub fn beats_rgb(s: LiveSample, far: u32) -> (u8, u8, u8) {
+    if s.bands.len() < 8u64 { return (0u8, 0u8, 0u8) }
+    let (r, g, b) = hue_rgb(if far <= s.since * 40u32 { s.hue } else { (s.hue + 313u32) % 360u32 })
+    let band = s.bands[(std.num.min(far, 255u32) * 7u32 / 255u32).to_u64()]
+    let light = std.num.max(band * 3u32 / 4u32, s.flash)
+    ((r.to_u32() * light / 255u32).to_u8(), (g.to_u32() * light / 255u32).to_u8(), (b.to_u32() * light / 255u32).to_u8())
+}

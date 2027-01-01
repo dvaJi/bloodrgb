@@ -33,7 +33,7 @@ pub struct OutputPost {
     pub frame_seq: u64 = 0u64
     pub stop: bool = false
 
-    /// What the audio effects hear, sampled here since recording takes a while.
+    /// What the sound effects hear; both sides draw this one.
     pub sample: LiveSample = LiveSample {}
     /// Ids (`output_*_id`) of the lights that could not be reached.
     pub failed: Vec<str> = []
@@ -63,6 +63,7 @@ pub fn output_row(f: OutputFrame, sample: LiveSample, width: i32) -> Vec<u8> {
 pub fn outputs_work(post: std.sync.Mutex<OutputPost>)
     needs { Hid, WinRtLights, Capture, std.sys.Net, std.sys.Clock } {
     let seen_frame: u64 = 0u64
+    let meter = SoundMeter {}
     let stop = false
     while !stop {
         let (plan, plan_seq): (OutputPlan, u64) = post.with { mut p => (p.plan.clone(), p.plan_seq) }
@@ -114,7 +115,7 @@ pub fn outputs_work(post: std.sync.Mutex<OutputPost>)
             }
             if frame is .Some(f) && frame_seq != seen_frame {
                 seen_frame = frame_seq
-                let sample = live_sample(f.effect)
+                let sample = live_sample(f.effect, mut meter)
                 post.with { mut p => { p.sample = sample.clone() } }
                 for i in 0..sessions.len() {
                     if sessions[i].failed { continue }

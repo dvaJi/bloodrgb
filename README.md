@@ -2,33 +2,26 @@
 
 # bloodrgb
 
-A SignalRGB alternative written in **Blood** (https://github.com/anomalyco/blood, v0.0.28).
+Free, local RGB lighting for Windows, written in **Blood** (https://github.com/anomalyco/blood, v0.0.28). No
+accounts and no cloud.
 
-- **SignalRGB JS plugin compatibility** — loads plugins from
-  [`signalrgb/signal-plugins`](https://gitlab.com/signalrgb/signal-plugins) and any other SignalRGB plugin folder
-  (`.js` with `export function Name()/VendorId()/ProductId()/Validate()/...`) on **QuickJS-ng 0.19**, with a
-  SignalRGB-shaped `device` host object.
-- **Native Blood plugin system** — plugins written in Blood, built as `.dll` with `blood build --emit cdylib`,
-  loaded through a C ABI (`bloodrgb_native_*`). Native plugins skip the JS layer and are faster by default.
-- **Native effects** — solid/rainbow/wave/breathing/gradient/ambience/audio canvases rendered in Blood,
-  plus freeRGB-style `colorcycle`, `radial`, `scanner`, `twinkle` and `audio_spectrum` (live 8-band
-  Goertzel spectrum bars) — sampled by `device.color(x, y)`.
-- **Network LEDs** — native LIFX, Yeelight, E1.31 (sACN), DDP and WLED controllers driven directly from
-  Blood (Devices page or `netleds` CLI; `%LOCALAPPDATA%/bloodrgb/network.json`; explicit private/loopback addresses only).
-- **Native Gigabyte RGB Fusion 2 USB** — motherboard ARGB headers for `048d:5711` (IT5711, 6 channels,
-  the controller on this PC's X870 board), `048d:5702/8297/8950` and `0414:a100` via HID feature reports
-  (`fusion2-info` / `fusion2-run`).
-- **Windows HID backend** — SetupAPI enumeration + HidD/WriteFile I/O. Plus serial COM ports, system info
-  and process helpers, and an SMBus API surface (unavailable without a kernel driver).
-- **Layouts, settings, playlists** — SignalRGB-style device layout over a global canvas, a settings store
-  (`%LOCALAPPDATA%/bloodrgb/settings.json`), playlist helpers, `set-effect`.
-- **Macros** — SignalRGB Macroscripts Actions/Inputs evaluated on QuickJS (`system.action` URL routing,
-  foreground/idle probes).
-- **Native UI** — open `bloodrgb.exe` for a `pkg/ui` window laid out like SignalRGB: Library, Lighting,
-  Devices, Macros, Monitoring, LCD and Settings, with a player bar along the bottom. It plays on every matched
-  device at once, plus the network lights, Fusion 2 headers and Windows Dynamic Lighting devices you switch on.
+- **Native effects** — thirteen of them, drawn in Blood: solid, rainbow, wave, breathing, gradient, color cycle,
+  radial, scanner, twinkle, screen ambience, and three that follow your music: **Beats**, Audio Reactive and Audio
+  Spectrum. They hear what the PC is playing, not the microphone, and adjust to how loud it is.
+- **Native lights** — network lights (LIFX, Yeelight, E1.31, DDP and WLED; explicit private/loopback addresses only),
+  Gigabyte RGB Fusion 2 motherboard headers (`048d:5711`, `048d:5702/8297/8950`, `0414:a100`) and Windows Dynamic
+  Lighting devices, driven straight from Blood.
+- **Native plugins** — written in Blood, built as `.dll` with `blood build --emit cdylib` and loaded through a C ABI
+  (`bloodrgb_native_*`).
+- **Native UI** — open `bloodrgb.exe`: Library, Lighting, Devices, Macros, Monitoring, LCD and Settings, with a player
+  bar along the bottom. It plays on every matched device at once.
+- **Layouts, settings, playlists, macros** — devices placed on one canvas, presets, playlists, and scripts that react to
+  keys, apps, idle time and more.
 - **Runs in the background** — closing the window keeps the lighting going from the tray icon (Show / Exit),
   and Settings has a "start with Windows" switch.
+- **Moving from SignalRGB** — brings your setup over once and keeps its own copies, so you can uninstall SignalRGB
+  afterwards. Its JavaScript plugins and `.html` effects run here too. Most keyboards and mice still need such a
+  plugin: there are no native ones for them yet.
 
 Feature coverage and gaps: see [PARITY.md](./PARITY.md).
 
@@ -76,12 +69,6 @@ then run the **Release** workflow. `check` tries everything without publishing; 
 
 ## Usage
 
-**Coming from SignalRGB?** When it is installed, bloodrgb offers to bring your setup over: its plugins, its effects
-with their settings, where your devices are on the canvas, the LEDs on each motherboard header, and the brightness.
-Plugins and effects are used from SignalRGB's folder, so keep it installed, but close it while bloodrgb plays. Effects
-that react to sound hear what the PC is playing, not the microphone. Effects that need SignalRGB's screen or sensor
-data are left out. "Import from SignalRGB" in Settings > Folders asks again.
-
 Open `bloodrgb.exe`. Plugins are not included: choose the folder that holds yours in Settings > Folders >
 "Add folder", or put them in a `plugins` folder next to the program or in `%LOCALAPPDATA%\bloodrgb\plugins`.
 
@@ -93,7 +80,7 @@ Open `bloodrgb.exe`. Plugins are not included: choose the folder that holds your
 - **LCD** chooses what a device's screen shows: the lighting, a clock, the GPU temperature (NVIDIA only)
   or an `.html` page.
   This was only tried on simulated screens so far.
-- **Library** has the built-in effects, your presets, SignalRGB `.html` effects ("Add effect") and the playlist.
+- **Library** has the built-in effects, your presets, `.html` effects ("Add effect") and the playlist.
 - **Macros** joins a trigger script to an action script, with their options. Bindings run while bloodrgb is open
   or in the tray. Actions can also switch playlists, saved layouts, pages and LCD profiles.
 - Closing the window hides it to the tray. Exit from the tray icon's menu, or turn "keep running when closed"
@@ -147,6 +134,14 @@ bloodrgb fusion2-run --leds 1 --effect "solid:#000000" --frames 1 --fps 30
 - `fusion2-info` / `fusion2-run --leds C1,C2,...` — probe Fusion 2 controllers read-only (product, channels,
   calibrated colour orders) or stream frames to the chosen headers (19-LED feature reports, volatile mode
   restore; `--write-lengths` also updates strip length classes).
+
+## Moving from SignalRGB
+
+When SignalRGB is installed, bloodrgb offers once to bring your setup over: its plugins, its effects with their
+settings, where your devices are on the canvas, the LEDs on each motherboard header, and the brightness. The plugins
+and effects are copied to `%LOCALAPPDATA%\bloodrgb\imported` for your own use, so you can uninstall SignalRGB
+afterwards. Until then, close it while bloodrgb plays. Effects that need its screen or sensor data are left out.
+"Import from SignalRGB" in Settings > Folders does it again, and replaces the copies.
 
 ## SignalRGB JS host (QuickJS)
 
@@ -211,7 +206,7 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `ui.blood` | Window state, messages and playback of `bloodrgb ui`: effects and colors, brightness, presets, playlist, layout, params, macros, LCD profiles and their persistence; playback keeps one plugin open per device (`ui_live_frame`), "send one frame" is a one-shot (`ui_dispatch`, `ui_apply`, `ui_send_once`, `ui_main`) |
 | `hardware.blood` | Tested devices, the proof colours of a hardware test, known RGB programs, starting without hardware after failed starts |
 | `outputs.blood` | Background thread of the window (`outputs_work`; `outputs_retry` watches for lost network lights) that sends the canvas to network lights, Fusion 2 headers and Dynamic Lighting devices, and samples audio for the effects that need it |
-| `ui_view.blood` | Window drawing (`ui_draw`), laid out like SignalRGB and styled like blood-lang.org (OpenMono, red ink stamps, underlined tabs, hatched bars): sidebar (Library, Lighting, Devices, Macros, Monitoring, LCD, Settings), bottom player bar with brightness, effect cards, live canvas with draggable devices, color cards, Settings and first-run dialogs |
+| `ui_view.blood` | Window drawing (`ui_draw`), styled like blood-lang.org (OpenMono, red ink stamps, underlined tabs, hatched bars): sidebar (Library, Lighting, Devices, Macros, Monitoring, LCD, Settings), bottom player bar with brightness, effect cards, live canvas with draggable devices, color cards, Settings and first-run dialogs |
 | `providers.blood` | Hardware providers (`Providers`): `gpu_names`, `temperatures`, `fan_rpms`, `motherboard` (DXGI/NVAPI/SMBIOS) |
 | `macro_daemon.blood` | Macro bindings store (`macros.json`) + bounded daemon: `load/save_bindings_at`, `upsert_binding`, `upsert_binding_opts`, `remove_binding`, `binding_matches`, `apply_events`, `partition_bindings`, `daemon_tick`, `run_daemon` (poll inputs + key stream + synthesized app events + audio/ resume probes), `persist_effect_if_changed` |
 | `macro_events.blood` | Event-driven macro inputs: event JSON builders (Effect/Layout/LCD/Audio/Process/Foreground/Idle/Lock/Sleep/Resume/Logoff, mouse click + LCD button/dial), `KeyStream`/`key_events_diff`, `resolve_input_path`, `fire_application_event`, `fire_key_events`, `fire_mouse_events`, `fire_lcd_events`, `mouse_clicked_json` (display name + buttonCode)/`mouse_button_name`/`mouse_json_from_spec`/`mouse_code_for_poll`/`input_event_to_mouse_json`, `word_typed_binding_fires` |
@@ -221,18 +216,19 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `splash.blood` | `Splash` service wrapper: animated Win32 GDI splash before the main window (`splash_show`, `splash_enabled`) |
 | `dynamic_lighting.blood` | Windows Dynamic Lighting LampArray backend (`WinRtLights`, `LampDevice`, `wdl_devices/set_colors/set_color/enabled/set_enabled/set_canvas`) |
 | `services_net.blood` | Network service plugins: `ServiceController`, `discover_service_controllers`, `discover_network_mdns`, `run_network_plugin` (WLED/WLC over UDP) |
-| `signalrgb.blood` | Reads an installed SignalRGB: `signal_home`, `signal_setup` (registry), `signal_effects`, `signal_follow_settings` (new folder after an update) |
+| `signalrgb.blood` | Brings a SignalRGB setup over: `signal_home`, `signal_setup` (registry), `signal_effects`, `signal_copy` / `signal_keep_effects` (own copies), `signal_forget` |
 | `smbus.blood` | SMBus plugin host integration: `is_smbus_plugin`, `plugin_scan_addresses[_raw]` (calls plugin `Scan(bus)`), `run_js_smbus` (bound-address canvas render), `smbus_identity_label` |
 | `gpubus.blood` | GPU FreeAddressBus plugin host: `is_gpu_plugin`, `plugin_scan_addresses_gpu`, `plugin_scan_gpu_bindings`, `plugin_first_gpu_binding`, `run_js_gpubus` (NVIDIA GPU port via private NvAPI I2CReadEx/WriteEx), `GpuBusBinding` |
 | `nvbus.blood` | NVIDIA NVAPI transport (`NvBus`: identities, `nvbus_gpus`, `nvbus_read/write` GPU-port via private `NvAPI_I2CReadEx/WriteEx`, `nvbus_read_gpu/write_gpu` explicit port/speed, `_ex` DDC variants, `nvbus_selftest`; dynamic nvapi64.dll) |
 | `mdns.blood` | mDNS/DNS-SD: `Mdns` service (`mdns_parse_response`/`mdns_browse`/`mdns_resolve`), `MdnsRecord`/`MdnsService`/`MdnsResult`, `mdns_parse`, `mdns_browse`, `mdns_discover_wled`, `mdns_resolve_ip` |
 | `lcd_faces.blood` | What an LCD shows: `lcd_face_open`/`lcd_face_frame` (clock, GPU temperature, `.html` page), sizes and turns |
 | `lcd_profiles.blood` | LCD profile store (`lcd_profiles.json`): `LcdProfile`, `load/save_lcd_profiles_at`, `upsert_lcd_profile`, `find_lcd_profile`, `remove_lcd_profile`, `set_active_lcd_profile` |
-| `capture.blood` | screen capture (GDI sample) + audio level and 8-band Goertzel spectrum probes (`Capture`); ambience effect helpers |
+| `capture.blood` | `Capture`: a monitor's picture (GDI) for the ambience effect, and `sound_now`, what the PC is playing |
+| `sound.blood` | Makes sense of the sound: `sound_analyse` (level, FFT), `sound_step` (eight bands, adjusting to the loudness, and beats), `beats_rgb` |
 | `macro_runtime.blood` | input runtime (snapshot/diff events, key/mouse/idle/lock probes) + `ActionState`/`apply_route`/`run_macro_action` |
 | `components.blood` | `Components/**/*.json` loader (`ComponentDef`, `ComponentEntry`, `load_components`) |
 | `mcp.blood` | Streamable-HTTP MCP server on `/mcp` (default port 16037): tools `devices`/`plugins`/`effect`/`app`/`read`/`sensors`/`presets`, SSE GET pull pump (keepalives + `notifications/message` pushes), `run_mcp`, `claude_desktop_config_json`, `merge_mcp_config`/`install_mcp_config` |
-| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `hid_device_tests.blood`, `effect_sound_tests.blood`, `signalrgb_tests.blood`, `lcd_faces_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood`, `fonts_tests.blood`, `effects_free_tests.blood`, `gigabyte_tests.blood`, `netleds_tests.blood`, `app_tests.blood`, `ui_lights_tests.blood`, `hardware_tests.blood` | 435 tests |
+| `tests.blood`, `io_tests.blood`, `layout_tests.blood`, `macros_tests.blood`, `host_ext_tests.blood`, `ui_tests.blood`, `hid_device_tests.blood`, `effect_sound_tests.blood`, `sound_tests.blood`, `signalrgb_tests.blood`, `lcd_faces_tests.blood`, `capture_tests.blood`, `services_tests.blood`, `macro_runtime_tests.blood`, `mcp_tests.blood`, `components_tests.blood`, `engine_ext_tests.blood`, `playlist_presets_tests.blood`, `providers_tests.blood`, `macro_daemon_tests.blood`, `lcd_profiles_tests.blood`, `macro_events_tests.blood`, `audio_effect_tests.blood`, `serial_tests.blood`, `os_events_tests.blood`, `rawusb_tests.blood`, `tray_tests.blood`, `html_effect_tests.blood`, `hybrid_tests.blood`, `splash_tests.blood`, `dynamic_lighting_tests.blood`, `services_net_tests.blood`, `serial_match_tests.blood`, `mdns_tests.blood`, `pawnio_bus_tests.blood`, `nvbus_tests.blood`, `smbus_tests.blood`, `gpubus_tests.blood`, `fonts_tests.blood`, `effects_free_tests.blood`, `gigabyte_tests.blood`, `netleds_tests.blood`, `app_tests.blood`, `ui_lights_tests.blood`, `hardware_tests.blood` | 441 tests |
 | `assets/` | The icon: `icon.svg` / `icon.png`, `icon-small.svg` (20-32 px) and `icon-16.svg` without the tile, and `bloodrgb.ico` made from the three (exe, window and tray icon) |
 | `vendor/*.c` | `rjs_host.c` (QuickJS host + service/UDP/WinHTTP XHR + real HID info/endpoints + `@SignalRGB/*` modules with real SMBIOS data + relative `./x.js` module loading), `hid_win.c` (enumeration, I/O, caps), `native_host.c`, `image_enc.c` (JPEG/BMP for LCDs), `serial_win.c` (COM open_ex framing + port info) / `serial_win.h`, `rawusb_win.c`/`rawusb_win.h` (WinUSB enumeration + control/bulk transfers), `tray_win.c` (Shell_NotifyIcon tray), `app_win.c` (console, autostart, single window), `html_effect_win.c` (QuickJS HTML-effect canvas host), `splash_win.c` (animated GDI splash window), `fonts_win.c` (embeds `vendor/fonts/*.ttf`, both under the SIL Open Font License, see `vendor/fonts/*-OFL.txt`), `winrt_lights_win.c` (WinRT Dynamic Lighting LampArray), `mdns_win.c` (mDNS browse + DNS response parser), `nvbus_win.c` (NVAPI GPU PCI identity + public DDC I2C + private `NvAPI_I2CReadEx`/`I2CWriteEx` GPU-port transport with port/speed control), `bus_win.c` (PawnIO-backed SMBus backend), `sys_win.c`, `bus_win.c`, `macro_win.c` (Action/Input metadata + onApplication/onKey/onMouse/onLcdInput host + key names/send), `os_events_win.c` (WASAPI peak meter + interrupt clocks + OS notification hook window), `capture_win.c`, `providers_win.c` (DXGI/NVAPI/SMBIOS motherboard/BIOS/RAM) |
 | `testdata/` | Sample SignalRGB plugins + macroscripts + `gpubus/` synthetic GPU-bus plugins for tests |
