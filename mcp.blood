@@ -4,7 +4,7 @@
 namespace bloodrgb
 
 /// Version reported by the bloodrgb MCP server.
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.1.1"
 
 /// Default SignalRGB MCP port.
 pub const DEFAULT_PORT: u16 = 16037u16
