@@ -1699,7 +1699,9 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
         if !effect_given { effect_spec = settings.effect.clone() }
         if !sim {
             let devices = list_devices()
-            for e in driver_entries(devices) {
+            let receivers: Vec<DriverReceiver> = []
+            driver_receivers(devices, mut receivers)
+            for e in driver_entries(devices, receivers) {
                 if e.info.name != plugin_name { continue }
                 if prove { say_prove(plugin_name, e.info.vendor_ids[0], e.info.product_ids[0], code)? }
                 say_line("run: ${plugin_name} effect=${effect_spec} frames=${frames} fps=${fps} (built-in driver)")?

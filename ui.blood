@@ -279,6 +279,7 @@ pub struct UiState {
     /// Raised by every rescan, so playback opens its devices again.
     pub scan_seq: u64 = 0
     pub devices: Vec<HidDevice> = []
+    pub receivers: Vec<DriverReceiver> = []
     pub plugins: Vec<PluginEntry> = []
     pub plugin_dirs: Vec<str> = []
     /// Where what is known about the plugins is kept between scans, "" to keep nothing.
@@ -789,6 +790,7 @@ pub fn ui_persist_on(msg: UiMsg) -> bool {
 /// and changed folders.
 pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.Stdio } {
     let chosen = ui_plugin_name(s)
+    s.receivers = []
     if s.plugin_dirs.len() > 0 {
         let entries: Vec<PluginEntry> = []
         ui_load_plugins(s.plugin_dirs, s.plugin_cache, mut entries)
@@ -810,17 +812,18 @@ priv fn ui_load_plugins(dirs: Vec<str>, cache: str, mut entries: Vec<PluginEntry
 }
 
 /// The plugins with the drivers for `devices` before them, so a device goes to its driver.
-priv fn ui_with_drivers(devices: Vec<HidDevice>, plugins: Vec<PluginEntry>) -> Vec<PluginEntry> {
-    let out = driver_entries(devices)
+priv fn ui_with_drivers(devices: Vec<HidDevice>, receivers: Vec<DriverReceiver>, plugins: Vec<PluginEntry>) -> Vec<PluginEntry> {
+    let out = driver_entries(devices, receivers)
     for e in plugins { if !e.path.starts_with(DRIVER_PREFIX) { out.push(PluginEntry { path: e.path.clone(), info: e.info.clone(), native: e.native }) } }
     out
 }
 
 priv fn ui_find_devices(mut s: UiState, chosen: str) needs { Hid } {
     s.devices = if s.safe { [] } else { list_devices() }
-    s.plugins = ui_with_drivers(s.devices, s.plugins)
-    s.plugin_choice = ui_clamp_choice(ui_plugin_index(s.plugins, chosen), s.plugins.len())
-    driver_adopt(mut s.settings, s.plugins)
+    driver_receivers(s.devices, mut s.receivers)
+    s.plugins = ui_with_drivers(s.devices, s.receivers, s.plugins)
+    let pick = driver_adopt(mut s.settings, s.plugins, chosen)
+    s.plugin_choice = ui_clamp_choice(ui_plugin_index(s.plugins, pick), s.plugins.len())
     s.smbus_addr = -1
     s.smbus_scanned = false
     s.smbus_plugin = ""
@@ -2876,7 +2879,7 @@ priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bu
     if path.starts_with(DRIVER_PREFIX) {
         for d in s.devices {
             if !driver_part(path, d) || !info_matches_device(info, d) { continue }
-            s.live.push(UiLive { info: info.clone(), light: DriverLight { driver: path.clone(), path: d.path.clone() }, w: info.size[0], h: info.size[1], placed: true })
+            s.live.push(UiLive { info: info.clone(), light: driver_light(path, d), w: info.size[0], h: info.size[1], placed: true })
         }
         s.status = "${info.name} is lit by its built-in driver"
         return
@@ -3089,8 +3092,8 @@ pub fn ui_send_once(mut s: UiState)
     for l in s.live { if l.js != 0i64 { Qjs.wait(l.js) } else if l.native != 0i64 { Native.play_wait(l.native) } }
     ui_live_frame(mut s)
     for l in s.live {
-        // Nobody else has it open while paused.
-        if !l.light.driver.is_empty() && !driver_once(l.light) { s.status = "${l.info.name} does not answer" }
+        // Nobody else has it open while paused. A backup may well be silent.
+        if !l.light.driver.is_empty() && !driver_once(l.light) && !l.light.backup { s.status = "${l.info.name} does not answer" }
         if l.js != 0i64 {
             Qjs.wait(l.js)
             s.writes += Qjs.write_count(l.js)
@@ -3173,7 +3176,8 @@ pub fn ui_exchange_drivers(mut s: UiState, post: std.sync.Mutex<DriverPost>) {
         p.failed.clone()
     }
     for i in 0..s.live.len() {
-        if !s.live[i].light.driver.is_empty() { s.live[i].refused = failed.contains(s.live[i].light.path) }
+        if !s.live[i].light.driver.is_empty() { // A wireless mouse is silent when it sleeps, which is no reason to warn.
+            s.live[i].refused = !s.live[i].light.backup && failed.contains(s.live[i].light.path) }
     }
 }
 
@@ -3342,8 +3346,10 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     let plugin_cache = std.path.join(config_dir(), "plugins.cache.json")
     let found: Vec<PluginEntry> = []
     ui_load_plugins(dirs, plugin_cache, mut found)
-    let entries = ui_with_drivers(devices, found)
-    driver_adopt(mut settings, entries)
+    let receivers: Vec<DriverReceiver> = []
+    driver_receivers(devices, mut receivers)
+    let entries = ui_with_drivers(devices, receivers, found)
+    settings.plugin = driver_adopt(mut settings, entries, settings.plugin.clone())
     let html: Vec<UiHtmlEffect> = []
     for path in settings.html_effects { html.push(ui_html_load(path)) }
     let netleds = load_netleds_checked(netleds_path())
@@ -3353,6 +3359,7 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         reports: hardware_reports(),
         devices,
         plugin_choice: ui_plugin_index(entries, settings.plugin),
+        receivers,
         plugins: entries,
         plugin_dirs: dirs,
         plugin_cache,
@@ -3387,7 +3394,8 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     scope {
         let worker = fork { outputs_work(post) }
         let retry = fork { outputs_retry(post, OUTPUT_RETRY_MS) }
-        let driving = fork { drivers_work(drivers) }
+        let keys = fork { drivers_work(drivers, DRIVER_SONIX) }
+        let mice = fork { drivers_work(drivers, DRIVER_G502) }
         let shutting = fork { closing_work(closing) }
         code = ui_window(mut state, post, drivers, closing, background)
         post.with { mut p => { p.stop = true } }
@@ -3395,7 +3403,8 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         closing.with { mut p => { p.stop = true } }
         std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move retry)
-        std.tasks.Task.join_ok(move driving)
+        std.tasks.Task.join_ok(move keys)
+        std.tasks.Task.join_ok(move mice)
         std.tasks.Task.join_ok(move shutting)
     }
     let _ = std.sync.Mutex.into_inner(move post)

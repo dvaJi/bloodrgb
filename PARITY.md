@@ -341,6 +341,9 @@ Everything else is listed for later waves.
       key, about 21 frames a second; it goes before a plugin for the same keyboard and takes over its place and switch.
       `run` and `prove` know it as "Ajazz AK820". [~] not in `run-all` or the MCP server, no wireless, and other
       keyboards with this controller still need a plugin
+- [x] built-in mouse driver (`g502.blood`): Logitech G502 X PLUS, 8 lights, by cable or behind its receiver (c547), made
+      to follow when the cable is pulled or put back while playing. Lights only: speed and buttons stay as they are.
+      Other Logitech mice, also behind the same receiver, still need a plugin. [~] the receiver and the change between them are untested
 - [x] import from an installed SignalRGB (`signalrgb.blood`): offered once, and again from Settings > Folders; plugins
       and effects are copied to `%LOCALAPPDATA%/bloodrgb/imported`, so it can be uninstalled; positions, header LED counts (`channel:NAME` parameter),
       effect settings and brightness are copied; [~] not taken: memory (left off), playlists, macros, LCD faces,

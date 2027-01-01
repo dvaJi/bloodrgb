@@ -6,14 +6,51 @@ namespace bloodrgb
 /// A plugin path that starts with this is one of these drivers.
 pub const DRIVER_PREFIX: str = "builtin:"
 pub const DRIVER_SONIX: str = "builtin:sonix"
+pub const DRIVER_G502: str = "builtin:g502"
 /// Frames to leave a device alone that did not answer.
 const DRIVER_RETRY: u32 = 60u32
 
-/// The drivers for the connected devices, as the window's plugins.
-pub fn driver_entries(devices: Vec<HidDevice>) -> Vec<PluginEntry> {
-    let out: Vec<PluginEntry> = []
+/// What is known about a receiver: whether the mouse behind it has a driver.
+pub struct DriverReceiver {
+    pub path: str = ""
+    pub ours: bool = false
+    /// False while no mouse answered.
+    pub sure: bool = false
+}
+
+/// Asks the receivers among `devices` which mouse they have and keeps it in `known`. One
+/// that did not answer is asked again, unless the mouse is on its cable.
+pub fn driver_receivers(devices: Vec<HidDevice>, mut known: Vec<DriverReceiver>) needs { Hid } {
+    let cable = false
+    for d in devices { if g502_part(d) && d.product_id == G502_CABLE { cable = true } }
+    let now: Vec<DriverReceiver> = []
     for d in devices {
-        if !driver_part(DRIVER_SONIX, d) { continue }
+        if !g502_part(d) || d.product_id != G502_RECEIVER { continue }
+        let r = DriverReceiver { path: d.path.clone() }
+        let asked = false
+        for k in known { if k.path == d.path { r = k.clone(); asked = true } }
+        if !r.sure && !(asked && cable) {
+            let h = driver_handle(d.path)
+            if h != 0i64 {
+                let who = g502_look(h, g502_index(d.product_id))
+                Hid.close(h)
+                r.sure = who >= 0
+                r.ours = who == 1
+            }
+        }
+        now.push(r)
+    }
+    known = now
+}
+
+/// The drivers for the connected devices, as the window's plugins.
+pub fn driver_entries(devices: Vec<HidDevice>, receivers: Vec<DriverReceiver>) -> Vec<PluginEntry> {
+    let out: Vec<PluginEntry> = []
+    let cable = false
+    let air = false
+    for d in devices {
+        if g502_part(d) && d.product_id == G502_CABLE { cable = true }
+        if !sonix_part(d) { continue }
         let name = "Ajazz ${d.product.trim()}"
         let known = false
         for e in out { if e.info.name == name { known = true } }
@@ -33,26 +70,59 @@ pub fn driver_entries(devices: Vec<HidDevice>) -> Vec<PluginEntry> {
             native: true,
         })
     }
+    // A receiver without an answer belongs to the mouse on the cable, as far as we know.
+    for r in receivers { if r.ours || (cable && !r.sure) { air = true } }
+    if cable || air {
+        let ids: Vec<u32> = []
+        if cable { ids.push(G502_CABLE) }
+        if air { ids.push(G502_RECEIVER) }
+        out.push(PluginEntry {
+            path: DRIVER_G502.clone(),
+            info: PluginInfo {
+                name: "Logitech G502 X PLUS",
+                publisher: "bloodrgb",
+                vendor_ids: [G502_VENDOR],
+                product_ids: ids,
+                size: [G502_W, G502_H],
+                default_position: [225, 120],
+                default_scale: 8.0,
+                device_type: "mouse",
+            },
+            native: true,
+        })
+    }
     out
 }
 
 /// Whether `d` is the part of a device that `driver` sends to.
-pub fn driver_part(driver: str, d: HidDevice) -> bool { driver == DRIVER_SONIX && sonix_part(d) }
+pub fn driver_part(driver: str, d: HidDevice) -> bool {
+    (driver == DRIVER_SONIX && sonix_part(d)) || (driver == DRIVER_G502 && g502_part(d))
+}
+
+/// What to send to `d`, which is a `driver_part`.
+pub fn driver_light(driver: str, d: HidDevice) -> DriverLight {
+    DriverLight { driver: driver.clone(), path: d.path.clone(), product_id: d.product_id, backup: driver == DRIVER_G502 && d.product_id == G502_RECEIVER }
+}
 
 /// Gives the drivers the place and the switch of the plugin that lit their device before.
-pub fn driver_adopt(mut settings: Settings, entries: Vec<PluginEntry>) {
+/// Returns the plugin to select in place of `chosen`, the same unless it was that one.
+pub fn driver_adopt(mut settings: Settings, entries: Vec<PluginEntry>, chosen: str) -> str {
+    let pick = chosen.clone()
     for e in entries {
-        if e.path != DRIVER_SONIX { continue }
-        let old = "SONIX Device 2"
+        let old: str = if e.path == DRIVER_SONIX { "SONIX Device 2" } else if e.path == DRIVER_G502 { "Logitech Device" } else { "" }
+        if old.is_empty() { continue }
         let placed: Option<LayoutEntry> = .None
         let known = false
         for l in settings.layout.entries {
             if l.device == e.info.name { known = true }
             if l.device == old { placed = .Some(l.clone()) }
         }
-        if placed is .Some(p) && !known {
+        if !known && (chosen == old || placed is .Some(_)) {
+            // With a place of its own it is known from now on.
+            let p = placed ?? layout_entry_for(settings.layout, e.info)
             p.device = e.info.name.clone()
             settings.layout.entries.push(p)
+            if chosen == old { pick = e.info.name.clone() }
         }
         let on: Option<bool> = .None
         for l in settings.lights {
@@ -61,12 +131,16 @@ pub fn driver_adopt(mut settings: Settings, entries: Vec<PluginEntry>) {
         }
         if on is .Some(v) { settings.lights.push(LightChoice { id: ui_plugin_light_id(e.info.name), on: v }) }
     }
+    pick
 }
 
 /// A device to light and the picture it shows, as wide and high as its driver says.
 pub struct DriverLight {
     pub driver: str = ""
     pub path: str = ""
+    pub product_id: u32 = 0u32
+    /// Another way to the same device, used while the first does not answer.
+    pub backup: bool = false
     pub rgb: Vec<u8> = []
 }
 
@@ -81,40 +155,57 @@ pub struct DriverPost {
 }
 
 priv struct DriverOpen {
-    driver: str = ""
-    path: str = ""
+    light: DriverLight = DriverLight {}
     /// 0 while the device does not answer.
     handle: i64 = 0i64
     wait: u32 = 0u32
-    size: u64 = 0u64
+    mouse: G502 = G502 {}
 }
 
-priv fn driver_open(path: str) -> i64 needs { Hid } {
+priv fn driver_handle(path: str) -> i64 needs { Hid } {
     let h: i64 = 0i64
     provide { std.mem.Arena } { h = Hid.open(std.ffi.CStr.from_str(path) ?? c"") }
     h
 }
 
-priv fn driver_send(driver: str, h: i64, rgb: Vec<u8>) -> bool needs { Hid, std.sys.Clock } {
-    driver == DRIVER_SONIX && sonix_send(h, rgb)
+/// Opens the device of `l` and gets it ready; the handle is 0 when it does not answer.
+priv fn driver_open(l: DriverLight) -> DriverOpen needs { Hid } {
+    let o = DriverOpen { light: l.clone(), handle: driver_handle(l.path), mouse: G502 { index: g502_index(l.product_id) } }
+    if o.handle != 0i64 && l.driver == DRIVER_G502 && !g502_open(o.handle, mut o.mouse) {
+        Hid.close(o.handle)
+        o.handle = 0i64
+    }
+    o
 }
 
-/// Lights the posted devices until `stop`. One that is no longer posted goes dark; one
-/// that fails is opened again every `DRIVER_RETRY` frames.
-pub fn drivers_work(post: std.sync.Mutex<DriverPost>) needs { Hid, std.sys.Clock } {
+priv fn driver_send(mut o: DriverOpen, rgb: Vec<u8>) -> bool needs { Hid, std.sys.Clock } {
+    if o.light.driver == DRIVER_G502 { g502_send(o.handle, mut o.mouse, rgb) } else { o.light.driver == DRIVER_SONIX && sonix_send(o.handle, rgb) }
+}
+
+/// Turns the device dark and lets go of it.
+priv fn driver_close(mut o: DriverOpen) needs { Hid, std.sys.Clock } {
+    if o.handle == 0i64 { return }
+    let _ = driver_send(mut o, Vec.filled<u8>(o.light.rgb.len(), 0u8))
+    Hid.close(o.handle)
+    o.handle = 0i64
+}
+
+/// Lights the posted devices of `driver` until `stop`. One that is no longer posted goes
+/// dark; one that fails is opened again every `DRIVER_RETRY` frames. Each driver has a
+/// thread, so a device that is slow or asleep does not hold up the others.
+pub fn drivers_work(post: std.sync.Mutex<DriverPost>, driver: str) needs { Hid, std.sys.Clock } {
     let open: Vec<DriverOpen> = []
     let seen: u64 = 0u64
     while true {
-        let (lights, seq, stop): (Vec<DriverLight>, u64, bool) = post.with { mut p => (p.lights.clone(), p.seq, p.stop) }
+        let (all, seq, stop): (Vec<DriverLight>, u64, bool) = post.with { mut p => (p.lights.clone(), p.seq, p.stop) }
+        let lights: Vec<DriverLight> = []
+        for l in all { if l.driver == driver && !l.backup { lights.push(l.clone()) } }
+        for l in all { if l.driver == driver && l.backup { lights.push(l.clone()) } }
         let keep: Vec<DriverOpen> = []
-        for o in open {
+        for i in 0..open.len() {
             let wanted = false
-            for l in lights { if l.path == o.path { wanted = true } }
-            if wanted && !stop { keep.push(o.clone()); continue }
-            if o.handle != 0i64 {
-                let _ = driver_send(o.driver, o.handle, Vec.filled<u8>(o.size, 0u8))
-                Hid.close(o.handle)
-            }
+            for l in lights { if l.path == open[i].light.path { wanted = true } }
+            if wanted && !stop { keep.push(open[i].clone()) } else { driver_close(mut open[i]) }
         }
         open = keep
         if stop { return }
@@ -124,34 +215,54 @@ pub fn drivers_work(post: std.sync.Mutex<DriverPost>) needs { Hid, std.sys.Clock
         }
         seen = seq
         let failed: Vec<str> = []
+        let lit = false
         for l in lights {
             let at = open.len()
-            for i in 0..open.len() { if open[i].path == l.path { at = i } }
-            if at == open.len() { open.push(DriverOpen { driver: l.driver.clone(), path: l.path.clone(), size: l.rgb.len() }) }
+            for i in 0..open.len() { if open[i].light.path == l.path { at = i } }
+            if at == open.len() { open.push(DriverOpen { light: l.clone() }) }
+            if l.backup && lit {
+                // The device went back to its first way, which shows the colors now.
+                if open[at].handle != 0i64 { Hid.close(open[at].handle) }
+                open[at].handle = 0i64
+                open[at].wait = 0u32
+                continue
+            }
             if open[at].wait > 0u32 {
                 open[at].wait -= 1u32
             } else {
-                if open[at].handle == 0i64 { open[at].handle = driver_open(l.path) }
+                if open[at].handle == 0i64 { open[at] = driver_open(l) }
                 if open[at].handle == 0i64 {
                     open[at].wait = DRIVER_RETRY
-                } else if !driver_send(l.driver, open[at].handle, l.rgb) {
+                } else if !driver_send(mut open[at], l.rgb) {
                     Hid.close(open[at].handle)
                     open[at].handle = 0i64
                     open[at].wait = DRIVER_RETRY
                 }
             }
-            if open[at].handle == 0i64 { failed.push(l.path.clone()) }
+            if open[at].handle != 0i64 { lit = true } else { failed.push(l.path.clone()) }
         }
-        post.with { mut p => { p.failed = failed.clone() } }
+        // Lit one way or the other is fine.
+        if lit && lights[lights.len() - 1u64].backup { failed = [] }
+        post.with { mut p =>
+            let rest: Vec<str> = []
+            for f in p.failed {
+                let mine = false
+                for l in lights { if l.path == f { mine = true } }
+                if !mine { rest.push(f.clone()) }
+            }
+            for f in failed { rest.push(f.clone()) }
+            p.failed = rest
+        }
     }
 }
 
 /// Shows one picture and leaves it there.
 pub fn driver_once(l: DriverLight) -> bool needs { Hid, std.sys.Clock } {
-    let h = driver_open(l.path)
-    if h == 0i64 { return false }
-    defer Hid.close(h)
-    driver_send(l.driver, h, l.rgb)
+    let o = driver_open(l)
+    if o.handle == 0i64 { return false }
+    let ok = driver_send(mut o, l.rgb)
+    Hid.close(o.handle)
+    ok
 }
 
 /// Plays `effect` on the devices of `e` from the command line, then turns them dark.
@@ -162,21 +273,24 @@ pub fn driver_run(e: PluginEntry, devices: Vec<HidDevice>, effect: Effect, frame
     let meter = SoundMeter {}
     let done: u64 = 0u64
     let lost: u64 = 0u64
-    let open: Vec<i64> = []
+    let open: Vec<DriverOpen> = []
+    let shut: u64 = 0u64
     for d in devices {
         if !driver_part(e.path, d) || !info_matches_device(e.info, d) { continue }
-        let h = driver_open(d.path)
-        if h == 0i64 { lost += 1u64 } else { open.push(h) }
+        let o = driver_open(driver_light(e.path, d))
+        if o.handle != 0i64 { open.push(o) } else if !o.light.backup { shut += 1u64 }
     }
+    if open.is_empty() && shut == 0u64 { shut = 1u64 }
+    lost = shut
     for tick in 0u32..(if open.is_empty() { 0u32 } else { frames }) {
         let started: u64 = std.sys.Clock.now()
         let canvas = live_canvas(effect, live_sample(effect, mut meter), w, hh, tick)
-        for h in open { if driver_send(e.path, h, canvas.rgb) { done += 1u64 } else { lost += 1u64 } }
+        for i in 0..open.len() { if driver_send(mut open[i], canvas.rgb) { done += 1u64 } else { lost += 1u64 } }
         if tick + 1u32 < frames { pace_frame(started, fps) }
     }
-    for h in open {
-        let _ = driver_send(e.path, h, make_canvas(parse_effect("solid:#000000"), w, hh, 0u32).rgb)
-        Hid.close(h)
+    for i in 0..open.len() {
+        open[i].light.rgb = Vec.filled<u8>((w * hh * 3).to_u64(), 0u8)
+        driver_close(mut open[i])
     }
     (done, lost)
 }
