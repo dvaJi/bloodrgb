@@ -169,7 +169,7 @@ test "getHidInfo and getHidEndpoints report real caps when bound" {
                     let out = qjs_call_json(h, "Probe")
                     let out_text = std.json.decode<str>(out)?
                     let c = std.json.decode<HidCapsOut>(out_text)?
-                    assert c.n == 1
+                    assert c.n >= 1
                     assert c.r > 0 && c.w >= 0
                     assert c.iface >= 0
                     assert c.page == d.usage_page || c.page > 0u32

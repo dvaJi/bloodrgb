@@ -60,12 +60,18 @@ int32_t nvbus_i2c_write_gpu(int32_t gpu_index, int32_t dev_addr7, const uint8_t 
                             size_t reg_len, const uint8_t *data, int32_t data_len,
                             int32_t port_id, int32_t port_set, int32_t speed_khz);
 
+#define HID_ENDPOINTS_MAX 32
+
 typedef struct RjsHost {
     JSRuntime *rt;
     JSContext *ctx;
     JSValue ns; // module namespace (exports)
     int has_ns;
-    int64_t hid;
+    int64_t hid; // the collection in use, one of `eps` when the device is known
+    HidEndpoint *eps;
+    int64_t ep_hid[HID_ENDPOINTS_MAX]; // opened when first used
+    int32_t ep_n;
+    uint64_t write_fails;
     int32_t vendor_id;
     int32_t product_id;
     uint8_t *canvas;
@@ -74,6 +80,7 @@ typedef struct RjsHost {
     uint8_t *screen;
     int32_t sw, sh;
     int32_t want_w, want_h;
+    int size_w, size_h;     // what the plugin last gave device.setSize, 0 before it did
     int32_t last_read_size;
     int32_t endpoint_interface, endpoint_usage, endpoint_usage_page;
     uint64_t write_count;
@@ -108,6 +115,32 @@ static void rjs_sync(RjsHost *h) {
     if (!h->worker) return;
     WaitForSingleObject(h->idle, INFINITE);
     JS_UpdateStackTop(h->rt);
+}
+
+static void rjs_hid_close(RjsHost *h) {
+    int known = 0;
+    for (int32_t i = 0; i < h->ep_n; i++) {
+        if (h->ep_hid[i] == h->hid) known = 1;
+        if (h->ep_hid[i]) hid_close(h->ep_hid[i]);
+        h->ep_hid[i] = 0;
+    }
+    if (h->hid && !known) hid_close(h->hid);
+    h->hid = 0;
+    free(h->eps);
+    h->eps = NULL;
+    h->ep_n = 0;
+}
+
+// Opens `path` and looks up the other collections of its device, for set_endpoint.
+static int64_t rjs_hid_open(RjsHost *h, const char *path) {
+    int64_t hid = hid_open(path);
+    if (!hid) return 0;
+    h->eps = (HidEndpoint *)calloc(HID_ENDPOINTS_MAX, sizeof(HidEndpoint));
+    if (h->eps) h->ep_n = hid_siblings(path, h->eps, HID_ENDPOINTS_MAX);
+    for (int32_t i = 0; i < h->ep_n; i++) {
+        h->ep_hid[i] = _stricmp(h->eps[i].path, path) == 0 ? hid : 0;
+    }
+    return hid;
 }
 
 static void set_err(RjsHost *h, const char *msg) {
@@ -182,6 +215,17 @@ static JSValue js_device_color(JSContext *ctx, JSValueConst th, int argc, JSValu
     JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, g));
     JS_SetPropertyUint32(ctx, a, 2, JS_NewInt32(ctx, b));
     return a;
+}
+
+// device.setSize: many plugins know their size only once they know the model.
+static JSValue js_bloodrgb_size(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
+    (void)th;
+    RjsHost *h = (RjsHost *)JS_GetContextOpaque(ctx);
+    int32_t w = 0, hgt = 0;
+    if (argc > 0) JS_ToInt32(ctx, &w, argv[0]);
+    if (argc > 1) JS_ToInt32(ctx, &hgt, argv[1]);
+    if (w > 0 && hgt > 0 && w <= 1024 && hgt <= 1024) { h->size_w = w; h->size_h = hgt; }
+    return JS_UNDEFINED;
 }
 
 // Pixel (fx, fy), each 0..1, of what an LCD shows, blended from its neighbours.
@@ -303,7 +347,7 @@ static JSValue js_device_write(JSContext *ctx, JSValueConst th, int argc, JSValu
     memset(buf, 0, (size_t)length);
     js_bytes_into(ctx, argv[0], buf, length);
     h->write_count++;
-    if (h->hid) hid_write_report(h->hid, buf, length);
+    if (h->hid && hid_write_report(h->hid, buf, length) < 0) h->write_fails++;
     return JS_UNDEFINED;
 }
 
@@ -318,7 +362,7 @@ static JSValue js_device_send_report(JSContext *ctx, JSValueConst th, int argc, 
     memset(buf, 0, (size_t)length);
     js_bytes_into(ctx, argv[0], buf, length);
     h->write_count++;
-    if (h->hid) hid_send_output(h->hid, buf, length);
+    if (h->hid && hid_send_report(h->hid, buf, length) < 0) h->write_fails++;
     return JS_UNDEFINED;
 }
 
@@ -350,6 +394,8 @@ static JSValue js_device_get_report(JSContext *ctx, JSValueConst th, int argc, J
     if (length <= 0 || length > 8192) length = 64;
     uint8_t buf[8192];
     memset(buf, 0, (size_t)length);
+    // The first byte says which report to read.
+    if (argc > 0) js_bytes_into(ctx, argv[0], buf, length);
     if (h->hid) hid_get_feature(h->hid, buf, length);
     h->last_read_size = length;
     return js_array_of_len(ctx, buf, length);
@@ -373,6 +419,19 @@ static JSValue js_device_set_endpoint(JSContext *ctx, JSValueConst th, int argc,
     h->endpoint_interface = a;
     h->endpoint_usage = b;
     h->endpoint_usage_page = c;
+    int32_t collection = -1;
+    if (argc > 3 && JS_IsNumber(argv[3])) JS_ToInt32(ctx, &collection, argv[3]);
+    // The collection number only decides between two that are otherwise the same.
+    int32_t at = -1;
+    for (int32_t i = 0; i < h->ep_n; i++) {
+        const HidEndpoint *e = &h->eps[i];
+        if (e->interface_no != a || e->usage != b || e->usage_page != c) continue;
+        if (at < 0 || e->collection == collection) at = i;
+    }
+    // Without such a collection, the one `Validate` accepted stays in use.
+    if (at < 0) return JS_UNDEFINED;
+    if (!h->ep_hid[at]) h->ep_hid[at] = hid_open(h->eps[at].path);
+    if (h->ep_hid[at]) h->hid = h->ep_hid[at];
     return JS_UNDEFINED;
 }
 
@@ -1269,6 +1328,7 @@ static const char BOOTSTRAP_JS[] =
     "  D.setSize = (size) => {\n"
     "    if (Array.isArray(size)) state.size = [int(size[0], 0), int(size[1], 0)];\n"
     "    else if (size && typeof size === 'object') state.size = [int(size.width, 0), int(size.height, 0)];\n"
+    "    if (typeof __bloodrgb_size === 'function') __bloodrgb_size(state.size[0], state.size[1]);\n"
     "  };\n"
     "  D.setBrightness = (b) => { state.brightness = int(b, state.brightness); };\n"
     "  D.getBrightness = () => state.brightness;\n"
@@ -1287,7 +1347,7 @@ static const char BOOTSTRAP_JS[] =
     "    return Array.isArray(e) ? e : [];\n"
     "  };\n"
     "  D.getDeviceInfo = () => ({\n"
-    "    product: state.name,\n"
+    "    product: (typeof __bloodrgb_product === 'function' && __bloodrgb_product()) || state.name,\n"
     "    manufacturer: '',\n"
     "    serialNumber: '',\n"
     "    vendorId: D.vendorId(),\n"
@@ -1436,6 +1496,8 @@ static const char BOOTSTRAP_JS[] =
     "    if (defaultLedCount !== undefined && defaultLedCount !== null) count = Math.max(0, int(defaultLedCount, limit));\n"
     "    else count = limit;\n"
     "    if (limit < count) limit = count;\n"
+    "    const chosen = globalThis['channel:' + name];\n"
+    "    if (typeof chosen === 'number' && chosen >= 0) count = limit > 0 ? Math.min(int(chosen, 0), limit) : int(chosen, 0);\n"
     "\n"
     "    return {\n"
     "      id: name,\n"
@@ -2730,16 +2792,25 @@ static JSValue js_host_hid_info(JSContext *ctx, JSValueConst this_val, int argc,
 static JSValue js_host_hid_endpoints(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val; (void)argc; (void)argv;
     RjsHost *h = (RjsHost *)JS_GetContextOpaque(ctx);
-    char buf[256];
-    if (h && h->hid) {
-        int32_t n = hid_endpoints_json(h->hid, buf, (int32_t)sizeof buf);
-        if (n > 0) {
-            JSValue v = JS_ParseJSON(ctx, buf, (size_t)n, "hidEndpoints");
-            if (!JS_IsException(v)) return v;
-            JS_FreeValue(ctx, JS_GetException(ctx));
-        }
+    JSValue list = JS_NewArray(ctx);
+    for (int32_t i = 0; h && i < h->ep_n; i++) {
+        JSValue e = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, e, "interface", JS_NewInt32(ctx, h->eps[i].interface_no));
+        JS_SetPropertyStr(ctx, e, "usage", JS_NewInt32(ctx, h->eps[i].usage));
+        JS_SetPropertyStr(ctx, e, "usage_page", JS_NewInt32(ctx, h->eps[i].usage_page));
+        JS_SetPropertyStr(ctx, e, "collection", JS_NewInt32(ctx, h->eps[i].collection));
+        JS_SetPropertyUint32(ctx, list, (uint32_t)i, e);
     }
-    return JS_NewArray(ctx);
+    return list;
+}
+
+// The product name of the connected device; "" when simulated.
+static JSValue js_host_product(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    RjsHost *h = (RjsHost *)JS_GetContextOpaque(ctx);
+    char name[512] = "";
+    if (h && h->hid) hid_product(h->hid, name, sizeof name);
+    return JS_NewString(ctx, name);
 }
 
 int64_t rjs_new(void) {
@@ -2793,6 +2864,8 @@ int64_t rjs_new(void) {
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_bios", JS_NewCFunction(h->ctx, js_host_bios_json, "__bloodrgb_bios", 0));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_ram", JS_NewCFunction(h->ctx, js_host_ram_json, "__bloodrgb_ram", 0));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_gpu_names", JS_NewCFunction(h->ctx, js_host_gpu_names_json, "__bloodrgb_gpu_names", 0));
+    JS_SetPropertyStr(h->ctx, g, "__bloodrgb_product", JS_NewCFunction(h->ctx, js_host_product, "__bloodrgb_product", 0));
+    JS_SetPropertyStr(h->ctx, g, "__bloodrgb_size", JS_NewCFunction(h->ctx, js_bloodrgb_size, "__bloodrgb_size", 2));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_image", JS_NewCFunction(h->ctx, js_host_image, "__bloodrgb_image", 11));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_flat_image", JS_NewCFunction(h->ctx, js_host_flat_image, "__bloodrgb_flat_image", 4));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_serial_ports", JS_NewCFunction(h->ctx, js_host_serial_ports, "__bloodrgb_serial_ports", 0));
@@ -2843,7 +2916,7 @@ void rjs_free(int64_t hh) {
     }
     if (h->kick) CloseHandle(h->kick);
     if (h->idle) CloseHandle(h->idle);
-    if (h->hid) hid_close(h->hid);
+    rjs_hid_close(h);
     if (h->serial_handle) {
         serial_close(h->serial_handle);
         h->serial_handle = 0;
@@ -3480,6 +3553,14 @@ int32_t rjs_screen_size(int64_t hh) {
     return h->want_w << 16 | h->want_h;
 }
 
+// Width << 16 | height the plugin gave device.setSize, 0 before it did.
+int32_t rjs_device_size(int64_t hh) {
+    RjsHost *h = (RjsHost *)(intptr_t)hh;
+    if (!h) return 0;
+    rjs_sync(h);
+    return h->size_w << 16 | h->size_h;
+}
+
 void rjs_set_canvas(int64_t hh, const uint8_t *rgb, size_t len, int32_t w, int32_t hgt) {
     RjsHost *h = (RjsHost *)(intptr_t)hh;
     if (!h || !rgb || w <= 0 || hgt <= 0) return;
@@ -3506,12 +3587,9 @@ int32_t rjs_bind_device(int64_t hh, const char *path, int32_t vendor_id, int32_t
     if (!h) return -1;
     h->vendor_id = vendor_id;
     h->product_id = product_id;
-    if (h->hid) {
-        hid_close(h->hid);
-        h->hid = 0;
-    }
+    rjs_hid_close(h);
     if (!path || !path[0]) return 0; // simulated device (writes are counted, nothing is sent)
-    h->hid = hid_open(path);
+    h->hid = rjs_hid_open(h, path);
     if (!h->hid) {
         set_err(h, "hid_open failed");
         return -2;
@@ -3559,10 +3637,7 @@ int32_t rjs_bind_both(int64_t hh, const char *hid_path, const char *raw_path, in
     if (!h) return -1;
     h->vendor_id = vendor_id;
     h->product_id = product_id;
-    if (h->hid) {
-        hid_close(h->hid);
-        h->hid = 0;
-    }
+    rjs_hid_close(h);
     if (h->rawusb) {
         rusb_close(h->rawusb);
         h->rawusb = 0;
@@ -3570,7 +3645,7 @@ int32_t rjs_bind_both(int64_t hh, const char *hid_path, const char *raw_path, in
     const char *hp = hid_path ? hid_path : "";
     const char *rp = raw_path ? raw_path : "";
     if (hp[0]) {
-        h->hid = hid_open(hp);
+        h->hid = rjs_hid_open(h, hp);
         if (!h->hid) {
             set_err(h, "hid_open failed");
             return -2;
@@ -3579,10 +3654,7 @@ int32_t rjs_bind_both(int64_t hh, const char *hid_path, const char *raw_path, in
     if (rp[0]) {
         int64_t rh = rusb_open(rp);
         if (!rh) {
-            if (h->hid) {
-                hid_close(h->hid);
-                h->hid = 0;
-            }
+            rjs_hid_close(h);
             set_err(h, "rusb_open failed");
             return -3;
         }
@@ -3595,10 +3667,7 @@ int32_t rjs_bind_both(int64_t hh, const char *hid_path, const char *raw_path, in
 void rjs_unbind_device(int64_t hh) {
     RjsHost *h = (RjsHost *)(intptr_t)hh;
     if (!h) return;
-    if (h->hid) {
-        hid_close(h->hid);
-        h->hid = 0;
-    }
+    rjs_hid_close(h);
     if (h->rawusb) {
         rusb_close(h->rawusb);
         h->rawusb = 0;
@@ -3608,6 +3677,12 @@ void rjs_unbind_device(int64_t hh) {
 uint64_t rjs_write_count(int64_t hh) {
     RjsHost *h = (RjsHost *)(intptr_t)hh;
     return h ? h->write_count : 0;
+}
+
+// How many of the writes the device refused.
+uint64_t rjs_write_fails(int64_t hh) {
+    RjsHost *h = (RjsHost *)(intptr_t)hh;
+    return h ? h->write_fails : 0;
 }
 
 uint64_t rjs_read_count(int64_t hh) {

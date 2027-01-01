@@ -19,12 +19,14 @@ extern service Qjs {
     fn set_param(h: i64, name: std.ffi.CStr, json_literal: std.ffi.CStr) = "rjs_set_param"
     fn set_screen(h: i64, rgb: [u8], w: i32, hgt: i32) = "rjs_set_screen"
     fn screen_size(h: i64) -> i32 = "rjs_screen_size"
+    fn device_size(h: i64) -> i32 = "rjs_device_size"
     fn set_canvas(h: i64, rgb: [u8], w: i32, hgt: i32) = "rjs_set_canvas"
     fn bind_device(h: i64, path: std.ffi.CStr, vid: i32, pid: i32) -> i32 = "rjs_bind_device"
     fn bind_rawusb(h: i64, path: std.ffi.CStr) -> i32 = "rjs_bind_rawusb"
     fn bind_both(h: i64, hid_path: std.ffi.CStr, raw_path: std.ffi.CStr, vid: i32, pid: i32) -> i32 = "rjs_bind_both"
     fn unbind_device(h: i64) = "rjs_unbind_device"
     fn write_count(h: i64) -> u64 = "rjs_write_count"
+    fn write_fails(h: i64) -> u64 = "rjs_write_fails"
     fn read_count(h: i64) -> u64 = "rjs_read_count"
     fn has_device(h: i64) -> i32 = "rjs_has_device"
     fn apply_defaults(h: i64) -> i32 = "rjs_apply_defaults"
@@ -168,6 +170,12 @@ pub fn qjs_set_screen(h: i64, c: Canvas) needs { Qjs } {
 pub fn qjs_screen_size(h: i64) -> (i32, i32) needs { Qjs } {
     let n = Qjs.screen_size(h)
     (n / 65536, n % 65536)
+}
+
+/// The size the plugin gave its device with `setSize`, `usual` before it did.
+pub fn qjs_device_size(h: i64, usual: (i32, i32)) -> (i32, i32) needs { Qjs } {
+    let n = Qjs.device_size(h)
+    if n == 0 { usual } else { (n / 65536, n % 65536) }
 }
 
 pub fn qjs_defaults(h: i64) -> i32 needs { Qjs } {

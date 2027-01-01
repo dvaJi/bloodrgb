@@ -1,0 +1,53 @@
+/// Tests for driving a whole HID device, made of several collections, with one plugin.
+namespace bloodrgb
+
+priv fn hid_part(usage: u32, pid: u32) -> HidDevice {
+    HidDevice { path: "p${usage}", vendor_id: 1u32, product_id: pid, usage_page: 0xff89u32, usage, interface: 1, group: "g" }
+}
+
+test "a plugin chooses the part of the device it starts on" {
+    provide { std.sys.SystemFs, Qjs } {
+        let dir = std.test.TempDir.new_in(std.path.resolve("testdata") ?? "", "hid_pick")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.join(dir, "pick.js")?
+        std.sys.write_text(path, "export function Validate(e) { return e.interface === 1 && e.usage === 0xCC; }\n")?
+        let info = PluginInfo { name: "Pick", vendor_ids: [1u32], product_ids: [2u32, 3u32], has_validate: true }
+        if accepted_device(path, info, [hid_part(0x10u32, 3u32), hid_part(0xccu32, 3u32)]) is .Some(d) { assert d.path == "p204" } else { assert false }
+        assert accepted_device(path, info, [hid_part(0x10u32, 3u32)]) is .None
+        assert accepted_device(path, info, [hid_part(0xccu32, 9u32)]) is .None
+    }
+}
+
+test "connected devices know which USB device they are a part of" {
+    provide { Hid } {
+        for d in list_devices() {
+            // "&mi_" in a path is one interface of a device; the group is the device itself.
+            assert !d.group.contains("&MI_") || !d.group.starts_with("USB")
+        }
+    }
+}
+
+test "device calls stay harmless without a device" {
+    provide { Qjs } {
+        let h = Qjs.new_host()
+        assert h != 0
+        defer Qjs.free_host(h)
+        let source = "export function Go() { device.setName('Sim'); device.set_endpoint(2, 1, 0xff00, 1); device.send_report([1, 2], 64); return [device.getDeviceInfo().product, device.getHidEndpoints().length, device.get_report([0xCC, 5], 64)[0]].join(','); }"
+        assert qjs_load_module(h, "/virtual/ep.js", source) == 0
+        // The first byte of a report is its number, kept in the answer.
+        assert qjs_call_json(h, "Go") == "\"Sim,0,204\""
+        assert Qjs.write_count(h) == 1u64 && Qjs.write_fails(h) == 0u64
+    }
+}
+
+test "a device that refuses everything is reported" {
+    let s = UiState {
+        running: true,
+        devices: [HidDevice { path: "p", vendor_id: 1u32, product_id: 2u32, usage_page: 1u32, usage: 1u32, interface: 0 }],
+        plugins: [PluginEntry { path: "a.js", info: PluginInfo { name: "A", vendor_ids: [1u32], product_ids: [2u32] }, native: false }],
+        live: [UiLive { info: PluginInfo { name: "A" }, refused: true }],
+    }
+    assert ui_notice(s).contains("A refuses")
+    s.live[0].refused = false
+    assert ui_notice(s) == ""
+}

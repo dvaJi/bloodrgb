@@ -9,6 +9,8 @@ pub struct HidDevice {
     usage_page: u32,
     usage: u32,
     interface: i32,
+    /// The USB device it is a part of, the same for all of its collections; "" when unknown.
+    group: str = "",
     product: str = "",
     manufacturer: str = "",
 }

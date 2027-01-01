@@ -4,6 +4,7 @@
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
+#include <cfgmgr32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,6 +77,78 @@ static int32_t path_interface(const char *path) {
     return 0;
 }
 
+// "&col02" in a path is collection 2.
+static int32_t path_collection(const char *path) {
+    const char *m = strstr(path, "&col");
+    unsigned v = 0;
+    return m && sscanf(m + 4, "%2x", &v) == 1 ? (int32_t)v : 0;
+}
+
+int32_t hid_group(const char *path, char *out, size_t cap) {
+    char id[512];
+    if (!out || cap == 0) return 0;
+    out[0] = 0;
+    if (!path || strlen(path) >= sizeof id || strncmp(path, "\\\\?\\", 4) != 0) return 0;
+    // "\\?\hid#vid...#instance#{class}" names the device "hid\vid...\instance".
+    strcpy(id, path + 4);
+    char *end = strrchr(id, '#');
+    if (!end) return 0;
+    *end = 0;
+    for (char *p = id; *p; p++) if (*p == '#') *p = '\\';
+    DEVINST node, up;
+    if (CM_Locate_DevNodeA(&node, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return 0;
+    char first[512] = "";
+    for (int i = 0; i < 6; i++) {
+        if (CM_Get_Parent(&up, node, 0) != CR_SUCCESS || CM_Get_Device_IDA(up, id, sizeof id, 0) != CR_SUCCESS) break;
+        if (i == 0) snprintf(first, sizeof first, "%s", id);
+        // An interface ("&MI_") is a part of the device above it.
+        if (_strnicmp(id, "USB\\", 4) == 0 && !strstr(id, "&MI_")) { snprintf(out, cap, "%s", id); return 1; }
+        node = up;
+    }
+    snprintf(out, cap, "%s", first);
+    return out[0] != 0;
+}
+
+int32_t hid_siblings(const char *path, HidEndpoint *out, int32_t cap) {
+    char group[512], other[512];
+    if (!out || cap <= 0 || !path) return 0;
+    // Without a known device, `path` is its own only collection.
+    int known = hid_group(path, group, sizeof group);
+    GUID guid;
+    HidD_GetHidGuid(&guid);
+    HDEVINFO ds = SetupDiGetClassDevsA(&guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (ds == INVALID_HANDLE_VALUE) return 0;
+    int32_t n = 0;
+    SP_DEVICE_INTERFACE_DATA did;
+    did.cbSize = sizeof did;
+    for (DWORD i = 0; n < cap && SetupDiEnumDeviceInterfaces(ds, NULL, &guid, i, &did); i++) {
+        union { SP_DEVICE_INTERFACE_DETAIL_DATA_A d; char room[1024]; } det;
+        det.d.cbSize = sizeof det.d;
+        if (!SetupDiGetDeviceInterfaceDetailA(ds, &did, &det.d, sizeof det, NULL, NULL)) continue;
+        const char *p = det.d.DevicePath;
+        if (strlen(p) >= sizeof out[n].path) continue;
+        if (_stricmp(p, path) != 0 && (!known || !hid_group(p, other, sizeof other) || _stricmp(group, other) != 0)) continue;
+        HANDLE h = CreateFileA(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        PHIDP_PREPARSED_DATA pp = NULL;
+        HIDP_CAPS caps;
+        if (HidD_GetPreparsedData(h, &pp)) {
+            if (HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS) {
+                strcpy(out[n].path, p);
+                out[n].interface_no = path_interface(p);
+                out[n].usage = caps.Usage;
+                out[n].usage_page = caps.UsagePage;
+                out[n].collection = path_collection(p);
+                n++;
+            }
+            HidD_FreePreparsedData(pp);
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(ds);
+    return n;
+}
+
 int32_t hid_list_json(char *out, int32_t cap) {
     if (!out || cap <= 0) return -1;
     GUID guid;
@@ -139,6 +212,10 @@ int32_t hid_list_json(char *out, int32_t cap) {
                 sb_puts(&s, num);
                 snprintf(num, sizeof num, ",\"interface\":%d", path_interface(path));
                 sb_puts(&s, num);
+                char group[512];
+                (void)hid_group(path, group, sizeof group);
+                sb_puts(&s, ",\"group\":");
+                sb_putjson(&s, group);
                 sb_puts(&s, ",\"product\":");
                 sb_putjson(&s, product);
                 sb_puts(&s, ",\"manufacturer\":");
@@ -228,6 +305,14 @@ int32_t hid_write_report(int64_t hh, const uint8_t *data, int32_t len) {
     if (!hh) return -1;
     HidHandle *h = (HidHandle *)(intptr_t)hh;
     DWORD wrote = 0;
+    // Windows refuses an output report shorter than the collection's.
+    uint8_t full[8192];
+    if (len > 0 && (uint32_t)len < h->out_len && h->out_len <= sizeof full) {
+        memcpy(full, data, (size_t)len);
+        memset(full + len, 0, h->out_len - (size_t)len);
+        data = full;
+        len = (int32_t)h->out_len;
+    }
     BOOL ok = WriteFile(h->sync, data, (DWORD)len, &wrote, NULL);
     if (!ok) return -(int32_t)GetLastError();
     return (int32_t)wrote;
@@ -240,9 +325,40 @@ int32_t hid_send_output(int64_t hh, const uint8_t *data, int32_t len) {
     return len;
 }
 
-int32_t hid_read_timeout(int64_t hh, uint8_t *buf, int32_t len, int32_t timeout_ms) {
-    if (!hh) return -1;
+void hid_product(int64_t hh, char *out, size_t cap) {
+    wchar_t w[256] = {0};
+    if (!out || cap == 0) return;
+    out[0] = 0;
     HidHandle *h = (HidHandle *)(intptr_t)hh;
+    if (h && HidD_GetProductString(h->sync, w, sizeof w - sizeof *w)) wide_to_utf8(w, out, cap);
+}
+
+int32_t hid_send_report(int64_t hh, const uint8_t *data, int32_t len) {
+    if (!hh || len <= 0) return -1;
+    HidHandle *h = (HidHandle *)(intptr_t)hh;
+    if (h->feat_len == 0) return hid_send_output(hh, data, len);
+    uint8_t full[8192];
+    if ((uint32_t)len < h->feat_len && h->feat_len <= sizeof full) {
+        memcpy(full, data, (size_t)len);
+        memset(full + len, 0, h->feat_len - (size_t)len);
+        data = full;
+        len = (int32_t)h->feat_len;
+    }
+    return hid_set_feature(hh, data, len);
+}
+
+int32_t hid_read_timeout(int64_t hh, uint8_t *buf, int32_t len, int32_t timeout_ms) {
+    if (!hh || !buf || len <= 0) return -1;
+    HidHandle *h = (HidHandle *)(intptr_t)hh;
+    // Windows refuses a buffer shorter than the collection's input report.
+    uint8_t full[8192];
+    if ((uint32_t)len < h->in_len && h->in_len <= sizeof full) {
+        int32_t got = hid_read_timeout(hh, full, (int32_t)h->in_len, timeout_ms);
+        if (got <= 0) return got;
+        if (got > len) got = len;
+        memcpy(buf, full, (size_t)got);
+        return got;
+    }
     HANDLE target = h->ov ? h->ov : h->sync;
     if (!h->ov) {
         // No overlapped handle: blocking read.
@@ -265,8 +381,9 @@ int32_t hid_read_timeout(int64_t hh, uint8_t *buf, int32_t len, int32_t timeout_
             if (w == WAIT_OBJECT_0) {
                 if (!GetOverlappedResult(target, &ov, &got, FALSE)) rc = -(int32_t)GetLastError();
             } else {
+                // The read owns `ov` and `buf` until it has really ended.
                 CancelIoEx(target, &ov);
-                rc = -1;
+                if (!GetOverlappedResult(target, &ov, &got, TRUE)) rc = -1;
             }
         } else {
             rc = -(int32_t)e;

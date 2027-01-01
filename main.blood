@@ -852,6 +852,7 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
                                 info: e.info.clone(),
                                 native: e.native,
                                 dev_path: d.path.clone(),
+                                group: d.group.clone(),
                                 vid: d.vendor_id.to_i32(),
                                 pid: d.product_id.to_i32(),
                                 dev_iface: d.interface,
@@ -1689,6 +1690,7 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
         load_plugins_cached(dirs, cache_path, mut entries)
         let found_path: str = ""
         let found_native = false
+        let found_info = PluginInfo { name: "" }
         let found_w: i32 = 16
         let found_h: i32 = 8
         let found_vid: u32 = 0
@@ -1705,6 +1707,7 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
         for e in entries {
             if e.info.name == plugin_name && found_path.is_empty() {
                 found_path = e.path.clone()
+                found_info = e.info.clone()
                 found_native = e.native
                 found_w = if e.info.size.len() >= 2 { e.info.size[0] } else { 16 }
                 found_h = if e.info.size.len() >= 2 { e.info.size[1] } else { 8 }
@@ -1820,16 +1823,16 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
             } else {
                 let devs = list_devices()
                 let selected = false
-                for d in devs {
-                    if !selected && d.vendor_id == found_vid && d.product_id == found_pid {
-                        dev_path = d.path.clone()
-                        dv = d.vendor_id.to_i32()
-                        dp = d.product_id.to_i32()
-                        dev_iface = d.interface
-                        dev_usage = d.usage.to_i32()
-                        dev_up = d.usage_page.to_i32()
-                        selected = true
-                    }
+                if accepted_device(found_path, found_info, devs) is .Some(d) {
+                    found_vid = d.vendor_id
+                    found_pid = d.product_id
+                    dev_path = d.path.clone()
+                    dv = d.vendor_id.to_i32()
+                    dp = d.product_id.to_i32()
+                    dev_iface = d.interface
+                    dev_usage = d.usage.to_i32()
+                    dev_up = d.usage_page.to_i32()
+                    selected = true
                 }
                 if selected {
                     let hid_path = dev_path.clone()
