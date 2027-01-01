@@ -337,6 +337,10 @@ Everything else is listed for later waves.
       fields; Save replaces the matching plugin+property entry in place and persists
 - [x] LCD page (`UiPage.Lcd`): makes profiles (face, screen, name), shows the active one, and
       applies, stops, turns, dims and removes the rows of `lcd_profiles.json`
+- [x] built-in keyboard driver (`drivers.blood`, `sonix.blood`): Ajazz AK820, AK820 Max over USB cable, one color per
+      key, about 21 frames a second; it goes before a plugin for the same keyboard and takes over its place and switch.
+      `run` and `prove` know it as "Ajazz AK820". [~] not in `run-all` or the MCP server, no wireless, and other
+      keyboards with this controller still need a plugin
 - [x] import from an installed SignalRGB (`signalrgb.blood`): offered once, and again from Settings > Folders; plugins
       and effects are copied to `%LOCALAPPDATA%/bloodrgb/imported`, so it can be uninstalled; positions, header LED counts (`channel:NAME` parameter),
       effect settings and brightness are copied; [~] not taken: memory (left off), playlists, macros, LCD faces,

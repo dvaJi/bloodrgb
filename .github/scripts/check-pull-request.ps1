@@ -28,7 +28,7 @@ function Get-ProofText([string]$Code) {
 }
 if ((Get-ProofText '0123abc') -ne '(dark) RED GREEN BLUE RED GREEN BLUE GREEN RED') { throw 'Get-ProofText no longer matches hardware.blood.' }
 
-$hardware = '^(vendor/(app|bus|nvbus|hid|serial|rawusb|rjs|winrt|native|providers)[^/]*\.[ch]|(hardware|hid|bus|smbus|nvbus|gpubus|serial|rawusb|netleds|gigabyte|dynamic_lighting|outputs|engine|qjs|native|services_net|mdns)\.blood)$'
+$hardware = '^(vendor/(app|bus|nvbus|hid|serial|rawusb|rjs|winrt|native|providers)[^/]*\.[ch]|(hardware|hid|bus|smbus|nvbus|gpubus|serial|rawusb|netleds|gigabyte|sonix|drivers|dynamic_lighting|outputs|engine|qjs|native|services_net|mdns)\.blood)$'
 $safety = '^(hardware(_tests)?\.blood|vendor/(bus|nvbus)_win\.c|\.github/.*)$'
 $code = '^([^/]+\.blood|vendor/[^/]+\.[ch])$'
 

@@ -1,0 +1,182 @@
+/// The drivers bloodrgb brings along for devices that would need a plugin otherwise. The
+/// window shows one like a plugin; `drivers_work` sends the colors on its own thread, as a
+/// keyboard takes longer than the window can wait.
+namespace bloodrgb
+
+/// A plugin path that starts with this is one of these drivers.
+pub const DRIVER_PREFIX: str = "builtin:"
+pub const DRIVER_SONIX: str = "builtin:sonix"
+/// Frames to leave a device alone that did not answer.
+const DRIVER_RETRY: u32 = 60u32
+
+/// The drivers for the connected devices, as the window's plugins.
+pub fn driver_entries(devices: Vec<HidDevice>) -> Vec<PluginEntry> {
+    let out: Vec<PluginEntry> = []
+    for d in devices {
+        if !driver_part(DRIVER_SONIX, d) { continue }
+        let name = "Ajazz ${d.product.trim()}"
+        let known = false
+        for e in out { if e.info.name == name { known = true } }
+        if known { continue }
+        out.push(PluginEntry {
+            path: DRIVER_SONIX.clone(),
+            info: PluginInfo {
+                name,
+                publisher: "bloodrgb",
+                vendor_ids: [d.vendor_id],
+                product_ids: [d.product_id],
+                size: [SONIX_W, SONIX_H],
+                default_position: [40, 50],
+                default_scale: 16.0,
+                device_type: "keyboard",
+            },
+            native: true,
+        })
+    }
+    out
+}
+
+/// Whether `d` is the part of a device that `driver` sends to.
+pub fn driver_part(driver: str, d: HidDevice) -> bool { driver == DRIVER_SONIX && sonix_part(d) }
+
+/// Gives the drivers the place and the switch of the plugin that lit their device before.
+pub fn driver_adopt(mut settings: Settings, entries: Vec<PluginEntry>) {
+    for e in entries {
+        if e.path != DRIVER_SONIX { continue }
+        let old = "SONIX Device 2"
+        let placed: Option<LayoutEntry> = .None
+        let known = false
+        for l in settings.layout.entries {
+            if l.device == e.info.name { known = true }
+            if l.device == old { placed = .Some(l.clone()) }
+        }
+        if placed is .Some(p) && !known {
+            p.device = e.info.name.clone()
+            settings.layout.entries.push(p)
+        }
+        let on: Option<bool> = .None
+        for l in settings.lights {
+            if l.id == ui_plugin_light_id(e.info.name) { on = .None; break }
+            if l.id == ui_plugin_light_id(old) { on = .Some(l.on) }
+        }
+        if on is .Some(v) { settings.lights.push(LightChoice { id: ui_plugin_light_id(e.info.name), on: v }) }
+    }
+}
+
+/// A device to light and the picture it shows, as wide and high as its driver says.
+pub struct DriverLight {
+    pub driver: str = ""
+    pub path: str = ""
+    pub rgb: Vec<u8> = []
+}
+
+/// What the window and the worker exchange. The window writes the first three.
+pub struct DriverPost {
+    /// Everything that should be lit now; the rest is closed.
+    pub lights: Vec<DriverLight> = []
+    pub seq: u64 = 0u64
+    pub stop: bool = false
+    /// Paths of the devices that did not take their last picture.
+    pub failed: Vec<str> = []
+}
+
+priv struct DriverOpen {
+    driver: str = ""
+    path: str = ""
+    /// 0 while the device does not answer.
+    handle: i64 = 0i64
+    wait: u32 = 0u32
+    size: u64 = 0u64
+}
+
+priv fn driver_open(path: str) -> i64 needs { Hid } {
+    let h: i64 = 0i64
+    provide { std.mem.Arena } { h = Hid.open(std.ffi.CStr.from_str(path) ?? c"") }
+    h
+}
+
+priv fn driver_send(driver: str, h: i64, rgb: Vec<u8>) -> bool needs { Hid, std.sys.Clock } {
+    driver == DRIVER_SONIX && sonix_send(h, rgb)
+}
+
+/// Lights the posted devices until `stop`. One that is no longer posted goes dark; one
+/// that fails is opened again every `DRIVER_RETRY` frames.
+pub fn drivers_work(post: std.sync.Mutex<DriverPost>) needs { Hid, std.sys.Clock } {
+    let open: Vec<DriverOpen> = []
+    let seen: u64 = 0u64
+    while true {
+        let (lights, seq, stop): (Vec<DriverLight>, u64, bool) = post.with { mut p => (p.lights.clone(), p.seq, p.stop) }
+        let keep: Vec<DriverOpen> = []
+        for o in open {
+            let wanted = false
+            for l in lights { if l.path == o.path { wanted = true } }
+            if wanted && !stop { keep.push(o.clone()); continue }
+            if o.handle != 0i64 {
+                let _ = driver_send(o.driver, o.handle, Vec.filled<u8>(o.size, 0u8))
+                Hid.close(o.handle)
+            }
+        }
+        open = keep
+        if stop { return }
+        if seq == seen || lights.is_empty() {
+            std.time.sleep(std.time.millis(if lights.is_empty() { 30i64 } else { 4i64 }))
+            continue
+        }
+        seen = seq
+        let failed: Vec<str> = []
+        for l in lights {
+            let at = open.len()
+            for i in 0..open.len() { if open[i].path == l.path { at = i } }
+            if at == open.len() { open.push(DriverOpen { driver: l.driver.clone(), path: l.path.clone(), size: l.rgb.len() }) }
+            if open[at].wait > 0u32 {
+                open[at].wait -= 1u32
+            } else {
+                if open[at].handle == 0i64 { open[at].handle = driver_open(l.path) }
+                if open[at].handle == 0i64 {
+                    open[at].wait = DRIVER_RETRY
+                } else if !driver_send(l.driver, open[at].handle, l.rgb) {
+                    Hid.close(open[at].handle)
+                    open[at].handle = 0i64
+                    open[at].wait = DRIVER_RETRY
+                }
+            }
+            if open[at].handle == 0i64 { failed.push(l.path.clone()) }
+        }
+        post.with { mut p => { p.failed = failed.clone() } }
+    }
+}
+
+/// Shows one picture and leaves it there.
+pub fn driver_once(l: DriverLight) -> bool needs { Hid, std.sys.Clock } {
+    let h = driver_open(l.path)
+    if h == 0i64 { return false }
+    defer Hid.close(h)
+    driver_send(l.driver, h, l.rgb)
+}
+
+/// Plays `effect` on the devices of `e` from the command line, then turns them dark.
+/// Returns the pictures they took and the ones they did not.
+pub fn driver_run(e: PluginEntry, devices: Vec<HidDevice>, effect: Effect, frames: u32, fps: u32) -> (u64, u64)
+    needs { Hid, Capture, std.sys.Clock } {
+    let (w, hh) = (e.info.size[0], e.info.size[1])
+    let meter = SoundMeter {}
+    let done: u64 = 0u64
+    let lost: u64 = 0u64
+    let open: Vec<i64> = []
+    for d in devices {
+        if !driver_part(e.path, d) || !info_matches_device(e.info, d) { continue }
+        let h = driver_open(d.path)
+        if h == 0i64 { lost += 1u64 } else { open.push(h) }
+    }
+    for tick in 0u32..(if open.is_empty() { 0u32 } else { frames }) {
+        let started: u64 = std.sys.Clock.now()
+        let canvas = live_canvas(effect, live_sample(effect, mut meter), w, hh, tick)
+        for h in open { if driver_send(e.path, h, canvas.rgb) { done += 1u64 } else { lost += 1u64 } }
+        if tick + 1u32 < frames { pace_frame(started, fps) }
+    }
+    for h in open {
+        let _ = driver_send(e.path, h, make_canvas(parse_effect("solid:#000000"), w, hh, 0u32).rgb)
+        Hid.close(h)
+    }
+    (done, lost)
+}

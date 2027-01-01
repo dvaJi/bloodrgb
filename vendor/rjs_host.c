@@ -2925,6 +2925,8 @@ void rjs_free(int64_t hh) {
         rusb_close(h->rawusb);
         h->rawusb = 0;
     }
+    // This may be another thread than the one that made it.
+    if (h->rt) JS_UpdateStackTop(h->rt);
     if (h->ctx) {
         if (h->has_ns) JS_FreeValue(h->ctx, h->ns);
         JS_FreeContext(h->ctx);

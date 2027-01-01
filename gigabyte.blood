@@ -352,8 +352,10 @@ priv fn fusion2_send(handle: i64, packet: Vec<u8>) -> bool needs { Hid } {
 
 /// Present Gigabyte RGB Fusion 2 controller HID interfaces: the known
 /// vendor/product pairs on usage page 0xFF89, usage 0x00CC.
-pub fn fusion2_find_devices() -> Vec<HidDevice> needs { Hid } {
-    let all = list_devices()
+pub fn fusion2_find_devices() -> Vec<HidDevice> needs { Hid } { fusion2_devices_in(list_devices()) }
+
+/// The Fusion 2 controllers among `all`.
+pub fn fusion2_devices_in(all: Vec<HidDevice>) -> Vec<HidDevice> {
     let out: Vec<HidDevice> = []
     for d in all {
         let known = (d.vendor_id == 0x048Du32

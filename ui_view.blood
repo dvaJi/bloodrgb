@@ -1627,7 +1627,7 @@ fn ui_draw_plugins(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
                 for k in at..std.num.min(at + cols, shown.len()) {
                     let i = shown[k]
                     let e = s.plugins[i]
-                    ui_hardware_card(s, mut v, "plug${i}", e.info.name, e.info.device_type, if e.native { "Native plugin" } else { "JS plugin" }, .Some(i), card_w)
+                    ui_hardware_card(s, mut v, "plug${i}", e.info.name, e.info.device_type, if e.path.starts_with(DRIVER_PREFIX) { "built into bloodrgb" } else if e.native { "Native plugin" } else { "JS plugin" }, .Some(i), card_w)
                 }
             }
             at += cols

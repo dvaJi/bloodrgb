@@ -119,6 +119,15 @@ fn push_dirs(args: Vec<str>, mut dirs: Vec<str>) {
     }
 }
 
+/// What to film, and what to write under it.
+fn say_prove(name: str, vendor_id: u32, product_id: u32, code: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say_line("film the device. it must show, twice: ${proof_text(code)}")?
+    say_line("for the pull request or report:")?
+    say_line("  Device: ${name} (${ui_hex4(vendor_id)}:${ui_hex4(product_id)})")?
+    say_line("  Code: ${code}")?
+    say_line("  Version: ${APP_VERSION}")?
+}
+
 fn effect_display_name(spec: str) -> str {
     let e = parse_effect(spec)
     match e.kind {
@@ -1688,6 +1697,18 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
         let cfg_path = std.path.join(config_dir(), "settings.json")
         let settings = load_settings_at(cfg_path)
         if !effect_given { effect_spec = settings.effect.clone() }
+        if !sim {
+            let devices = list_devices()
+            for e in driver_entries(devices) {
+                if e.info.name != plugin_name { continue }
+                if prove { say_prove(plugin_name, e.info.vendor_ids[0], e.info.product_ids[0], code)? }
+                say_line("run: ${plugin_name} effect=${effect_spec} frames=${frames} fps=${fps} (built-in driver)")?
+                let started: u64 = std.sys.Clock.now()
+                let (done, lost) = driver_run(e, devices, parse_effect(effect_spec), frames, fps)
+                say_line("frames taken: ${done}, refused: ${lost}, in ${(std.sys.Clock.now() - started) / 1000000u64} ms")?
+                return
+            }
+        }
         if dirs.len() == 0 { dirs.push("plugins") }
         let entries: Vec<PluginEntry> = []
         let cache_path = std.path.join(config_dir(), "plugins.cache.json")
@@ -1733,11 +1754,7 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
             return
         }
         if prove {
-            say_line("film the device. it must show, twice: ${proof_text(code)}")?
-            say_line("for the pull request or report:")?
-            say_line("  Device: ${plugin_name} (${ui_hex4(found_vid)}:${ui_hex4(found_pid)})")?
-            say_line("  Code: ${code}")?
-            say_line("  Version: ${APP_VERSION}")?
+            say_prove(plugin_name, found_vid, found_pid, code)?
         }
         if kill_conflicts && !found_native {
             let conflicts = js_plugin_conflicts(found_path)

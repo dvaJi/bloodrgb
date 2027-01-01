@@ -1,7 +1,8 @@
 /// QuickJS host shim bindings (SignalRGB JS plugin runtime).
 namespace bloodrgb
 
-extern service Qjs {
+/// A host belongs to one thread at a time; different hosts may be used at once.
+shareable extern service Qjs {
     fn new_host() -> i64 = "rjs_new"
     fn free_host(h: i64) = "rjs_free"
     fn load(h: i64, file: std.ffi.CStr, source: [u8]) -> i32 = "rjs_load"

@@ -1,0 +1,111 @@
+/// Tests for the built-in drivers and the AK820 keyboard's reports.
+namespace bloodrgb
+
+priv fn dr_part(product: str, iface: i32, page: u32) -> HidDevice {
+    HidDevice { path: "kb${iface}", vendor_id: SONIX_VENDOR, product_id: 0x800Au32, usage_page: page, usage: 1u32, interface: iface, group: "g", product: product.clone() }
+}
+
+priv fn dr_keyboard() -> Vec<HidDevice> { [dr_part("AK820", 0, 1u32), dr_part("AK820", 3, 0xFF13u32)] }
+
+test "the keyboard's color reports carry each light at its own place" {
+    let rgb: Vec<u8> = Vec.filled<u8>(270u64, 0u8)
+    // Esc red, the last key of the bottom row blue, and a spot without a key.
+    rgb[0] = 255u8
+    rgb[(5u64 * 15u64 + 14u64) * 3u64 + 2u64] = 200u8
+    rgb[14u64 * 3u64] = 99u8
+    let pages = sonix_pages(rgb)
+    assert pages.len() == 8u64
+    let lights = 0u32
+    let bytes: u64 = 0u64
+    for p in 0u64..8u64 {
+        assert pages[p].len() == 65u64 && pages[p][0] == 0u8
+        for k in 0u64..16u64 {
+            let at = 1u64 + k * 4u64
+            let id = pages[p][at].to_u64()
+            if id == 0u64 { assert pages[p][at + 1u64] == 0u8 && pages[p][at + 2u64] == 0u8 && pages[p][at + 3u64] == 0u8; continue }
+            assert id == p * 16u64 + k
+            lights += 1u32
+            bytes += pages[p][at + 1u64].to_u64() + pages[p][at + 2u64].to_u64() + pages[p][at + 3u64].to_u64()
+        }
+    }
+    assert lights == 82u32 && bytes == 455u64
+    assert pages[0][5] == 1u8 && pages[0][6] == 255u8
+    // Light 102.
+    assert pages[6][25] == 102u8 && pages[6][28] == 200u8
+    // A picture that is too small leaves the rest dark.
+    assert sonix_pages([1u8, 2u8, 3u8])[0][7] == 2u8
+}
+
+test "only keyboards with these keys get the driver" {
+    assert sonix_part(dr_part("AK820", 3, 0xFF13u32)) && sonix_part(dr_part(" ak820 MAX ", 3, 0xFF13u32))
+    assert !sonix_part(dr_part("AK820", 1, 0xFF13u32)) && !sonix_part(dr_part("AK820", 3, 0xFF68u32))
+    assert !sonix_part(dr_part("AK980 PRO", 3, 0xFF13u32)) && !sonix_part(dr_part("", 3, 0xFF13u32))
+    let other = dr_part("AK820", 3, 0xFF13u32)
+    other.vendor_id = 1u32
+    assert !sonix_part(other)
+    let found = driver_entries(dr_keyboard())
+    assert found.len() == 1u64 && found[0].info.name == "Ajazz AK820" && found[0].path.starts_with(DRIVER_PREFIX)
+    assert driver_entries([dr_part("AK980 PRO", 3, 0xFF13u32)]).is_empty()
+}
+
+test "a driver takes the place and switch of the plugin before it" {
+    let entries = driver_entries(dr_keyboard())
+    let s = Settings { lights: [LightChoice { id: ui_plugin_light_id("SONIX Device 2"), on: false }] }
+    s.layout.entries.push(LayoutEntry { device: "SONIX Device 2", x: 4, y: 9, scale: 3.5 })
+    driver_adopt(mut s, entries)
+    let at = layout_entry_for(s.layout, entries[0].info)
+    assert at.x == 4 && at.y == 9 && at.scale == 3.5
+    assert s.lights.len() == 2u64 && s.lights[1].id == ui_plugin_light_id("Ajazz AK820") && !s.lights[1].on
+    // Once is enough, and what was set since then stays.
+    s.lights[1].on = true
+    driver_adopt(mut s, entries)
+    assert s.lights.len() == 2u64 && s.lights[1].on && s.layout.entries.len() == 2u64
+}
+
+test "playing lights the keyboard with its driver, not with a plugin" {
+    provide { std.sys.MemFs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
+        let st = UiState { devices: dr_keyboard(), running: true, settings: Settings { effect: "solid:#102030" } }
+        st.plugins = driver_entries(st.devices)
+        st.plugins.push(PluginEntry { path: "none.js", info: PluginInfo { name: "SONIX Device 2", vendor_ids: [SONIX_VENDOR], product_ids: [0x800Au32] }, native: false })
+        ui_set_effect_spec(mut st, "solid:#102030")
+        assert ui_targets(st).len() == 1u64 && ui_targets(st)[0] == 0u64
+        ui_live_frame(mut st)
+        st.settings.layout.entries.push(LayoutEntry { device: "Ajazz AK820", x: 0, y: 0, scale: 1.0 })
+        ui_live_frame(mut st)
+        assert st.live.len() == 1u64 && st.live[0].light.path == "kb3" && st.live[0].light.rgb.len() == 270u64
+        assert st.live[0].light.rgb[0] == 0x10u8 && st.live[0].light.rgb[2] == 0x30u8
+
+        let post = std.sync.Mutex.new(DriverPost {})
+        post.with { mut p => { p.failed = ["kb3"] } }
+        ui_exchange_drivers(mut st, post)
+        assert st.live[0].refused && ui_notice(st).contains("does not answer")
+        let n: u64 = post.with { mut p => p.lights.len() }
+        assert n == 1u64
+        // Paused, nothing is posted and the worker lets go.
+        st.running = false
+        ui_exchange_drivers(mut st, post)
+        let none: u64 = post.with { mut p => p.lights.len() }
+        assert none == 0u64
+        let _ = std.sync.Mutex.into_inner(move post)
+        ui_live_close(mut st)
+    }
+}
+
+test "the driver thread reports a missing keyboard and ends when told" {
+    provide { Hid, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let post = std.sync.Mutex.new(DriverPost { lights: [DriverLight { driver: DRIVER_SONIX.clone(), path: "no-such-keyboard", rgb: Vec.filled<u8>(270u64, 0u8) }], seq: 1u64 })
+        let failed = false
+        scope {
+            let work = fork { drivers_work(post) }
+            for _ in 0..200 {
+                failed = post.with { mut p => p.failed.contains("no-such-keyboard") }
+                if failed { break }
+                std.time.sleep(std.time.millis(10i64))
+            }
+            post.with { mut p => { p.stop = true } }
+            std.tasks.Task.join_ok(move work)
+        }
+        let _ = std.sync.Mutex.into_inner(move post)
+        assert failed
+    }
+}

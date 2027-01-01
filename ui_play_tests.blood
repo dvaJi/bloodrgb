@@ -1,0 +1,81 @@
+/// Tests that Play and Pause do not make the window wait.
+namespace bloodrgb
+
+/// A plugin whose Shutdown takes a moment.
+const PL_SLOW: str = "export function Name() { return 'Slow'; } export function VendorId() { return 1; } export function ProductId() { return 2; } export function Size() { return [1, 1]; } export function Initialize() {} export function Render() {} export function Shutdown() { device.pause(400); }"
+
+priv fn pl_state(path: str) -> UiState {
+    let st = UiState {
+        running: true,
+        plugins: [PluginEntry { path: path.clone(), info: PluginInfo { name: "Slow", vendor_ids: [1u32], product_ids: [2u32], size: [1, 1], has_initialize: true, has_render: true, has_shutdown: true }, native: false }],
+    }
+    ui_set_effect_spec(mut st, "solid:#102030")
+    st
+}
+
+test "pausing leaves slow plugins to the closing thread, and playing waits for it" {
+    provide { std.sys.MemFs, Qjs, Native, Capture, HtmlFx, Bus, NvBus, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/p") ?? ()
+        std.sys.write_text("/p/slow.js", PL_SLOW)?
+        let st = pl_state("/p/slow.js")
+        st.closes_apart = true
+        ui_live_frame(mut st)
+        assert st.live.len() == 1u64
+        let post = std.sync.Mutex.new(ClosingPost {})
+        scope {
+            let work = fork { closing_work(post) }
+            let started: u64 = std.sys.Clock.now()
+            ui_live_close(mut st)
+            ui_exchange_closing(mut st, post)
+            let paused = (std.sys.Clock.now() - started) / 1_000_000u64
+            // Played again at once: nothing opens until the old one is gone.
+            ui_live_frame(mut st)
+            let early = st.live.len()
+            let waited: i32 = 0
+            while st.live.is_empty() && waited < 400 {
+                std.time.sleep(std.time.millis(10i64))
+                ui_exchange_closing(mut st, post)
+                ui_live_frame(mut st)
+                waited += 1
+            }
+            let took = (std.sys.Clock.now() - started) / 1_000_000u64
+            let back = st.live.len()
+            ui_live_close(mut st)
+            ui_exchange_closing(mut st, post)
+            // Told to stop, it still closes what it was given.
+            post.with { mut p => { p.stop = true } }
+            std.tasks.Task.join_ok(move work)
+            assert paused < 200u64 && early == 0u64
+            assert back == 1u64 && took >= 400u64
+        }
+        let left: u64 = post.with { mut p => p.busy + p.todo.len() }
+        assert left == 0u64
+        let _ = std.sync.Mutex.into_inner(move post)
+    }
+}
+
+test "without the thread plugins are closed right away" {
+    provide { std.sys.MemFs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
+        std.sys.Fs.make_dir_all("/p") ?? ()
+        std.sys.write_text("/p/slow.js", PL_SLOW)?
+        let st = pl_state("/p/slow.js")
+        ui_live_frame(mut st)
+        ui_live_close(mut st)
+        assert st.live.is_empty() && st.closing.is_empty()
+    }
+}
+
+test "playing looks for devices but keeps the plugins" {
+    provide { Hid } {
+        // The folder does not exist: reading it again would lose the plugin.
+        let st = pl_state("/p/slow.js")
+        st.plugin_dirs = ["/no/such/folder"]
+        st.plugins.push(PluginEntry { path: "b.js", info: PluginInfo { name: "Second", vendor_ids: [1u32], product_ids: [3u32] }, native: false })
+        st.plugin_choice = 1u64
+        ui_refresh_devices(mut st)
+        assert ui_plugin_name(st) == "Second" && st.scan_seq == 1u64
+        let slow: i32 = 0
+        for e in st.plugins { if e.info.name == "Slow" { slow += 1 } }
+        assert slow == 1
+    }
+}
