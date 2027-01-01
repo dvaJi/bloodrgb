@@ -5,11 +5,14 @@ help, but you do need to say so.
 
 ## Before you open a pull request
 
-- `blood check`, `blood test` and a build must pass (see the README). CI runs all three.
+- `blood check`, `blood test` and a build must pass (see [docs/development.md](./docs/development.md)). CI runs all three.
 - A fix comes with a test that fails without it.
 - Titles follow [Conventional Commits](https://www.conventionalcommits.org), like `fix(hid): ...`.
 - One change per pull request.
 - Say where a protocol comes from: your own capture, a datasheet or a project whose licence allows it.
+- Only add files you wrote or whose licence allows it. Plugins, effects and scripts from SignalRGB or another
+  program do not belong here, not even as test data: write a small one of your own (`testdata/`).
+- Your changes are published under the [MIT License](./LICENSE).
 
 ## Tested or untested
 
