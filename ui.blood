@@ -271,11 +271,18 @@ pub struct UiState {
     /// What `live` was opened for (`ui_live_key`, `ui_live_targets_key`), "" when closed.
     pub live_key: str = ""
     pub live_targets: str = ""
+    /// Plugins to shut down on `closing_work`'s thread, and how many it has not finished.
+    /// Without that thread (`closes_apart` is off) they are shut down right away.
+    pub closing: Vec<UiClosing> = []
+    pub closing_left: u64 = 0u64
+    pub closes_apart: bool = false
     /// Raised by every rescan, so playback opens its devices again.
     pub scan_seq: u64 = 0
     pub devices: Vec<HidDevice> = []
     pub plugins: Vec<PluginEntry> = []
     pub plugin_dirs: Vec<str> = []
+    /// Where what is known about the plugins is kept between scans, "" to keep nothing.
+    pub plugin_cache: str = ""
     pub plugin_choice: u64 = 0
     pub effect_choice: u64 = 0
     pub brightness: i32 = 100
@@ -778,38 +785,49 @@ pub fn ui_persist_on(msg: UiMsg) -> bool {
     }
 }
 
-/// Whether this message should refresh the HID device list and rescan the plugin
-/// directories: the Refresh button always, and ToggleRun when it leaves the window
-/// running.
-pub fn ui_refresh_on(msg: UiMsg, running_after: bool) -> bool {
-    match msg {
-        .Refresh => true,
-        .ToggleRun => running_after,
-        _ => false,
+/// Looks for connected devices and reads the plugin folders again, for the Refresh button
+/// and changed folders.
+pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.Stdio } {
+    let chosen = ui_plugin_name(s)
+    if s.plugin_dirs.len() > 0 {
+        let entries: Vec<PluginEntry> = []
+        ui_load_plugins(s.plugin_dirs, s.plugin_cache, mut entries)
+        s.plugins = entries
     }
+    ui_find_devices(mut s, chosen)
 }
 
-/// Re-lists HID devices and rescans the plugin directories stored in
-/// `s.plugin_dirs`. Called on Start and from the Refresh button.
-pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.Stdio } {
+/// Looks for connected devices only, for Play: reading hundreds of plugins takes seconds.
+pub fn ui_refresh_devices(mut s: UiState) needs { Hid } {
+    let chosen = ui_plugin_name(s)
+    ui_find_devices(mut s, chosen)
+}
+
+/// Adds the plugins in `dirs`; the ones in the file `cache` ("" for none) that did not
+/// change are not run again.
+priv fn ui_load_plugins(dirs: Vec<str>, cache: str, mut entries: Vec<PluginEntry>) needs { std.sys.Fs, Qjs, Native, std.sys.Stdio } {
+    if cache.is_empty() { load_plugins_from(dirs, mut entries) } else { load_plugins_cached(dirs, cache, mut entries) }
+}
+
+/// The plugins with the drivers for `devices` before them, so a device goes to its driver.
+priv fn ui_with_drivers(devices: Vec<HidDevice>, plugins: Vec<PluginEntry>) -> Vec<PluginEntry> {
+    let out = driver_entries(devices)
+    for e in plugins { if !e.path.starts_with(DRIVER_PREFIX) { out.push(PluginEntry { path: e.path.clone(), info: e.info.clone(), native: e.native }) } }
+    out
+}
+
+priv fn ui_find_devices(mut s: UiState, chosen: str) needs { Hid } {
     s.devices = if s.safe { [] } else { list_devices() }
-    if s.plugin_dirs.len() > 0 {
-        let chosen = ui_plugin_name(s)
-        // First, so a device goes to its driver rather than to a plugin.
-        let entries = driver_entries(s.devices)
-        load_plugins_from(s.plugin_dirs, mut entries)
-        s.plugins = entries
-        s.plugin_choice = ui_plugin_index(s.plugins, chosen)
-        driver_adopt(mut s.settings, s.plugins)
-    }
-    s.plugin_choice = ui_clamp_choice(s.plugin_choice, s.plugins.len())
+    s.plugins = ui_with_drivers(s.devices, s.plugins)
+    s.plugin_choice = ui_clamp_choice(ui_plugin_index(s.plugins, chosen), s.plugins.len())
+    driver_adopt(mut s.settings, s.plugins)
     s.smbus_addr = -1
     s.smbus_scanned = false
     s.smbus_plugin = ""
     s.smbus_note = ""
     s.smbus_gpu = -1
     s.bus_seen = []
-    s.fusion_boards = if s.safe { [] } else { fusion2_find_devices() }
+    s.fusion_boards = fusion2_devices_in(s.devices)
     s.scan_seq += 1u64
     s.rescan = false
     s.status = "refreshed"
@@ -2765,6 +2783,66 @@ priv fn ui_live_targets_key(s: UiState, targets: Vec<u64>) -> str {
     key
 }
 
+/// An open plugin that is on its way out.
+pub struct UiClosing {
+    pub js: i64 = 0i64
+    pub native: i64 = 0i64
+    pub has_shutdown: bool = true
+}
+
+/// What the window hands to `closing_work`.
+pub struct ClosingPost {
+    pub todo: Vec<UiClosing> = []
+    /// How many were taken but are not finished.
+    pub busy: u64 = 0u64
+    pub stop: bool = false
+}
+
+/// Shuts plugins down and frees them, all at once, so slow devices go dark together.
+/// Waits for them.
+pub fn ui_close_plugins(list: Vec<UiClosing>) needs { Qjs, Native } {
+    for l in list {
+        if l.js != 0i64 && l.has_shutdown {
+            Qjs.wait(l.js)
+            let _ = qjs_start(l.js, "Shutdown")
+        }
+        if l.native != 0i64 { let _ = Native.play_shutdown(l.native) }
+    }
+    for l in list {
+        if l.js != 0i64 { Qjs.free_host(l.js) }
+        if l.native != 0i64 { Native.free(l.native) }
+    }
+}
+
+/// Closes posted plugins until `stop`, and the ones posted before it. On a thread of its
+/// own, since some take seconds and the window must not wait for them.
+pub fn closing_work(post: std.sync.Mutex<ClosingPost>) needs { Qjs, Native, std.sys.Clock } {
+    while true {
+        let (list, stop): (Vec<UiClosing>, bool) = post.with { mut p =>
+            let taken = p.todo.clone()
+            p.todo = []
+            p.busy = taken.len()
+            (taken, p.stop)
+        }
+        if list.is_empty() {
+            if stop { return }
+            std.time.sleep(std.time.millis(15i64))
+            continue
+        }
+        ui_close_plugins(list)
+    }
+}
+
+/// Hands `closing_work` what is to close and takes back how much is left.
+pub fn ui_exchange_closing(mut s: UiState, post: std.sync.Mutex<ClosingPost>) {
+    let more = s.closing.clone()
+    s.closing = []
+    s.closing_left = post.with { mut p =>
+        for c in more { p.todo.push(c.clone()) }
+        p.busy + p.todo.len()
+    }
+}
+
 /// Shuts the open plugins down and frees them, and the open HTML effect; does nothing
 /// when none is open.
 pub fn ui_live_close(mut s: UiState) needs { Qjs, Native, HtmlFx } {
@@ -2775,22 +2853,15 @@ pub fn ui_live_close(mut s: UiState) needs { Qjs, Native, HtmlFx } {
 }
 
 priv fn ui_live_close_plugins(mut s: UiState) needs { Qjs, Native, HtmlFx } {
-    // All at once, so slow devices go dark together.
-    for l in s.live {
-        if l.js != 0i64 && l.has_shutdown {
-            Qjs.wait(l.js)
-            let _ = qjs_start(l.js, "Shutdown")
-        }
-        if l.native != 0i64 { let _ = Native.play_shutdown(l.native) }
-    }
+    let list: Vec<UiClosing> = []
     for l in s.live {
         if l.lcd != 0i64 { HtmlFx.free(l.lcd) }
-        if l.js != 0i64 { Qjs.free_host(l.js) }
-        if l.native != 0i64 { Native.free(l.native) }
+        if l.js != 0i64 || l.native != 0i64 { list.push(UiClosing { js: l.js, native: l.native, has_shutdown: l.has_shutdown }) }
     }
     s.live = []
     s.live_key = ""
     s.live_targets = ""
+    if s.closes_apart { for c in list { s.closing.push(c.clone()) } } else { ui_close_plugins(list) }
 }
 
 /// Opens plugin `i` for playback into `s.live`, once per device it accepts. One that
@@ -2957,6 +3028,8 @@ pub fn ui_live_frame(mut s: UiState)
         let full = ui_live_targets_key(s, targets)
         if s.live_targets != full {
             ui_live_close_plugins(mut s)
+            // The next frame tries again; a device must not have two plugins at once.
+            if !s.closing.is_empty() || s.closing_left > 0u64 { return }
             if targets.is_empty() { s.status = "no plugin loaded" }
             for i in targets { ui_live_open(mut s, i) }
             s.live_targets = full
@@ -3151,7 +3224,7 @@ priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
     let was_hidden = s.hidden
     let lcd = ui_lcd_on(msg)
     let render = ui_dispatch(mut s, move msg, mut cmds, ui_settings_path())
-    if refresh_click || s.rescan || (toggle && s.running) { ui_refresh(mut s) }
+    if refresh_click || s.rescan { ui_refresh(mut s) } else if toggle && s.running { ui_refresh_devices(mut s) }
     if refresh_click && !s.safe { s.lamps = wdl_devices() }
     if refresh_click || (toggle && s.running) { s.rivals = rgb_programs_in(process_names()) }
     // Every two seconds is enough for a temperature.
@@ -3266,8 +3339,10 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     }
     let safe = guard_begin(std.path.join(config_dir(), "starts"), GUARD_LIMIT, GUARD_SETTLE_MS)
     let devices: Vec<HidDevice> = if safe { [] } else { list_devices() }
-    let entries = driver_entries(devices)
-    load_plugins_from(dirs, mut entries)
+    let plugin_cache = std.path.join(config_dir(), "plugins.cache.json")
+    let found: Vec<PluginEntry> = []
+    ui_load_plugins(dirs, plugin_cache, mut found)
+    let entries = ui_with_drivers(devices, found)
     driver_adopt(mut settings, entries)
     let html: Vec<UiHtmlEffect> = []
     for path in settings.html_effects { html.push(ui_html_load(path)) }
@@ -3280,6 +3355,8 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         plugin_choice: ui_plugin_index(entries, settings.plugin),
         plugins: entries,
         plugin_dirs: dirs,
+        plugin_cache,
+        closes_apart: true,
         default_dirs,
         effect_choice: ui_effect_choice_for_spec(settings.effect),
         custom_effect: ui_custom_effect_for_spec(settings.effect),
@@ -3305,26 +3382,31 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     ui_html_sync(mut state)
     let post = std.sync.Mutex.new(OutputPost {})
     let drivers = std.sync.Mutex.new(DriverPost {})
+    let closing = std.sync.Mutex.new(ClosingPost {})
     let code: u8 = 0u8
     scope {
         let worker = fork { outputs_work(post) }
         let retry = fork { outputs_retry(post, OUTPUT_RETRY_MS) }
         let driving = fork { drivers_work(drivers) }
-        code = ui_window(mut state, post, drivers, background)
+        let shutting = fork { closing_work(closing) }
+        code = ui_window(mut state, post, drivers, closing, background)
         post.with { mut p => { p.stop = true } }
         drivers.with { mut p => { p.stop = true } }
+        closing.with { mut p => { p.stop = true } }
         std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move retry)
         std.tasks.Task.join_ok(move driving)
+        std.tasks.Task.join_ok(move shutting)
     }
     let _ = std.sync.Mutex.into_inner(move post)
     let _ = std.sync.Mutex.into_inner(move drivers)
+    let _ = std.sync.Mutex.into_inner(move closing)
     guard_end()
     code
 }
 
 /// Opens the window and handles it and the tray until it quits; see `ui_main`.
-priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers: std.sync.Mutex<DriverPost>, background: bool) -> u8
+priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers: std.sync.Mutex<DriverPost>, closing: std.sync.Mutex<ClosingPost>, background: bool) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, HtmlFx, std.sys.Clock, ui.WindowHost, Tray, Bus, NvBus, Sys, Providers, Fonts, Desktop, WinRtLights, Macro, OsEvents } {
     let tray_ok = tray_start()
     state.tray = tray_ok
@@ -3371,6 +3453,7 @@ priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers:
         }
         ui_exchange(mut state, post, mut sent)
         ui_exchange_drivers(mut state, drivers)
+        ui_exchange_closing(mut state, closing)
         if state.signal is .Working {
             ui_signal_import(mut state)
             ui_persist_settings_at(mut state, ui_settings_path())
@@ -3402,6 +3485,8 @@ priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers:
         }
     }
     ui_live_close(mut state)
+    // The window goes now; the plugins finish behind it.
+    ui_exchange_closing(mut state, closing)
     if tray_ok { tray_stop() }
     if opened { 0u8 } else { 2u8 }
 }

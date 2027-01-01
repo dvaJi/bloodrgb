@@ -1,7 +1,8 @@
 /// Native Blood plugin loader: Blood-built DLLs (cdylib) exporting the bloodrgb_native_* ABI.
 namespace bloodrgb
 
-extern service Native {
+/// A handle belongs to one thread at a time; different handles may be used at once.
+shareable extern service Native {
     fn load(path: std.ffi.CStr) -> i64 = "nat_load"
     fn free(h: i64) = "nat_free"
     fn info(h: i64, mut out: [u8]) -> i32 = "nat_info"

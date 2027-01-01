@@ -299,10 +299,6 @@ test "refresh/start/persist flags and device matching work headless" {
     assert ui_persist_on(.ToggleRun)
     assert !ui_persist_on(.RenderFrame)
     assert !ui_persist_on(.Refresh)
-    assert ui_refresh_on(.Refresh, false)
-    assert ui_refresh_on(.ToggleRun, true)
-    assert !ui_refresh_on(.ToggleRun, false)
-    assert !ui_refresh_on(.RenderFrame, true)
     let s = UiState {}
     let cmds = ui.Cmds.new<UiMsg>()
     assert !ui_apply(mut s, .Refresh, mut cmds)
