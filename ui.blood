@@ -794,9 +794,13 @@ pub fn ui_refresh_on(msg: UiMsg, running_after: bool) -> bool {
 pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.Stdio } {
     s.devices = if s.safe { [] } else { list_devices() }
     if s.plugin_dirs.len() > 0 {
-        let entries: Vec<PluginEntry> = []
+        let chosen = ui_plugin_name(s)
+        // First, so a device goes to its driver rather than to a plugin.
+        let entries = driver_entries(s.devices)
         load_plugins_from(s.plugin_dirs, mut entries)
         s.plugins = entries
+        s.plugin_choice = ui_plugin_index(s.plugins, chosen)
+        driver_adopt(mut s.settings, s.plugins)
     }
     s.plugin_choice = ui_clamp_choice(s.plugin_choice, s.plugins.len())
     s.smbus_addr = -1
@@ -820,6 +824,7 @@ pub fn ui_notice(s: UiState) -> str {
     }
     if s.running {
         for l in s.live {
+            if l.refused && !l.light.driver.is_empty() { return "${l.info.name} does not answer. if this stays, unplug it and plug it in again." }
             if l.refused { return "${l.info.name} refuses everything its plugin sends, so its lights cannot change." }
         }
     }
@@ -2527,6 +2532,8 @@ pub struct UiLive {
     pub js: i64 = 0i64
     /// Native host handle, 0 for a JS plugin.
     pub native: i64 = 0i64
+    /// A built-in driver's device and picture, for `drivers_work`; no driver for plugins.
+    pub light: DriverLight = DriverLight {}
     /// The plugin's canvas size.
     pub w: i32 = 16
     pub h: i32 = 8
@@ -2795,6 +2802,14 @@ priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bu
         for t in ui_bus_targets(mut s, path, info) { ui_live_open_bus(mut s, path, info, t) }
         return
     }
+    if path.starts_with(DRIVER_PREFIX) {
+        for d in s.devices {
+            if !driver_part(path, d) || !info_matches_device(info, d) { continue }
+            s.live.push(UiLive { info: info.clone(), light: DriverLight { driver: path.clone(), path: d.path.clone() }, w: info.size[0], h: info.size[1], placed: true })
+        }
+        s.status = "${info.name} is lit by its built-in driver"
+        return
+    }
     let opened = false
     let src: Vec<u8> = if s.plugins[i].native { [] } else { read_exact_bytes(path) }
     // A plugin drives a whole device: it starts on the first part it accepts and reaches
@@ -2958,7 +2973,8 @@ pub fn ui_live_frame(mut s: UiState)
     let whole = apply_brightness(if s.picture.w > 0 { s.picture.clone() } else { make_canvas(eff, gw, gh, s.tick) }, brightness)
     for i in 0..s.live.len() {
         let h = s.live[i].js
-        if if h != 0i64 { Qjs.busy(h) == 1 } else { Native.play_busy(s.live[i].native) == 1 } { continue }
+        let built_in = !s.live[i].light.driver.is_empty()
+        if if h != 0i64 { Qjs.busy(h) == 1 } else if built_in { false } else { Native.play_busy(s.live[i].native) == 1 } { continue }
         // A plugin may only know its size once it has met the device.
         if h != 0i64 {
             let (dw, dh) = qjs_device_size(h, (s.live[i].w, s.live[i].h))
@@ -2983,6 +2999,9 @@ pub fn ui_live_frame(mut s: UiState)
             qjs_set_canvas(h, canvas.rgb, lw, lh)
             ui_live_lcd(mut s, i)
             if s.live[i].has_render { let _ = qjs_start(h, "Render") }
+        } else if built_in {
+            s.live[i].light.rgb = canvas.rgb.clone()
+            if !s.live[i].refused { s.writes += 1u64 }
         } else {
             if Native.play_render(s.live[i].native, canvas.rgb, lw, lh) == 1 { s.writes += 1u64 }
         }
@@ -2992,11 +3011,13 @@ pub fn ui_live_frame(mut s: UiState)
 
 /// Sends one frame to every lit device while paused, then closes them again.
 pub fn ui_send_once(mut s: UiState)
-    needs { std.sys.Fs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
+    needs { Hid, std.sys.Clock, std.sys.Fs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
     ui_live_frame(mut s)
-    for l in s.live { if l.js != 0i64 { Qjs.wait(l.js) } else { Native.play_wait(l.native) } }
+    for l in s.live { if l.js != 0i64 { Qjs.wait(l.js) } else if l.native != 0i64 { Native.play_wait(l.native) } }
     ui_live_frame(mut s)
     for l in s.live {
+        // Nobody else has it open while paused.
+        if !l.light.driver.is_empty() && !driver_once(l.light) { s.status = "${l.info.name} does not answer" }
         if l.js != 0i64 {
             Qjs.wait(l.js)
             s.writes += Qjs.write_count(l.js)
@@ -3065,6 +3086,22 @@ priv fn ui_exchange(mut s: UiState, post: std.sync.Mutex<OutputPost>, mut sent: 
     sent = key
     s.sample = sample
     s.out_failed = failed
+}
+
+/// Hands `drivers_work` the devices it lights, none when paused, and takes back which did
+/// not answer.
+pub fn ui_exchange_drivers(mut s: UiState, post: std.sync.Mutex<DriverPost>) {
+    let lights: Vec<DriverLight> = []
+    if s.running { for l in s.live { if !l.light.rgb.is_empty() { lights.push(l.light.clone()) } } }
+    let seq = s.out_seq
+    let failed: Vec<str> = post.with { mut p =>
+        p.lights = lights.clone()
+        p.seq = seq
+        p.failed.clone()
+    }
+    for i in 0..s.live.len() {
+        if !s.live[i].light.driver.is_empty() { s.live[i].refused = failed.contains(s.live[i].light.path) }
+    }
 }
 
 /// Icon font: Segoe Fluent Icons on Windows 11, else Segoe MDL2 Assets (Windows 10).
@@ -3229,8 +3266,9 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     }
     let safe = guard_begin(std.path.join(config_dir(), "starts"), GUARD_LIMIT, GUARD_SETTLE_MS)
     let devices: Vec<HidDevice> = if safe { [] } else { list_devices() }
-    let entries: Vec<PluginEntry> = []
+    let entries = driver_entries(devices)
     load_plugins_from(dirs, mut entries)
+    driver_adopt(mut settings, entries)
     let html: Vec<UiHtmlEffect> = []
     for path in settings.html_effects { html.push(ui_html_load(path)) }
     let netleds = load_netleds_checked(netleds_path())
@@ -3266,22 +3304,27 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     state.shuffle_seed = std.sys.Clock.now() % 2147483647u64
     ui_html_sync(mut state)
     let post = std.sync.Mutex.new(OutputPost {})
+    let drivers = std.sync.Mutex.new(DriverPost {})
     let code: u8 = 0u8
     scope {
         let worker = fork { outputs_work(post) }
         let retry = fork { outputs_retry(post, OUTPUT_RETRY_MS) }
-        code = ui_window(mut state, post, background)
+        let driving = fork { drivers_work(drivers) }
+        code = ui_window(mut state, post, drivers, background)
         post.with { mut p => { p.stop = true } }
+        drivers.with { mut p => { p.stop = true } }
         std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move retry)
+        std.tasks.Task.join_ok(move driving)
     }
     let _ = std.sync.Mutex.into_inner(move post)
+    let _ = std.sync.Mutex.into_inner(move drivers)
     guard_end()
     code
 }
 
 /// Opens the window and handles it and the tray until it quits; see `ui_main`.
-priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, background: bool) -> u8
+priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers: std.sync.Mutex<DriverPost>, background: bool) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, HtmlFx, std.sys.Clock, ui.WindowHost, Tray, Bus, NvBus, Sys, Providers, Fonts, Desktop, WinRtLights, Macro, OsEvents } {
     let tray_ok = tray_start()
     state.tray = tray_ok
@@ -3327,6 +3370,7 @@ priv fn ui_window(mut state: UiState, post: std.sync.Mutex<OutputPost>, backgrou
                 |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
         }
         ui_exchange(mut state, post, mut sent)
+        ui_exchange_drivers(mut state, drivers)
         if state.signal is .Working {
             ui_signal_import(mut state)
             ui_persist_settings_at(mut state, ui_settings_path())

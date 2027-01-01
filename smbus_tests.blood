@@ -268,7 +268,7 @@ test "ui_refresh clears the cached SMBus scan" {
 }
 
 test "ui_send_once renders a synthetic SMBUS plugin through the SMBus branch" {
-    provide { HtmlFx, std.sys.SystemFs, Qjs, Native, Capture, std.sys.Clock.Live, Bus, NvBus } {
+    provide { Hid, HtmlFx, std.sys.SystemFs, Qjs, Native, Capture, std.sys.Clock.Live, Bus, NvBus } {
         let plugins: Vec<PluginEntry> = [
             PluginEntry {
                 path: "testdata/smbus/syn_scan.js",

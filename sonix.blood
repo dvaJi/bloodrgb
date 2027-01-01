@@ -1,0 +1,76 @@
+/// Keyboards with a SONIX controller that take a color per key: the Ajazz AK820 family.
+/// Colors go out as HID feature reports and are not stored in the keyboard.
+namespace bloodrgb
+
+pub const SONIX_VENDOR: u32 = 0x0C45u32
+pub const SONIX_W: i32 = 15
+pub const SONIX_H: i32 = 6
+/// A report is its id, always 0, and 64 bytes.
+const SONIX_REPORT: u64 = 65u64
+/// Reports of colors in a frame: 4 bytes for each of 128 lights.
+const SONIX_PAGES: u64 = 8u64
+
+/// The light under each key, 0 where there is none.
+const SONIX_AK820: [[u32; 15]; 6] = [
+    [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 119u32, 0u32],
+    [19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32, 27u32, 28u32, 29u32, 30u32, 31u32, 103u32, 117u32],
+    [37u32, 38u32, 39u32, 40u32, 41u32, 42u32, 43u32, 44u32, 45u32, 46u32, 47u32, 48u32, 49u32, 67u32, 118u32],
+    [55u32, 56u32, 57u32, 58u32, 59u32, 60u32, 61u32, 62u32, 63u32, 64u32, 65u32, 66u32, 0u32, 85u32, 121u32],
+    [73u32, 0u32, 74u32, 75u32, 76u32, 77u32, 78u32, 79u32, 80u32, 81u32, 82u32, 83u32, 84u32, 101u32, 122u32],
+    [91u32, 92u32, 93u32, 0u32, 0u32, 0u32, 94u32, 0u32, 0u32, 95u32, 96u32, 98u32, 99u32, 100u32, 102u32],
+]
+
+/// Whether `d` is the part of a supported keyboard that takes colors. Other keyboards
+/// share the USB ids but not the keys, so the keyboard's own name decides.
+pub fn sonix_part(d: HidDevice) -> bool {
+    if d.vendor_id != SONIX_VENDOR || d.interface != 3 || d.usage_page != 0xFF13u32 || d.usage != 1u32 { return false }
+    let name = std.text.ascii_lower_str(d.product.trim())
+    name == "ak820" || name == "ak820max" || name == "ak820 max"
+}
+
+priv fn sonix_report(start: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(SONIX_REPORT, 0u8)
+    for i in 0..start.len() { out[i] = start[i] }
+    out
+}
+
+/// The color reports for a `SONIX_W` x `SONIX_H` picture.
+pub fn sonix_pages(rgb: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for _ in 0u64..SONIX_PAGES { out.push(sonix_report([])) }
+    let w = SONIX_W.to_u64()
+    for y in 0u64..SONIX_H.to_u64() {
+        for x in 0u64..w {
+            let light = SONIX_AK820[y][x]
+            let from = (y * w + x) * 3u64
+            if light == 0u32 || from + 2u64 >= rgb.len() { continue }
+            let page = (light / 16u32).to_u64()
+            let at = 1u64 + (light % 16u32).to_u64() * 4u64
+            out[page][at] = light.to_u8()
+            for c in 0u64..3u64 { out[page][at + 1u64 + c] = rgb[from + c] }
+        }
+    }
+    out
+}
+
+/// Sends one picture; false when the keyboard refuses a report. Takes about 45 ms.
+pub fn sonix_send(h: i64, rgb: Vec<u8>) -> bool needs { Hid, std.sys.Clock } {
+    // "colors follow", with how many reports.
+    if Hid.set_feature(h, sonix_report([0u8, 4u8, 0x20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, SONIX_PAGES.to_u8()])) < 0 { return false }
+    sonix_answer(h)
+    for page in sonix_pages(rgb) {
+        if Hid.set_feature(h, page) < 0 { return false }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    // "show them".
+    if Hid.set_feature(h, sonix_report([])) < 0 { return false }
+    if Hid.set_feature(h, sonix_report([0u8, 4u8, 2u8])) < 0 { return false }
+    sonix_answer(h)
+    true
+}
+
+/// The keyboard wants its answer fetched before it goes on; what it says does not matter.
+priv fn sonix_answer(h: i64) needs { Hid } {
+    let got = sonix_report([])
+    let _ = Hid.get_feature(h, mut got)
+}
