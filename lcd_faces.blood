@@ -1,0 +1,144 @@
+/// What an LCD shows: the faces an `LcdProfile` can name, drawn with the HTML effect
+/// engine (`html_effect.blood`). bloodrgb's own faces are small canvas scripts.
+namespace bloodrgb
+
+/// `LcdProfile.face` values. Everything else shows the lighting, like "lights".
+pub const LCD_FACE_LIGHTS: str = "lights"
+pub const LCD_FACE_CLOCK: str = "clock"
+pub const LCD_FACE_TEMPERATURE: str = "temperature"
+/// Before the path of an HTML file.
+pub const LCD_FACE_HTML: str = "html:"
+
+/// Longest side of a face, in pixels; a larger screen shows it scaled up.
+pub const LCD_FACE_MAX: i32 = 480
+
+const LCD_CLOCK_JS: str = r##"
+var canvas = document.getElementById("lcd");
+var ctx = canvas.getContext("2d");
+function two(n) { return (n < 10 ? "0" : "") + n; }
+function draw() {
+  var now = new Date();
+  var s = Math.min(faceW, faceH * 1.6);
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, faceW, faceH);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold " + Math.round(s * 0.27) + "px Segoe UI";
+  ctx.fillText(two(now.getHours()) + ":" + two(now.getMinutes()), faceW / 2, faceH * 0.46);
+  var bar = s * 0.6;
+  ctx.fillStyle = "#3a3a3a";
+  ctx.fillRect(faceW / 2 - bar / 2, faceH * 0.68, bar, Math.max(2, s * 0.015));
+  ctx.fillStyle = "#e5342b";
+  ctx.fillRect(faceW / 2 - bar / 2, faceH * 0.68, bar * (now.getSeconds() + 1) / 60, Math.max(2, s * 0.015));
+  window.requestAnimationFrame(draw);
+}
+window.requestAnimationFrame(draw);
+"##
+
+const LCD_TEMPERATURE_JS: str = r##"
+var canvas = document.getElementById("lcd");
+var ctx = canvas.getContext("2d");
+function draw() {
+  var s = Math.min(faceW, faceH * 1.6);
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, faceW, faceH);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#9a9a9a";
+  ctx.font = Math.round(s * 0.09) + "px Segoe UI";
+  ctx.fillText("GPU", faceW / 2, faceH * 0.26);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold " + Math.round(s * 0.3) + "px Segoe UI";
+  ctx.fillText(celsius < 0 ? "--" : Math.round(celsius) + "\u00b0", faceW / 2, faceH * 0.5);
+  var bar = s * 0.6, part = Math.max(0, Math.min(1, celsius / 100));
+  ctx.fillStyle = "#3a3a3a";
+  ctx.fillRect(faceW / 2 - bar / 2, faceH * 0.72, bar, Math.max(2, s * 0.03));
+  ctx.fillStyle = celsius >= 80 ? "#e5342b" : celsius >= 60 ? "#f0a030" : "#4aa3df";
+  ctx.fillRect(faceW / 2 - bar / 2, faceH * 0.72, bar * part, Math.max(2, s * 0.03));
+  window.requestAnimationFrame(draw);
+}
+window.requestAnimationFrame(draw);
+"##
+
+/// Name of `face` for people.
+pub fn lcd_face_label(face: str) -> str {
+    if face == LCD_FACE_CLOCK { return "clock" }
+    if face == LCD_FACE_TEMPERATURE { return "GPU temperature" }
+    if face.starts_with(LCD_FACE_HTML) { return ui_script_name(face[LCD_FACE_HTML.len()..].clone()) }
+    "the lighting"
+}
+
+/// Whether `face` has a picture of its own instead of the lighting.
+pub fn lcd_face_drawn(face: str) -> bool {
+    face == LCD_FACE_CLOCK || face == LCD_FACE_TEMPERATURE || face.starts_with(LCD_FACE_HTML)
+}
+
+/// Starts `face` for a `w` x `h` screen: an `HtmlFx` handle, 0 when it shows the
+/// lighting or its file cannot run.
+pub fn lcd_face_open(face: str, w: i32, h: i32) -> i64 needs { std.sys.Fs, HtmlFx } {
+    if face.starts_with(LCD_FACE_HTML) {
+        let text = std.sys.Fs.read_text(face[LCD_FACE_HTML.len()..].clone()) ?? ""
+        return if text.is_empty() { 0i64 } else { html_effect_open(parse_html_effect(text)) }
+    }
+    let script: str = if face == LCD_FACE_CLOCK { LCD_CLOCK_JS } else if face == LCD_FACE_TEMPERATURE { LCD_TEMPERATURE_JS } else { return 0i64 }
+    html_effect_open(HtmlEffect {
+        width: w,
+        height: h,
+        script: script.clone(),
+        props: [
+            HtmlEffectProp { property: "faceW", kind: "number", default: "${w}" },
+            HtmlEffectProp { property: "faceH", kind: "number", default: "${h}" },
+            HtmlEffectProp { property: "celsius", kind: "number", default: "-1" },
+        ],
+    })
+}
+
+/// `size` shrunk to at most `LCD_FACE_MAX` a side, keeping its shape; a square one when
+/// the plugin has not said how large its screen is.
+pub fn lcd_face_size(size: (i32, i32)) -> (i32, i32) {
+    let (w, h) = size
+    if w < 8 || h < 8 { return (320, 320) }
+    let long = std.num.max(w, h)
+    if long <= LCD_FACE_MAX { return (w, h) }
+    (std.num.max(w * LCD_FACE_MAX / long, 8), std.num.max(h * LCD_FACE_MAX / long, 8))
+}
+
+/// `LcdProfile.orientation` names by quarter turns clockwise.
+pub const LCD_TURNS: [str; 4] = ["landscape", "portrait", "landscape-flipped", "portrait-flipped"]
+
+/// Quarter turns clockwise of an orientation name, 0 for an unknown one.
+pub fn lcd_turns(orientation: str) -> u64 {
+    for i in 0..LCD_TURNS.len() { if LCD_TURNS[i] == orientation { return i } }
+    0u64
+}
+
+/// `c` turned clockwise by `turns` quarters.
+pub fn lcd_turned(c: Canvas, turns: u64) -> Canvas {
+    let q = turns % 4u64
+    let w = std.num.max(c.w, 0).to_u64()
+    let h = std.num.max(c.h, 0).to_u64()
+    if q == 0u64 || c.rgb.len() < w * h * 3u64 { return c.clone() }
+    let out: Vec<u8> = Vec.zeroed_u8(w * h * 3u64)
+    let nw = if q == 2u64 { w } else { h }
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let (nx, ny) = if q == 1u64 { (h - 1u64 - y, x) } else if q == 2u64 { (w - 1u64 - x, h - 1u64 - y) } else { (y, w - 1u64 - x) }
+            for k in 0u64..3u64 { out[(ny * nw + nx) * 3u64 + k] = c.rgb[(y * w + x) * 3u64 + k] }
+        }
+    }
+    if q == 2u64 { Canvas { w: c.w, h: c.h, rgb: out } } else { Canvas { w: c.h, h: c.w, rgb: out } }
+}
+
+/// The next picture of the open `face`, as the screen of `size` shows it under `p`.
+pub fn lcd_face_frame(face: i64, p: LcdProfile, size: (i32, i32), celsius: i32) -> Canvas needs { HtmlFx } {
+    if p.face == LCD_FACE_TEMPERATURE { html_effect_set_prop(face, "celsius", "${celsius}") }
+    let q = lcd_turns(p.orientation)
+    let (w, h) = lcd_upright(size, q)
+    lcd_turned(apply_brightness(html_effect_frame(face, w, h), p.brightness), q)
+}
+
+/// The size a face is drawn at before it is turned to fit `size`.
+pub fn lcd_upright(size: (i32, i32), turns: u64) -> (i32, i32) {
+    if turns % 2u64 == 1u64 { (size.1, size.0) } else { size }
+}

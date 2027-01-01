@@ -72,6 +72,17 @@ pub fn remove_lcd_profile(mut s: LcdProfileStore, name: str) -> bool {
     s.profiles.len() < before
 }
 
+/// Makes the profile `step` places after the active one active (wrapping), the first
+/// when none is; false without profiles.
+pub fn step_lcd_profile(mut s: LcdProfileStore, step: i64) -> bool {
+    let n = s.profiles.len().to_i64()
+    if n == 0i64 { return false }
+    let at: i64 = if step > 0i64 { -1i64 } else { 0i64 }
+    for i in 0..s.profiles.len() { if s.profiles[i].name == s.active { at = i.to_i64() } }
+    s.active = s.profiles[(((at + step) % n + n) % n).to_u64()].name.clone()
+    true
+}
+
 /// Marks `name` as the active LCD profile; false when no such profile exists.
 pub fn set_active_lcd_profile(mut s: LcdProfileStore, name: str) -> bool {
     if find_lcd_profile(s, name.clone()) is .None { return false }

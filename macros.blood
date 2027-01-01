@@ -28,6 +28,7 @@ extern service Macro {
     fn pressed_keys_json(mut out: [u8]) -> i32 = "macro_pressed_keys_json"
     fn vk_name(vk: i32, shift: i32, mut out: [u8]) -> i32 = "macro_vk_name"
     fn window_title(mut out: [u8]) -> i32 = "macro_window_title"
+    fn set_state(json: std.ffi.CStr) = "macro_set_state"
     fn send_key(name: std.ffi.CStr) -> i32 = "macro_send_key"
 }
 
@@ -82,6 +83,21 @@ pub fn list_inputs(dir: str) -> Vec<MacroInfo> needs { Macro } {
 /// every `system.action(url)` argument plus the URL each `signalrgb.*` call maps to.
 /// Returns an empty list when the script fails (see `macro_error_text`) or has no onExecute.
 pub fn execute_action(file: str) -> Vec<str> needs { Macro } { execute_action_opts(file, "", false) }
+
+/// What `signalrgb.LastEffectName()`, `EffectShuffle()` and `GetDeviceEnabled()` tell
+/// the scripts from now on. `off` names the devices that are switched off.
+@derive(std.Json)
+pub struct MacroAppState {
+    effect: str = "",
+    shuffle: bool = false,
+    off: Vec<str> = [],
+}
+
+pub fn macro_tell_state(st: MacroAppState) needs { Macro } {
+    provide { std.mem.Arena } {
+        Macro.set_state(std.ffi.CStr.from_str(std.json.encode<MacroAppState>(st)) ?? c"")
+    }
+}
 
 /// `execute_action` with `options`, a flat JSON object that replaces the defaults of the
 /// script's own options ("" = none). `paused` is the pause state the script sees.

@@ -137,7 +137,7 @@ pub struct UiHsv {
 
 /// What the open Windows dialog is choosing.
 @derive(Copy, Eq, Show)
-pub enum UiPick { None, PluginFolder, PlaylistFile, MacroInput, MacroAction, HtmlEffect }
+pub enum UiPick { None, PluginFolder, PlaylistFile, MacroInput, MacroAction, HtmlEffect, LcdFace }
 
 /// What the window's controls send. `ParamField` carries a `ui.FieldChange` for
 /// the text fields (see `ui_text_field_apply`), so the enum owns heap text and is Clone + Storable
@@ -240,6 +240,21 @@ pub enum UiMsg {
     MacroTick
     PlayHtml(str)
     RemoveHtml(str)
+    /// Sets option `i` of the active HTML effect; saved when `commit`.
+    SetHtmlOpt { i: u64, value: str, commit: bool }
+    ResetHtmlOpts
+    /// Saves the canvas layout under the name typed, uses a saved one, or forgets it.
+    SaveLayout
+    UseLayout(str)
+    RemoveLayout(str)
+    ToggleShuffle
+    /// The LCD profile form, then buttons of the saved ones.
+    SetLcdFace(str)
+    SetLcdDevice(str)
+    AddLcdProfile
+    StopLcd
+    LcdTurn(str)
+    LcdDim { name: str, up: bool }
 }
 
 /// Snapshot the window draws plus the selection and render counters.
@@ -294,6 +309,8 @@ pub struct UiState {
     /// GPU enumeration index of the GPU-bus plugin cache (when the selected
     /// SMBUS plugin declares DeviceType()=="gpu").
     pub smbus_gpu: i32 = -1
+    /// Every address found so far, per bus plugin; emptied by a rescan.
+    pub bus_seen: Vec<UiBusSeen> = []
     pub lib_tab: UiLibTab = .All
     pub light_tab: UiLightTab = .Effect
     pub settings_open: bool = false
@@ -358,6 +375,22 @@ pub struct UiState {
     /// The HTML effect being played (0 when none) and the spec it belongs to.
     pub html_run: i64 = 0i64
     pub html_spec: str = ""
+    /// Settings of the active HTML effect as the form edits them, the spec they belong to
+    /// ("" = read them again), and whether the running effect must still hear of them.
+    pub html_opts: Vec<UiMacroOpt> = []
+    pub html_opts_for: str = ""
+    pub html_dirty: bool = false
+    pub layout_name_f: ui.TextField = ui.TextField {}
+    /// Changes with every shuffled start; seeded from the clock.
+    pub shuffle_seed: u64 = 1
+    /// The LCD profile form, and a still of the active profile with what it shows.
+    pub lcd_name_f: ui.TextField = ui.TextField {}
+    pub lcd_face: str = LCD_FACE_CLOCK
+    pub lcd_device: str = ""
+    pub lcd_shot: Canvas = Canvas { w: 0, h: 0, rgb: [] }
+    pub lcd_shot_key: str = ""
+    /// GPU temperature for the LCD, -1 when unknown.
+    pub celsius: i32 = -1
     /// What the active effect looks like now, for the ones made from the screen, sound
     /// or a script; empty for the ones the preview can compute.
     pub picture: Canvas = Canvas { w: 0, h: 0, rgb: [] }
@@ -389,16 +422,21 @@ pub struct UiHtmlEffect {
     pub path: str = ""
     pub title: str = ""
     pub thumb: Canvas = Canvas { w: 0, h: 0, rgb: [] }
+    pub props: Vec<HtmlEffectProp> = []
 }
 
-/// One option of a macro script. `values` holds the choices of a "combobox"; every
-/// other kind but "boolean" is typed.
+/// One option of a macro script or HTML effect. `values` holds the choices of a
+/// "combobox"; every other kind but "boolean" is typed. A number with `max` over `min`
+/// has a range, and `start` is the default.
 pub struct UiMacroOpt {
     pub property: str = ""
     pub label: str = ""
     pub kind: str = ""
     pub values: Vec<str> = []
     pub field: ui.TextField = ui.TextField {}
+    pub start: str = ""
+    pub min: f64 = 0.0
+    pub max: f64 = 0.0
 }
 
 /// Protocols the network light form offers: label and `NetLedDevice.protocol`.
@@ -745,6 +783,7 @@ pub fn ui_refresh(mut s: UiState) needs { Hid, std.sys.Fs, Qjs, Native, std.sys.
     s.smbus_plugin = ""
     s.smbus_note = ""
     s.smbus_gpu = -1
+    s.bus_seen = []
     s.fusion_boards = if s.safe { [] } else { fusion2_find_devices() }
     s.scan_seq += 1u64
     s.rescan = false
@@ -791,6 +830,8 @@ pub fn ui_smbus_line(s: UiState) -> str {
     } else {
         if is_gpu { "GPU: none" } else { "SMBus: none" }
     }
+    let more = ui_bus_found(s, s.plugins[idx].info.name).len()
+    if more > 1u64 { base = "${base} and ${more - 1u64} more" }
     if s.smbus_note.is_empty() { return base }
     "${base} ${s.smbus_note}"
 }
@@ -979,11 +1020,42 @@ pub fn ui_remove_lcd_at(mut s: UiState, name: str, lcd_path: str) -> bool needs 
     true
 }
 
+/// Changes the profile `name` with `edit` and saves it; false when there is none.
+priv fn ui_lcd_edit(mut s: UiState, name: str, lcd_path: str, edit: |mut LcdProfile| -> ()) -> bool needs { std.sys.Fs } {
+    if find_lcd_profile(s.lcd_store, name) is .Some(found) {
+        let p = found
+        edit(mut p)
+        let st = s.lcd_store.clone()
+        upsert_lcd_profile(mut st, p)
+        s.lcd_store = st
+        save_lcd_profiles_at(lcd_path, s.lcd_store.clone())
+        return true
+    }
+    false
+}
+
+/// The active LCD profile when it is for the plugin `name` (a profile without a device
+/// is for every screen).
+pub fn ui_lcd_for(s: UiState, name: str) -> Option<LcdProfile> {
+    if find_lcd_profile(s.lcd_store, s.lcd_store.active) is .Some(p) {
+        if p.device.is_empty() || std.text.eq_ignore_ascii_case(p.device, name) { return .Some(p) }
+    }
+    .None
+}
+
+/// Names of the connected devices whose plugin draws on a screen.
+pub fn ui_lcd_devices(s: UiState) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.plugins {
+        if e.info.has_screen && ui_match_device_index(s.devices, e.info) is .Some(_) && !out.contains(e.info.name) { out.push(e.info.name.clone()) }
+    }
+    out
+}
+
 /// True for the LCD profile messages.
 pub fn ui_lcd_on(msg: UiMsg) -> bool {
     match msg {
-        .ApplyLcdProfile(_) => true,
-        .RemoveLcdProfile(_) => true,
+        .ApplyLcdProfile(_) | .RemoveLcdProfile(_) | .AddLcdProfile | .StopLcd | .LcdTurn(_) | .LcdDim { .. } => true,
         _ => false,
     }
 }
@@ -995,6 +1067,22 @@ pub fn ui_apply_lcd_msg(mut s: UiState, msg: UiMsg, settings_path: str) -> bool 
     match msg {
         .ApplyLcdProfile(name) => ui_apply_lcd_at(mut s, name, lcd_path),
         .RemoveLcdProfile(name) => ui_remove_lcd_at(mut s, name, lcd_path),
+        .StopLcd => {
+            s.lcd_store.active = ""
+            save_lcd_profiles_at(lcd_path, s.lcd_store.clone())
+            true
+        },
+        .AddLcdProfile => {
+            let typed = s.lcd_name_f.value.trim().clone()
+            let name = if typed.is_empty() { lcd_face_label(s.lcd_face) } else { typed }
+            let st = s.lcd_store.clone()
+            upsert_lcd_profile(mut st, LcdProfile { name: name.clone(), face: s.lcd_face.clone(), device: s.lcd_device.clone() })
+            s.lcd_store = st
+            s.lcd_name_f.set("")
+            ui_apply_lcd_at(mut s, name, lcd_path)
+        },
+        .LcdTurn(name) => ui_lcd_edit(mut s, name, lcd_path) { mut p => p.orientation = LCD_TURNS[(lcd_turns(p.orientation) + 1u64) % 4u64].clone() },
+        .LcdDim { name, up } => ui_lcd_edit(mut s, name, lcd_path) { mut p => p.brightness = std.num.clamp(p.brightness + (if up { 10 } else { -10 }), 10, 100) },
         _ => false,
     }
 }
@@ -1093,6 +1181,12 @@ pub fn ui_playlist_apply_current(mut s: UiState, pl: Playlist, settings_path: st
     }
 }
 
+/// Playback of `pl` from its beginning, in a new random order when shuffling.
+priv fn ui_start_playlist(mut s: UiState, pl: Playlist) -> PlaybackState {
+    s.shuffle_seed = (s.shuffle_seed + 1u64) * 48271u64 % 2147483647u64
+    start_playback(pl, s.settings.shuffle, s.shuffle_seed)
+}
+
 /// Advances to the next playlist item and applies it: the first call starts
 /// playback at item 0 (`start_playback`), later calls step with `next_playback`
 /// (wrapping). The current item's effect is written to settings, persisted to
@@ -1100,7 +1194,7 @@ pub fn ui_playlist_apply_current(mut s: UiState, pl: Playlist, settings_path: st
 pub fn ui_playlist_next(mut s: UiState, pl: Playlist, settings_path: str) -> Option<PlayItem> needs { std.sys.Fs } {
     if pl.items.len() == 0u64 { return .None }
     if !s.play_started {
-        s.play_st = start_playback(pl, false, 0u64)
+        s.play_st = ui_start_playlist(mut s, pl)
         s.play_started = true
     } else {
         let mut_ps = s.play_st
@@ -1116,7 +1210,7 @@ pub fn ui_playlist_next(mut s: UiState, pl: Playlist, settings_path: str) -> Opt
 pub fn ui_playlist_prev(mut s: UiState, pl: Playlist, settings_path: str) -> Option<PlayItem> needs { std.sys.Fs } {
     if pl.items.len() == 0u64 { return .None }
     if !s.play_started {
-        s.play_st = start_playback(pl, false, 0u64)
+        s.play_st = ui_start_playlist(mut s, pl)
         s.play_started = true
     } else {
         let mut_ps = s.play_st
@@ -1129,7 +1223,7 @@ pub fn ui_playlist_prev(mut s: UiState, pl: Playlist, settings_path: str) -> Opt
 /// Restarts `pl` at item 0 and applies it, persisting settings.
 pub fn ui_playlist_restart(mut s: UiState, pl: Playlist, settings_path: str) -> Option<PlayItem> needs { std.sys.Fs } {
     if pl.items.len() == 0u64 { return .None }
-    s.play_st = start_playback(pl, false, 0u64)
+    s.play_st = ui_start_playlist(mut s, pl)
     s.play_started = true
     ui_playlist_apply_current(mut s, pl, settings_path)
 }
@@ -1144,7 +1238,7 @@ pub fn ui_playlist_tick(mut s: UiState, pl: Playlist, settings_path: str, elapse
         return false
     }
     if !s.play_started {
-        s.play_st = start_playback(pl, false, 0u64)
+        s.play_st = ui_start_playlist(mut s, pl)
         s.play_started = true
         let _ = ui_playlist_apply_current(mut s, pl, settings_path)
     }
@@ -1484,7 +1578,41 @@ pub fn ui_apply_list_edit(mut s: UiState, msg: UiMsg, path: str) -> bool needs {
             } else if i < s.macro_input_opts.len() { s.macro_input_opts[i].field.set(value) }
             return true
         },
+        .ToggleShuffle => ui_set_shuffle(mut s, !s.settings.shuffle),
+        .SetHtmlOpt { i, value, commit } => {
+            if i >= s.html_opts.len() { return true }
+            s.html_opts[i].field.set(value)
+            s.html_dirty = true
+            if !commit { return true }
+            ui_html_keep(mut s)
+        },
+        .ResetHtmlOpts => {
+            for o in mut s.html_opts { o.field.set(o.start.clone()) }
+            s.html_dirty = true
+            ui_html_keep(mut s)
+        },
+        .SaveLayout => {
+            let name = s.layout_name_f.value.trim().clone()
+            if name.is_empty() { return true }
+            let kept: Vec<NamedLayout> = []
+            for l in s.settings.layouts { if l.name != name { kept.push(l.clone()) } }
+            kept.push(NamedLayout { name: name.clone(), layout: s.settings.layout.clone() })
+            s.settings.layouts = kept
+            ui_name_layout(mut s, name)
+            s.layout_name_f.set("")
+        },
+        .UseLayout(name) => { let _ = ui_use_layout(mut s, name) },
+        .RemoveLayout(name) => {
+            let kept: Vec<NamedLayout> = []
+            for l in s.settings.layouts { if l.name != name { kept.push(l.clone()) } }
+            s.settings.layouts = kept
+            if s.settings.layout_name == name { s.settings.layout_name = "" }
+            if s.settings.layout_before == name { s.settings.layout_before = "" }
+        },
         .RemoveHtml(gone) => {
+            let params: Vec<ParamOverride> = []
+            for p in s.settings.html_params { if p.plugin != gone { params.push(p.clone()) } }
+            s.settings.html_params = params
             let files: Vec<str> = []
             for h in s.settings.html_effects { if h != gone { files.push(h.clone()) } }
             s.settings.html_effects = files
@@ -1649,7 +1777,9 @@ pub fn ui_picked(mut s: UiState, path: str, settings_path: str) needs { std.sys.
                 s.html.push(ui_html_load(path))
             }
             ui_set_effect_spec(mut s, "html:${path}")
+            ui_html_sync(mut s)
         },
+        .LcdFace => { s.lcd_face = "${LCD_FACE_HTML}${path}"; return },
     }
     ui_persist_settings_at(mut s, settings_path)
 }
@@ -1759,12 +1889,142 @@ pub fn ui_html_load(path: str) -> UiHtmlEffect needs { std.sys.Fs, HtmlFx } {
     if text.is_empty() { return out }
     let e = parse_html_effect(text)
     if !e.title.trim().is_empty() { out.title = e.title.trim().clone() }
+    out.props = e.props.clone()
     let h = html_effect_open(e)
     if h == 0i64 { return out }
     // Many effects start from black, so let it run for a moment.
     for _ in 0..30 { out.thumb = html_effect_frame(h, 16, 8) }
     HtmlFx.free(h)
     out
+}
+
+priv fn ui_set_shuffle(mut s: UiState, on: bool) {
+    if s.settings.shuffle == on { return }
+    s.settings.shuffle = on
+    // The order changed, so playback starts over.
+    s.play_started = false
+    s.play_st = PlaybackState {}
+}
+
+/// Puts the saved layout `name` on the canvas; false when there is none.
+pub fn ui_use_layout(mut s: UiState, name: str) -> bool {
+    for l in s.settings.layouts {
+        if std.text.eq_ignore_ascii_case(l.name, name) {
+            let found = l.clone()
+            s.settings.layout = found.layout.clone()
+            s.layout_sel = 0u64
+            ui_name_layout(mut s, found.name)
+            return true
+        }
+    }
+    false
+}
+
+priv fn ui_name_layout(mut s: UiState, name: str) {
+    if s.settings.layout_name == name { return }
+    s.settings.layout_before = s.settings.layout_name.clone()
+    s.settings.layout_name = name.clone()
+}
+
+/// The page a macro means by `name`, `.None` for one bloodrgb does not have.
+pub fn ui_page_named(name: str) -> Option<UiPage> {
+    let n = std.text.ascii_lower_str(name.trim())
+    if n == "library" || n == "home" || n == "effects" { return .Some(.Library) }
+    if n == "lighting" || n == "layout" || n == "layouts" || n == "canvas" { return .Some(.Lighting) }
+    if n == "devices" { return .Some(.Devices) }
+    if n == "macros" { return .Some(.Macros) }
+    if n == "monitoring" || n == "sensors" { return .Some(.Monitoring) }
+    if n == "lcd" || n == "lcds" { return .Some(.Lcd) }
+    .None
+}
+
+/// Starts the playlist a macro means by `name`: the one in use, or NAME.json next to the
+/// settings or in their playlists folder. False when there is none.
+pub fn ui_play_named(mut s: UiState, name: str, settings_path: str) -> bool needs { std.sys.Fs } {
+    let want = name.trim().clone()
+    let now = s.settings.playlist.clone()
+    if s.playlist.items.len() > 0u64 && (std.text.eq_ignore_ascii_case(s.playlist.name, want) || std.text.eq_ignore_ascii_case(ui_script_name(now), want)) {
+        let list = s.playlist.clone()
+        ui_use_playlist(mut s, now, list)
+        return true
+    }
+    // Only a name: a macro script must not open files elsewhere.
+    if want.is_empty() || want.contains("/") || want.contains("\\") || want.contains(":") || want.contains("..") { return false }
+    for file in [ui_beside(settings_path, "playlists/${want}.json"), ui_beside(settings_path, "${want}.json"), ui_beside(settings_path, "playlist.json")] {
+        let list = ui_playlist_load(file)
+        if list.items.is_empty() { continue }
+        if !std.text.eq_ignore_ascii_case(ui_script_name(file), want) && !std.text.eq_ignore_ascii_case(list.name, want) { continue }
+        ui_use_playlist(mut s, file, list)
+        return true
+    }
+    false
+}
+
+/// The settings an HTML effect declares, with what was saved for it.
+pub fn ui_html_options(props: Vec<HtmlEffectProp>, saved: Vec<ParamOverride>) -> Vec<UiMacroOpt> {
+    let out: Vec<UiMacroOpt> = []
+    for p in props {
+        let again = false
+        for o in out { if o.property == p.property { again = true } }
+        if again || p.property.is_empty() { continue }
+        if out.len() == UI_MACRO_OPTS_MAX { break }
+        let o = UiMacroOpt {
+            property: p.property.clone(),
+            label: if p.label.is_empty() { p.property.clone() } else { p.label.clone() },
+            kind: std.text.ascii_lower_str(p.kind),
+            start: p.default.trim().clone(),
+            min: std.num.parse_f64(p.min.trim()) ?? 0.0,
+            max: std.num.parse_f64(p.max.trim()) ?? 0.0,
+        }
+        if o.kind == "combobox" { for v in p.values.split(",") { if !v.trim().is_empty() { o.values.push(v.trim().clone()) } } }
+        if o.kind == "boolean" { o.start = if o.start == "1" || std.text.eq_ignore_ascii_case(o.start, "true") { "true" } else { "false" } }
+        o.field.set(o.start.clone())
+        for v in saved { if v.property == p.property { o.field.set(v.value.clone()) } }
+        out.push(o)
+    }
+    out
+}
+
+/// What the effect's script gets for `o`: JSON, "" while the text is not usable.
+pub fn ui_html_literal(o: UiMacroOpt) -> str {
+    let text = o.field.value.trim()
+    if o.kind == "boolean" { return if text == "true" { "true" } else { "false" } }
+    if o.kind == "number" {
+        let read: Option<f64> = try std.num.parse_f64(text)
+        if read is .Some(n) && std.f64.is_finite(n) {
+            return std.json.encode<f64>(if o.max > o.min { std.f64.clamp(n, o.min, o.max) } else { n })
+        }
+        return ""
+    }
+    if o.kind == "color" && text.starts_with("#") && parse_hex_color(text) is .None { return "" }
+    std.json.encode<str>(text.clone())
+}
+
+/// Reads the options of the active effect again when it is another one.
+pub fn ui_html_sync(mut s: UiState) {
+    let spec = ui_effect_spec(s)
+    if s.html_opts_for == spec { return }
+    s.html_opts_for = spec.clone()
+    s.html_opts = []
+    s.html_dirty = true
+    let path = ui_html_path(spec)
+    if path.is_empty() { return }
+    let saved: Vec<ParamOverride> = []
+    for p in s.settings.html_params { if p.plugin == path { saved.push(p.clone()) } }
+    for h in s.html { if h.path == path { s.html_opts = ui_html_options(h.props, saved) } }
+}
+
+/// Puts the options that differ from the effect's defaults into the settings.
+priv fn ui_html_keep(mut s: UiState) {
+    let path = ui_html_path(s.html_opts_for)
+    if path.is_empty() { return }
+    let kept: Vec<ParamOverride> = []
+    for p in s.settings.html_params { if p.plugin != path { kept.push(p.clone()) } }
+    for o in s.html_opts {
+        let value = o.field.value.trim()
+        if value != o.start && !ui_html_literal(o).is_empty() { kept.push(ParamOverride { plugin: path.clone(), property: o.property.clone(), value: value.clone() }) }
+    }
+    s.settings.html_params = kept
 }
 
 /// Applies what the macro bindings just did: `routes` in order plus the effect and
@@ -1782,11 +2042,44 @@ pub fn ui_apply_routes(mut s: UiState, routes: Vec<ActionRoute>, after: ActionSt
             .SetDeviceEnabled { name, on } => ui_set_light(mut s, ui_plugin_light_id(name), on),
             .ApplyLcdProfile { name } => { let _ = ui_apply_lcd_at(mut s, name, ui_beside(path, "lcd_profiles.json")) },
             .PauseCanvas { paused } => { toggle = paused == s.running },
-            _ => {},
+            .ApplyEffectPreset { effect, preset } => {
+                let spec = ui_find_preset_effect(s.presets, preset) ?? ui_named_effect(s, effect)
+                ui_set_effect_spec(mut s, spec)
+                effects = true
+            },
+            .SetEffectShuffle { on } => ui_set_shuffle(mut s, on),
+            .ApplyLayout { name } => { let _ = ui_use_layout(mut s, name) },
+            .PreviousLayout => {
+                let before = s.settings.layout_before.clone()
+                let _ = ui_use_layout(mut s, before)
+            },
+            .NextLcdProfile | .PreviousLcdProfile => {
+                let store = s.lcd_store.clone()
+                if step_lcd_profile(mut store, if r is .NextLcdProfile { 1i64 } else { -1i64 }) {
+                    let name = store.active.clone()
+                    let _ = ui_apply_lcd_at(mut s, name, ui_beside(path, "lcd_profiles.json"))
+                }
+            },
+            .View { page } => {
+                if ui_page_named(page) is .Some(p) {
+                    s.page = p
+                    s.settings_open = false
+                    s.raise = true
+                } else if std.text.eq_ignore_ascii_case(page, "settings") {
+                    s.settings_open = true
+                    s.raise = true
+                }
+            },
+            .PlayPlaylist { name } => { if ui_play_named(mut s, name, path) { toggle = !s.running } },
+            .StopPlaylist => ui_use_playlist(mut s, "", Playlist {}),
+            // Both are in `after`.
+            .SetBrightness { .. } | .AdjustBrightness { .. } => {},
+            .Other { .. } => {},
         }
     }
     if !effects && after.effect != ui_effect_spec(s) { ui_set_effect_spec(mut s, after.effect) }
     s.brightness = clamp_brightness(after.brightness)
+    ui_html_sync(mut s)
     ui_persist_settings_at(mut s, path)
     toggle
 }
@@ -1797,6 +2090,19 @@ pub fn ui_apply_routes(mut s: UiState, routes: Vec<ActionRoute>, after: ActionSt
 /// `ui_apply`) and persists effect/brightness/param changes to `path`. Returns
 /// whether a frame should be rendered.
 pub fn ui_dispatch(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>, path: str) -> bool needs { std.sys.Fs } {
+    let typed = false
+    if msg is .ParamField { which, .. } { typed = which >= UI_FIELD_HTML_OPT }
+    let render = ui_dispatch_one(mut s, move msg, mut cmds, path)
+    if typed {
+        s.html_dirty = true
+        ui_html_keep(mut s)
+        ui_persist_settings_at(mut s, path)
+    }
+    ui_html_sync(mut s)
+    render
+}
+
+priv fn ui_dispatch_one(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>, path: str) -> bool needs { std.sys.Fs } {
     if msg is .Tick {
         let pl_tick = s.playlist.clone()
         let _ = ui_playlist_tick(mut s, pl_tick, path, s.frame_ms)
@@ -1811,7 +2117,8 @@ pub fn ui_dispatch(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>, pa
     }
     if ui_lcd_on(msg) {
         let _ = ui_apply_lcd_msg(mut s, msg, path)
-        return true
+        // Paused lights are opened only to show another profile.
+        return s.running || msg is .ApplyLcdProfile(_)
     }
     if ui_apply_preset_edit_on(msg) { return !ui_apply_preset_edit(mut s, msg, path) }
     if ui_macro_edit_on(msg) { return !ui_apply_macro_edit(mut s, msg, path) }
@@ -1962,7 +2269,10 @@ pub fn ui_apply(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> bo
         .ToggleNetRgbw => { s.net_rgbw = !s.net_rgbw; false },
         .Pick(_) | .RemoveFolder(_) | .SetLight { .. } | .AddNetLed | .RemoveNetLed(_) | .SaveFusionLeds
         | .PlaylistAdd | .PlaylistRemove(_) | .PlaylistSeconds { .. } | .PlaylistClose | .AddMacro | .MacroTick
-        | .RemoveHtml(_) | .SetMacroOpt { .. } | .UseHardware | .ReportLights => false,
+        | .RemoveHtml(_) | .SetMacroOpt { .. } | .UseHardware | .ReportLights | .SetHtmlOpt { .. } | .ResetHtmlOpts
+        | .SaveLayout | .UseLayout(_) | .RemoveLayout(_) | .ToggleShuffle | .AddLcdProfile | .StopLcd | .LcdTurn(_) | .LcdDim { .. } => false,
+        .SetLcdFace(face) => { s.lcd_face = face.clone(); false },
+        .SetLcdDevice(name) => { s.lcd_device = name.clone(); false },
         .PlaylistNext | .PlaylistPrev | .PlaylistRestart | .ApplyLcdProfile(_) | .RemoveLcdProfile(_)
         | .SavePreset | .RemovePreset(_) | .ToggleMacro(_) | .RemoveMacro(_) | .RefreshSensors => false,
     }
@@ -1982,6 +2292,10 @@ pub const UI_FIELD_FUSION: u64 = 9u64
 /// First of the macro option fields: the trigger's, then the action's.
 pub const UI_FIELD_INPUT_OPT: u64 = 100u64
 pub const UI_FIELD_ACTION_OPT: u64 = 200u64
+/// First of the active HTML effect's options.
+pub const UI_FIELD_HTML_OPT: u64 = 300u64
+pub const UI_FIELD_LAYOUT_NAME: u64 = 10u64
+pub const UI_FIELD_LCD_NAME: u64 = 11u64
 
 /// Applies an edit to the text field `which` names.
 priv fn ui_text_field_apply(mut s: UiState, which: u64, change: ui.FieldChange) {
@@ -2003,6 +2317,13 @@ priv fn ui_text_field_apply(mut s: UiState, which: u64, change: ui.FieldChange) 
         let _ = s.net_leds_f.apply_change(change)
     } else if which == UI_FIELD_NET_UNIVERSE {
         let _ = s.net_universe_f.apply_change(change)
+    } else if which == UI_FIELD_LAYOUT_NAME {
+        let _ = s.layout_name_f.apply_change(change)
+    } else if which == UI_FIELD_LCD_NAME {
+        let _ = s.lcd_name_f.apply_change(change)
+    } else if which >= UI_FIELD_HTML_OPT {
+        let i = which - UI_FIELD_HTML_OPT
+        if i < s.html_opts.len() { let _ = s.html_opts[i].field.apply_change(change) }
     } else if which >= UI_FIELD_ACTION_OPT {
         let i = which - UI_FIELD_ACTION_OPT
         if i < s.macro_action_opts.len() { let _ = s.macro_action_opts[i].field.apply_change(change) }
@@ -2014,57 +2335,77 @@ priv fn ui_text_field_apply(mut s: UiState, which: u64, change: ui.FieldChange) 
     }
 }
 
-/// Where a bus (SMBus/GPU) plugin renders: its scanned address, or 0 without one.
-struct UiBusTarget {
-    gpu: i32
-    addr: i32
-    is_gpu: bool
-    real: bool
+/// Where a bus (SMBus/GPU) plugin renders: one address it found, or 0 without any.
+pub struct UiBusTarget {
+    pub gpu: i32 = 0
+    pub addr: i32 = 0
+    pub is_gpu: bool = false
+    pub real: bool = false
 }
 
-/// Finds the selected bus plugin's address (rescanning when the selection changed or
-/// Refresh cleared the cache) and records the status line and note for it.
-priv fn ui_bus_target(mut s: UiState, path: str, info: PluginInfo) -> UiBusTarget
+/// What one bus plugin found the last time it looked.
+pub struct UiBusSeen {
+    pub plugin: str = ""
+    pub at: Vec<UiBusTarget> = []
+}
+
+/// Name of a bus address for people, like "0x58" or "card 1, 0x49".
+pub fn ui_bus_label(t: UiBusTarget) -> str {
+    if t.is_gpu { "card ${t.gpu + 1}, ${smbus_addr_hex(t.addr)}" } else { smbus_addr_hex(t.addr) }
+}
+
+/// Light id of one address of the bus plugin `name`.
+pub fn ui_bus_light_id(name: str, t: UiBusTarget) -> str {
+    "${ui_plugin_light_id(name)}@${if t.is_gpu { "${t.gpu}:" } else { "" }}${smbus_addr_hex(t.addr)}"
+}
+
+/// The addresses plugin `name` found, empty before it looked.
+pub fn ui_bus_found(s: UiState, name: str) -> Vec<UiBusTarget> {
+    for b in s.bus_seen { if b.plugin == name { return b.at.clone() } }
+    []
+}
+
+/// Finds the addresses of a bus plugin (looking again only after a rescan) and keeps
+/// those switched on; one at address 0 that is not `real` when it found none. Records
+/// the status line and note.
+priv fn ui_bus_targets(mut s: UiState, path: str, info: PluginInfo) -> Vec<UiBusTarget>
     needs { std.sys.Fs, Qjs, Bus, NvBus } {
     let is_gpu = is_gpu_plugin(info.clone())
-    if !s.smbus_scanned || s.smbus_plugin != info.name {
-        if is_gpu {
-            let bindings = if nvbus_available() { plugin_scan_gpu_bindings(path.clone()) } else { [] }
-            if bindings.len() > 0 {
-                s.smbus_addr = bindings[0].address
-                s.smbus_gpu = bindings[0].gpu
-            } else {
-                s.smbus_addr = -1
-                s.smbus_gpu = -1
-            }
-        } else {
-            let addrs = plugin_scan_addresses(path.clone())
-            s.smbus_addr = if addrs.len() > 0 { addrs[0] } else { -1 }
-            s.smbus_gpu = -1
-        }
-        s.smbus_plugin = info.name.clone()
-        s.smbus_scanned = true
-    }
     let avail = if is_gpu { nvbus_available() } else { bus_available() }
-    let have_addr = s.smbus_addr >= 0 && (!is_gpu || s.smbus_gpu >= 0)
-    let real = avail && have_addr
-    let gpu: i32 = if have_addr && is_gpu { s.smbus_gpu } else { 0 }
-    let addr: i32 = if have_addr { s.smbus_addr } else { 0 }
+    let known = false
+    for b in s.bus_seen { if b.plugin == info.name { known = true } }
+    if !known {
+        let at: Vec<UiBusTarget> = []
+        if is_gpu && avail {
+            for b in plugin_scan_gpu_bindings(path.clone()) { at.push(UiBusTarget { gpu: b.gpu, addr: b.address, is_gpu, real: true }) }
+        } else if !is_gpu {
+            for addr in plugin_scan_addresses(path.clone()) { at.push(UiBusTarget { addr, real: true }) }
+        }
+        s.bus_seen.push(UiBusSeen { plugin: info.name.clone(), at })
+    }
+    let found = ui_bus_found(s, info.name)
+    s.smbus_plugin = info.name.clone()
+    s.smbus_scanned = true
+    s.smbus_addr = if found.len() > 0u64 { found[0].addr } else { -1 }
+    s.smbus_gpu = if found.len() > 0u64 && is_gpu { found[0].gpu } else { -1 }
     let bus: str = if is_gpu { "gpu" } else { "smbus" }
     let driver: str = if is_gpu { "NVAPI" } else { "PawnIO" }
-    if real {
-        s.status = if is_gpu {
-            "gpu frame rendered (device gpu=${gpu} ${smbus_addr_hex(addr)})"
-        } else { "smbus frame rendered (device ${smbus_addr_hex(addr)})" }
-        s.smbus_note = ""
-    } else if !avail {
-        s.status = "${bus} frame rendered (simulated) ${driver} unavailable"
-        s.smbus_note = "simulated (${driver} unavailable)"
-    } else {
-        s.status = "${bus} frame rendered (simulated)"
-        s.smbus_note = "simulated (no address)"
+    if found.is_empty() {
+        s.status = if avail { "${bus} frame rendered (simulated)" } else { "${bus} frame rendered (simulated) ${driver} unavailable" }
+        s.smbus_note = if avail { "simulated (no address)" } else { "simulated (${driver} unavailable)" }
+        return [UiBusTarget { is_gpu }]
     }
-    UiBusTarget { gpu, addr, is_gpu, real }
+    s.smbus_note = ""
+    let on: Vec<UiBusTarget> = []
+    let names = ""
+    for t in found {
+        if !(ui_light_choice(s, ui_bus_light_id(info.name, t)) ?? true) { continue }
+        on.push(t.clone())
+        let one: str = if is_gpu { "gpu=${t.gpu} ${smbus_addr_hex(t.addr)}" } else { smbus_addr_hex(t.addr) }
+        names = if names.is_empty() { one } else { "${names}, ${one}" }
+    }
+    s.status = if on.is_empty() { "every address of ${info.name} is switched off" } else { "${bus} frame rendered (device ${names})" }
+    on
 }
 
 /// The HID device a plugin renders to; `sim` with an empty path when none matches.
@@ -2144,9 +2485,8 @@ pub struct UiLive {
     pub info: PluginInfo
     /// JS host handle, 0 for a native plugin.
     pub js: i64 = 0i64
-    /// Native host handle and its opened device.
+    /// Native host handle, 0 for a JS plugin.
     pub native: i64 = 0i64
-    pub dev: u64 = 0u64
     /// The plugin's canvas size.
     pub w: i32 = 16
     pub h: i32 = 8
@@ -2156,6 +2496,55 @@ pub struct UiLive {
     pub has_shutdown: bool = true
     /// Writes the JS host had reported at the last frame.
     pub writes: u64 = 0u64
+    /// The face on its LCD (0 when the lighting is) and what it was opened for.
+    pub lcd: i64 = 0i64
+    pub lcd_key: str = ""
+}
+
+/// Shows the active LCD profile on the screen of open plugin `i`, if it has one.
+priv fn ui_live_lcd(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, HtmlFx } {
+    if !s.live[i].info.has_screen { return }
+    let h = s.live[i].js
+    let p = ui_lcd_for(s, s.live[i].info.name) ?? LcdProfile {}
+    let size = lcd_face_size(qjs_screen_size(h))
+    let key = if lcd_face_drawn(p.face) { "${p.name}|${p.face}|${p.orientation}|${p.brightness}|${size.0}x${size.1}" } else { "" }
+    if s.live[i].lcd_key != key {
+        if s.live[i].lcd != 0i64 { HtmlFx.free(s.live[i].lcd) }
+        let (w, hh) = lcd_upright(size, lcd_turns(p.orientation))
+        s.live[i].lcd = if key.is_empty() { 0i64 } else { lcd_face_open(p.face, w, hh) }
+        s.live[i].lcd_key = key.clone()
+        if s.live[i].lcd == 0i64 { qjs_set_screen(h, Canvas { w: 0, h: 0, rgb: [] }) }
+    } else if s.tick % (if p.face.starts_with(LCD_FACE_HTML) { 2u32 } else { 15u32 }) != 0u32 { return }
+    if s.live[i].lcd == 0i64 { return }
+    let shown = lcd_face_frame(s.live[i].lcd, p, size, s.celsius)
+    if !shown.rgb.is_empty() { qjs_set_screen(h, shown) }
+}
+
+/// Keeps `s.lcd_shot`, the LCD page's still of the active profile, up to date.
+pub fn ui_lcd_preview(mut s: UiState) needs { std.sys.Fs, HtmlFx } {
+    let p = find_lcd_profile(s.lcd_store, s.lcd_store.active) ?? LcdProfile {}
+    let key = "${p.face}|${p.brightness}|${s.celsius}|${if p.face == LCD_FACE_CLOCK { s.tick / 300u32 } else { 0u32 }}"
+    if s.lcd_shot_key == key { return }
+    s.lcd_shot_key = key
+    s.lcd_shot = Canvas { w: 0, h: 0, rgb: [] }
+    let h = lcd_face_open(p.face, 320, 320)
+    if h == 0i64 { return }
+    // HTML pages often start from black, so let them run for a moment.
+    let warm: u32 = if p.face.starts_with(LCD_FACE_HTML) { 29u32 } else { 1u32 }
+    for _ in 0u32..warm { let _ = html_effect_frame(h, 8, 8) }
+    let upright = p.clone()
+    upright.orientation = LCD_TURNS[0].clone()
+    s.lcd_shot = lcd_face_frame(h, upright, (320, 320), s.celsius)
+    HtmlFx.free(h)
+}
+
+/// Reads the GPU temperature when an LCD profile shows it.
+priv fn ui_lcd_sense(mut s: UiState) needs { Providers } {
+    if s.safe { return }
+    if find_lcd_profile(s.lcd_store, s.lcd_store.active) is .Some(p) && p.face == LCD_FACE_TEMPERATURE {
+        let t = temperatures()
+        s.celsius = if t.len() > 0u64 { t[0].celsius } else { -1 }
+    }
 }
 
 /// Everything that can change which plugins should be open, cheap enough to compare
@@ -2175,6 +2564,8 @@ priv fn ui_live_targets_key(s: UiState, targets: Vec<u64>) -> str {
         let e = s.plugins[i]
         key = "${key}|${e.path}"
         for p in params_for(s.settings, e.info.name) { key = "${key}|${p.property}=${p.value}" }
+        let at = "${ui_plugin_light_id(e.info.name)}@"
+        for l in s.settings.lights { if l.id.starts_with(at) { key = "${key}|${l.id}=${l.on}" } }
     }
     key
 }
@@ -2188,20 +2579,19 @@ pub fn ui_live_close(mut s: UiState) needs { Qjs, Native, HtmlFx } {
     s.html_spec = ""
 }
 
-priv fn ui_live_close_plugins(mut s: UiState) needs { Qjs, Native } {
+priv fn ui_live_close_plugins(mut s: UiState) needs { Qjs, Native, HtmlFx } {
     // All at once, so slow devices go dark together.
     for l in s.live {
         if l.js != 0i64 && l.has_shutdown {
             Qjs.wait(l.js)
             let _ = qjs_start(l.js, "Shutdown")
         }
+        if l.native != 0i64 { let _ = Native.play_shutdown(l.native) }
     }
     for l in s.live {
+        if l.lcd != 0i64 { HtmlFx.free(l.lcd) }
         if l.js != 0i64 { Qjs.free_host(l.js) }
-        if l.native != 0i64 {
-            let _ = Native.shutdown(l.native, l.dev)
-            Native.free(l.native)
-        }
+        if l.native != 0i64 { Native.free(l.native) }
     }
     s.live = []
     s.live_key = ""
@@ -2213,11 +2603,14 @@ priv fn ui_live_close_plugins(mut s: UiState) needs { Qjs, Native } {
 priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bus, NvBus } {
     let path = s.plugins[i].path.clone()
     let info = s.plugins[i].info.clone()
-    let bus = is_smbus_plugin(info)
+    if is_smbus_plugin(info) {
+        for t in ui_bus_targets(mut s, path, info) { ui_live_open_bus(mut s, path, info, t) }
+        return
+    }
     let opened = false
     let src: Vec<u8> = if s.plugins[i].native { [] } else { read_exact_bytes(path) }
     for t in ui_hid_targets(s, info) {
-        let live = UiLive { info: info.clone(), has_render: bus || info.has_render, has_shutdown: bus || info.has_shutdown }
+        let live = UiLive { info: info.clone(), has_render: info.has_render, has_shutdown: info.has_shutdown }
         if info.size.len() >= 2 {
             live.w = info.size[0]
             live.h = info.size[1]
@@ -2227,7 +2620,7 @@ priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bu
                 live.native = Native.load(std.ffi.CStr.from_str(path) ?? c"")
             }
             if live.native == 0i64 { continue }
-            live.dev = Native.open(live.native, t.path)
+            let _ = Native.play_open(live.native, t.path)
             live.placed = !t.sim
             s.status = if t.sim { "native frame rendered (simulated)" } else { "native frame rendered (device)" }
             s.live.push(live)
@@ -2237,25 +2630,7 @@ priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bu
         let h: i64 = if src.len() > 0u64 { Qjs.new_host() } else { 0i64 }
         if h == 0i64 { continue }
         let ok = qjs_load_module_bytes(h, path, src.view_of()) == 0
-        if ok && bus {
-            let b = ui_bus_target(mut s, path, info)
-            let _ = qjs_defaults(h)
-            if b.is_gpu && b.real { ok = qjs_bus_set_gpu(h, b.gpu, -1) == 0 }
-            // Its device is missing but the bus is there: running it anyway would write to
-            // address 0 of the real bus.
-            if !b.real && (b.is_gpu || bus_available()) {
-                Qjs.free_host(h)
-                s.status = "${info.name} was not found on this computer"
-                return
-            }
-            let _ = qjs_bus_bind(h, b.addr)
-            let _ = qjs_bind(h, "", 0, 0)
-            let size: Vec<i32> = try { std.json.decode<Vec<i32>>(qjs_call_json(h, "Size"))? } catch { _ => [] }
-            if size.len() >= 2 && size[0] > 0 && size[1] > 0 {
-                live.w = size[0]
-                live.h = size[1]
-            }
-        } else if ok {
+        if ok {
             if !t.sim { ok = qjs_validate(h, t.iface, t.usage, t.usage_page) > 0 }
             if ok {
                 let _ = qjs_defaults(h)
@@ -2269,13 +2644,46 @@ priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bu
             Qjs.free_host(h)
             continue
         }
-        if bus || info.has_initialize { let _ = qjs_start(h, "Initialize") }
+        if info.has_initialize { let _ = qjs_start(h, "Initialize") }
         live.js = h
         s.live.push(live)
         opened = true
-        if bus { break }
     }
     if !opened { s.status = "could not open ${info.name}" }
+}
+
+/// Opens the bus plugin at `path` for the address `b`.
+priv fn ui_live_open_bus(mut s: UiState, path: str, info: PluginInfo, b: UiBusTarget) needs { std.sys.Fs, Qjs, Bus, NvBus } {
+    // Its device is missing but the bus is there: running it anyway would write to
+    // address 0 of the real bus.
+    if !b.real && (b.is_gpu || bus_available()) {
+        s.status = "${info.name} was not found on this computer"
+        return
+    }
+    let src = read_exact_bytes(path)
+    let h: i64 = if src.len() > 0u64 { Qjs.new_host() } else { 0i64 }
+    let ok = h != 0i64 && qjs_load_module_bytes(h, path, src.view_of()) == 0
+    if ok {
+        let _ = qjs_defaults(h)
+        for p in params_for(s.settings, info.name) { qjs_set_param_json(h, p.property, p.value) }
+        if b.is_gpu { ok = qjs_bus_set_gpu(h, b.gpu, -1) == 0 }
+    }
+    if !ok {
+        if h != 0i64 { Qjs.free_host(h) }
+        s.status = "could not open ${info.name}"
+        return
+    }
+    let _ = qjs_bus_bind(h, b.addr)
+    let _ = qjs_bind(h, "", 0, 0)
+    let live = UiLive { info: info.clone(), js: h }
+    let size: Vec<i32> = try { std.json.decode<Vec<i32>>(qjs_call_json(h, "Size"))? } catch { _ => [] }
+    if size.len() < 2 { size = info.size.clone() }
+    if size.len() >= 2 && size[0] > 0 && size[1] > 0 {
+        live.w = size[0]
+        live.h = size[1]
+    }
+    let _ = qjs_start(h, "Initialize")
+    s.live.push(live)
 }
 
 /// The picture behind an effect that is not computed: the screen, the sound, or an
@@ -2283,7 +2691,8 @@ priv fn ui_live_open(mut s: UiState, i: u64) needs { std.sys.Fs, Qjs, Native, Bu
 priv fn ui_live_picture(mut s: UiState, spec: str, eff: Effect) -> Canvas needs { std.sys.Fs, Capture, HtmlFx } {
     let w = s.settings.layout.global_w
     let h = s.settings.layout.global_h
-    if s.html_spec != spec {
+    let opened = s.html_spec != spec
+    if opened {
         if s.html_run != 0i64 { HtmlFx.free(s.html_run) }
         s.html_run = 0i64
         s.html_spec = spec.clone()
@@ -2291,6 +2700,16 @@ priv fn ui_live_picture(mut s: UiState, spec: str, eff: Effect) -> Canvas needs 
         if !file.is_empty() {
             let text = std.sys.Fs.read_text(file) ?? ""
             if !text.is_empty() { s.html_run = html_effect_open(parse_html_effect(text)) }
+        }
+    }
+    if opened || s.html_dirty {
+        ui_html_sync(mut s)
+        s.html_dirty = false
+        if s.html_run != 0i64 {
+            for o in s.html_opts {
+                let value = ui_html_literal(o)
+                if !value.is_empty() { html_effect_set_prop(s.html_run, o.property, value) }
+            }
         }
     }
     let black = Canvas { w, h, rgb: Vec.filled<u8>((w.to_i64() * h.to_i64() * 3i64).to_u64(), 0u8) }
@@ -2346,7 +2765,7 @@ pub fn ui_live_frame(mut s: UiState)
     let whole = apply_brightness(if s.picture.w > 0 { s.picture.clone() } else { make_canvas(eff, gw, gh, s.tick) }, brightness)
     for i in 0..s.live.len() {
         let h = s.live[i].js
-        if h != 0i64 && Qjs.busy(h) == 1 { continue }
+        if if h != 0i64 { Qjs.busy(h) == 1 } else { Native.play_busy(s.live[i].native) == 1 } { continue }
         let lw = s.live[i].w
         let lh = s.live[i].h
         // The screen fills each device; everything else follows the layout.
@@ -2362,10 +2781,10 @@ pub fn ui_live_frame(mut s: UiState)
             if total > s.live[i].writes { s.writes += total - s.live[i].writes }
             s.live[i].writes = total
             qjs_set_canvas(h, canvas.rgb, lw, lh)
+            ui_live_lcd(mut s, i)
             if s.live[i].has_render { let _ = qjs_start(h, "Render") }
         } else {
-            let _ = Native.render(s.live[i].native, s.live[i].dev, canvas.rgb, lw, lh)
-            s.writes += 1u64
+            if Native.play_render(s.live[i].native, canvas.rgb, lw, lh) == 1 { s.writes += 1u64 }
         }
     }
     s.frames += 1u64
@@ -2375,7 +2794,7 @@ pub fn ui_live_frame(mut s: UiState)
 pub fn ui_send_once(mut s: UiState)
     needs { std.sys.Fs, Qjs, Native, Capture, HtmlFx, Bus, NvBus } {
     ui_live_frame(mut s)
-    for l in s.live { if l.js != 0i64 { Qjs.wait(l.js) } }
+    for l in s.live { if l.js != 0i64 { Qjs.wait(l.js) } else { Native.play_wait(l.native) } }
     ui_live_frame(mut s)
     for l in s.live {
         if l.js != 0i64 {
@@ -2493,10 +2912,13 @@ priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
     let toggle = msg is .ToggleRun
     let sense = ui_sense_on(msg)
     let was_hidden = s.hidden
+    let lcd = ui_lcd_on(msg)
     let render = ui_dispatch(mut s, move msg, mut cmds, ui_settings_path())
     if refresh_click || s.rescan || (toggle && s.running) { ui_refresh(mut s) }
     if refresh_click && !s.safe { s.lamps = wdl_devices() }
     if refresh_click || (toggle && s.running) { s.rivals = rgb_programs_in(process_names()) }
+    // Every two seconds is enough for a temperature.
+    if lcd || (s.running && s.tick % 60u32 == 0u32) || (s.page is .Lcd && !s.running) || (render && !s.running) { ui_lcd_sense(mut s) }
     if sense && !s.safe { s.sensors = .Some(ui_read_sensors()) }
     if render {
         if s.running { ui_live_frame(mut s) } else { ui_send_once(mut s) }
@@ -2505,6 +2927,7 @@ priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
         ui_live_close(mut s)
         s.frame_at_ns = 0u64
     }
+    if s.page is .Lcd { ui_lcd_preview(mut s) }
     ui_macro_arm(mut s, mut cmds)
     if s.hidden && !was_hidden && !s.settings.tray_hint_done {
         let _ = tray_hint("bloodrgb is still running", "Click the tray icon to open it again, or right-click it to exit.")
@@ -2540,6 +2963,7 @@ priv fn ui_pick_start(what: UiPick) -> bool needs { Desktop } {
         .MacroInput => app_pick("Choose what starts the macro", "Input scripts", "*.js"),
         .MacroAction => app_pick("Choose what the macro does", "Action scripts", "*.js"),
         .HtmlEffect => app_pick("Add an HTML effect", "HTML effects", "*.html"),
+        .LcdFace => app_pick("Choose what the screen shows", "HTML pages", "*.html"),
     }
 }
 
@@ -2572,6 +2996,11 @@ priv fn ui_macro_step(mut s: UiState) -> bool needs { std.sys.Fs, std.sys.Env, M
     s.macro_run.state.action.effect = ui_effect_spec(s)
     s.macro_run.state.action.brightness = clamp_brightness(s.brightness)
     s.macro_run.state.action.paused = !s.running
+    let off: Vec<str> = []
+    for l in s.settings.lights {
+        if !l.on && l.id.starts_with("plugin:") && !l.id.contains("@") { off.push(l.id[7u64..].clone()) }
+    }
+    macro_tell_state(MacroAppState { effect: ui_spec_label(s, ui_effect_spec(s)), shuffle: s.settings.shuffle, off })
     let routes = daemon_step(mut s.macro_run)
     let after = s.macro_run.state.action.clone()
     ui_apply_routes(mut s, routes, after, ui_settings_path())
@@ -2631,13 +3060,17 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
         autostart: autostart_enabled(AUTOSTART_KEY),
     }
     state.fusion_f.set(state.settings.fusion_leds)
+    state.shuffle_seed = std.sys.Clock.now() % 2147483647u64
+    ui_html_sync(mut state)
     let post = std.sync.Mutex.new(OutputPost {})
     let code: u8 = 0u8
     scope {
         let worker = fork { outputs_work(post) }
+        let retry = fork { outputs_retry(post, OUTPUT_RETRY_MS) }
         code = ui_window(mut state, post, background)
         post.with { mut p => { p.stop = true } }
         std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move retry)
     }
     let _ = std.sync.Mutex.into_inner(move post)
     guard_end()

@@ -306,7 +306,7 @@ export function Render() { device.write([0, 0, 0], 3); }
         let cache_txt = std.sys.Fs.read_text(cache_path) ?? ""
         assert cache_txt.len() > 0u64
         let cache = std.json.decode<ScanCache>(cache_txt)?
-        assert cache.version == 1u32
+        assert cache.version == 2u32
         assert cache.entries.len() == 1u64
         assert cache.entries[0].path.ends_with("widget.js")
         assert cache.entries[0].info.name == "Cache Test Device"
@@ -317,7 +317,7 @@ export function Render() { device.write([0, 0, 0], 3); }
         let scanned_size = cache.entries[0].size
         let scanned_mtime = cache.entries[0].mtime
         let poisoned = ScanCache {
-            version: 1u32,
+            version: 2u32,
             entries: [CachedEntry {
                 path: scanned_path,
                 size: scanned_size,
@@ -348,7 +348,7 @@ export function Render() { device.write([0, 0, 0], 3); }
         // The cache written back after a fresh scan contains the real descriptor.
         let final_txt = std.sys.Fs.read_text(cache_path) ?? ""
         let final_cache = std.json.decode<ScanCache>(final_txt)?
-        assert final_cache.version == 1u32 && final_cache.entries.len() == 1u64
+        assert final_cache.version == 2u32 && final_cache.entries.len() == 1u64
         assert final_cache.entries[0].info.name == "Cache Test Device"
     }
 }
@@ -387,7 +387,7 @@ export function Render() {}
         std.sys.write_text(js_path, grown) ?? ()
         // Poison the cache entry to detect any false replay.
         let poisoned = ScanCache {
-            version: 1u32,
+            version: 2u32,
             entries: [CachedEntry {
                 path: cache.entries[0].path.clone(),
                 size: cache.entries[0].size,

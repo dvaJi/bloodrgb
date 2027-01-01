@@ -35,6 +35,8 @@ pub struct PluginInfo {
     has_initialize: bool = false,
     has_render: bool = false,
     has_shutdown: bool = false,
+    /// It draws pictures on a screen of its device.
+    has_screen: bool = false,
 }
 
 /// One plugin found on disk: a SignalRGB JS plugin (.js) or a native Blood plugin (.dll).

@@ -9,6 +9,12 @@ extern service Native {
     fn open(h: i64, path: [u8]) -> u64 = "nat_open"
     fn render(h: i64, dev: u64, rgb: [u8], w: i32, hgt: i32) -> i32 = "nat_render"
     fn shutdown(h: i64, dev: u64) -> i32 = "nat_shutdown"
+    /// The same for playback, on a thread of the plugin's own (see `native_host.c`).
+    fn play_open(h: i64, path: [u8]) -> i32 = "nat_play_open"
+    fn play_render(h: i64, rgb: [u8], w: i32, hgt: i32) -> i32 = "nat_play_render"
+    fn play_busy(h: i64) -> i32 = "nat_play_busy"
+    fn play_wait(h: i64) = "nat_play_wait"
+    fn play_shutdown(h: i64) -> i32 = "nat_play_shutdown"
 }
 
 /// Loads a native Blood plugin DLL, reads its JSON descriptor and appends it.

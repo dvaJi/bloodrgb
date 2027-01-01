@@ -222,6 +222,16 @@ static JSValue macro_js_key_send(JSContext *ctx, JSValueConst th, int argc, JSVa
 
 // Globals the shipped Macroscripts use. `system.action(url)` is recorded; every other
 // system.* / signalrgb.* call is either recorded as the action URL it stands for or stubbed.
+// What the app told scripts about itself (macro_set_state), as JSON; "" before it did.
+static char g_macro_state[16384];
+
+void macro_set_state(const char *json) {
+    size_t n = json ? strlen(json) : 0;
+    if (n >= sizeof g_macro_state) return;
+    memcpy(g_macro_state, json ? json : "", n);
+    g_macro_state[n] = 0;
+}
+
 static const char *MACRO_BOOTSTRAP_JS =
     "globalThis.console = { log(){}, warn(){}, error(){}, info(){}, debug(){}, trace(){} };\n"
     "const __macroRec = globalThis.__macro_record;\n"
@@ -240,19 +250,20 @@ static const char *MACRO_BOOTSTRAP_JS =
     "globalThis.keys = { press(c) { __macroSend(String(c)); }, paste(t) {} };\n"
     "globalThis.mouse = { click(b) {}, press(b) {}, release(b) {}, move(x, y) {} };\n"
     "globalThis.block = { trigger() { __macroFired(); } };\n"
+    "const __app = () => { try { return JSON.parse(globalThis.__macroState) || {}; } catch (e) { return {}; } };\n"
     "globalThis.signalrgb = {\n"
     "  SelectNextEffect() { __macroRec('effect/next'); },\n"
     "  SelectPreviousEffect() { __macroRec('effect/previous'); },\n"
-    "  LastEffectName() { return ''; },\n"
+    "  LastEffectName() { return String(__app().effect || ''); },\n"
     "  SetGlobalBrightness(v) { __macroRec('brightness/set/' + Math.trunc(Number(v) || 0)); },\n"
     "  IncrementGlobalBrightness(v) { __macroRec('brightness/increment/' + Math.trunc(Number(v) || 0)); },\n"
     "  ApplyEffectPreset(e, p) { __macroRec('effect/preset/' + String(e) + '/' + String(p)); },\n"
     "  SetCanvasPauseState(p) { __macroRec('canvas/pause/' + (p ? 'true' : 'false')); },\n"
     "  GetCanvasPauseState() { return !!globalThis.__canvasPaused; },\n"
     "  SetDeviceEnabled(n, e) { __macroRec('device/enabled/' + String(n) + '/' + (e ? 'true' : 'false')); },\n"
-    "  GetDeviceEnabled(n) { return true; },\n"
+    "  GetDeviceEnabled(n) { return !(__app().off || []).includes(String(n)); },\n"
     "  SetEffectShuffle(b) { __macroRec('effect/shuffle/' + (b ? 'true' : 'false')); },\n"
-    "  EffectShuffle() { return false; },\n"
+    "  EffectShuffle() { return !!__app().shuffle; },\n"
     "  StartPlaylist(n) { __macroRec('playlist/play/' + String(n)); },\n"
     "  StopPlaylist() { __macroRec('playlist/stop'); }\n"
     "};\n";
@@ -268,6 +279,7 @@ static JSContext *macro_new_context(JSRuntime **rt_out, MacroCtx *mc) {
     }
     JS_SetContextOpaque(ctx, mc);
     JSValue g = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, g, "__macroState", JS_NewString(ctx, g_macro_state));
     JS_SetPropertyStr(ctx, g, "__macro_record",
                       JS_NewCFunction(ctx, macro_js_record, "__macro_record", 1));
     JS_SetPropertyStr(ctx, g, "__macro_trigger",

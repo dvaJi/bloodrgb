@@ -7,6 +7,12 @@ priv fn uil_send(mut s: UiState, move msg: UiMsg) needs { std.sys.Fs } {
     assert !ui_dispatch(mut s, move msg, mut cmds, "/cfg/settings.json")
 }
 
+/// `uil_send` for the messages that may also draw.
+fn uil_do(mut s: UiState, move msg: UiMsg) needs { std.sys.Fs } {
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = ui_dispatch(mut s, move msg, mut cmds, "/cfg/settings.json")
+}
+
 priv fn uil_dev(vid: u32, pid: u32, iface: i32) -> HidDevice {
     HidDevice { path: "p${vid}-${iface}", vendor_id: vid, product_id: pid, usage_page: 1u32, usage: 2u32, interface: iface }
 }
@@ -301,3 +307,232 @@ test "the new controls draw and work through their buttons" {
     }
 }
 
+
+/// Waits up to `ms` for `ready` to hold.
+priv fn uil_wait(ms: i64, ready: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0i64..ms / 20i64 {
+        if ready() { return true }
+        std.time.sleep(std.time.millis(20i64))
+    }
+    ready()
+}
+
+/// Plays the bulb at 127.0.0.7: whether it was found again, and got a color.
+priv fn uil_bulb(post: std.sync.Mutex<OutputPost>) -> (bool, bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let here = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("127.0.0.7") ?? std.sys.Ipv4Addr.LOCALHOST, NETLEDS_PORT_YEELIGHT)
+    let listener = std.sys.Net.listen(here, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let back = uil_wait(8000i64) { => post.with { mut p => p.failed.is_empty() } }
+    if !back { return (false, false) }
+    post.with { mut p => { p.frame_seq += 1u64 } }
+    // The question whether it is back comes first, then the connection the frames use.
+    for _ in 0..2 {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.with_capacity(512u64)
+        let _ = std.sys.Net.recv_upto(fd, mut rx, 512u64)?
+        if (std.text.from_utf8_slice(rx.view_of()) ?? "").contains("set_scene") { return (true, true) }
+    }
+    (true, false)
+}
+
+test "a network light that comes back is used again without stopping the others" {
+    // A Yeelight bulb at a local address nobody listens on yet, next to a strip that works.
+    let plan = OutputPlan { net: [
+        NetLedDevice { name: "Bulb", address: "127.0.0.7", protocol: "yeelight" },
+        NetLedDevice { name: "Strip", address: "127.0.0.8", protocol: "ddp", leds: 4u32 },
+    ] }
+    let frame = OutputFrame { effect: parse_effect("solid:#ff0000") }
+    let post = std.sync.Mutex.new(OutputPost { plan, plan_seq: 1u64, frame: .Some(frame), frame_seq: 1u64 })
+    let lost = false
+    let back = false
+    let told = false
+    provide { Hid, WinRtLights, Capture, std.sys.Clock.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        scope {
+            let work = fork { outputs_work(post) }
+            let retry = fork { outputs_retry(post, 200i64) }
+            lost = uil_wait(8000i64) { => post.with { mut p => p.failed == ["net:Bulb"] } }
+            let (found, colored) = uil_bulb(post) ?? (false, false)
+            back = found
+            told = colored
+            post.with { mut p => { p.stop = true } }
+            std.tasks.Task.join_ok(move work)
+            std.tasks.Task.join_ok(move retry)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move post)
+    assert lost
+    assert back
+    assert told
+}
+
+test "a native plugin handle that is not one is harmless" {
+    provide { Native, std.mem.Arena } {
+        // A real DLL that is no plugin must not load.
+        assert Native.load(c"kernel32.dll") == 0i64
+        assert Native.play_open(0i64, "x") == -1
+        assert Native.play_render(0i64, [0u8, 0u8, 0u8].to_vec(), 1, 1) == -1
+        assert Native.play_busy(0i64) == 0
+        assert Native.play_shutdown(0i64) == -1
+        Native.play_wait(0i64)
+        Native.free(0i64)
+    }
+}
+
+test "an HTML effect's settings are edited, saved, played and reset" {
+    let path = "testdata/effects/Flat Color.html"
+    let fx = UiHtmlEffect {}
+    provide { std.sys.SystemFs, HtmlFx } { fx = ui_html_load(path) }
+    assert fx.props.len() == 4u64
+    let st = UiState { html: [fx], running: true }
+    provide { std.sys.MemFs } {
+        uil_do(mut st, .PlayHtml(path.clone()))
+        assert st.html_opts.len() == 4u64 && st.html_opts[2].values == ["Full", "Half"] && st.html_opts[3].field.value == "true"
+        uil_do(mut st, .SetHtmlOpt { i: 0u64, value: "#00ff00", commit: true })
+        uil_do(mut st, .SetHtmlOpt { i: 2u64, value: "Half", commit: true })
+        // Only what differs from the defaults is kept.
+        let kept = load_settings_at("/cfg/settings.json").html_params
+        assert kept.len() == 2u64 && kept[0].plugin == path && kept[0].value == "#00ff00"
+        // Dragging changes the lights but writes nothing yet.
+        uil_do(mut st, .SetHtmlOpt { i: 1u64, value: "0", commit: false })
+        assert load_settings_at("/cfg/settings.json").html_params.len() == 2u64 && st.html_dirty
+        uil_do(mut st, .SetHtmlOpt { i: 1u64, value: "100", commit: true })
+        uil_do(mut st, .SetHtmlOpt { i: 9u64, value: "x", commit: true })
+        // Another effect and back: read from the settings again.
+        uil_do(mut st, .SelectEffect(1u64))
+        assert st.html_opts.is_empty()
+        uil_do(mut st, .PlayHtml(path.clone()))
+        assert st.html_opts[0].field.value == "#00ff00"
+    }
+    provide { HtmlFx, std.sys.SystemFs, Qjs, Native, Capture, std.sys.Clock.Live, Bus, NvBus } {
+        ui_live_frame(mut st)
+        let n = st.picture.rgb.len()
+        assert st.picture.rgb[0] == 0u8 && st.picture.rgb[1] == 255u8 && st.picture.rgb[n - 2u64] == 0u8
+        provide { std.sys.MemFs } { uil_do(mut st, .ResetHtmlOpts) }
+        ui_live_frame(mut st)
+        assert st.picture.rgb[0] == 255u8 && st.picture.rgb[n - 3u64] == 255u8
+        assert st.settings.html_params.is_empty()
+        ui_live_close(mut st)
+    }
+}
+
+test "effect settings reach the script only in a usable form" {
+    let num = UiMacroOpt { kind: "number", min: 0.0, max: 10.0 }
+    for (text, want) in [("5", "5"), ("99", "10"), ("-3", "0"), ("abc", ""), ("", ""), ("nan", "")] {
+        num.field.set(text.clone())
+        let got = ui_html_literal(num)
+        if want.is_empty() { assert got.is_empty() } else { assert std.num.parse_f64(got)? == std.num.parse_f64(want)? }
+    }
+    let color = UiMacroOpt { kind: "color" }
+    color.field.set("#12")
+    assert ui_html_literal(color).is_empty()
+    color.field.set("#112233")
+    assert ui_html_literal(color) == "\"#112233\""
+    let text = UiMacroOpt { kind: "textfield" }
+    text.field.set("say \"hi\"")
+    assert std.json.decode<str>(ui_html_literal(text))? == "say \"hi\""
+}
+
+test "layouts are saved by name and macros switch them, pages and presets" {
+    provide { std.sys.MemFs } {
+        let file = "/cfg/settings.json"
+        let st = UiState { presets: [EffectPreset { name: "Calm", effect: "solid:#0000ff" }] }
+        uil_do(mut st, .SaveLayout)
+        assert st.settings.layouts.is_empty()
+        st.layout_name_f.set("Desk")
+        uil_do(mut st, .SaveLayout)
+        st.settings.layout.global_w = 200
+        st.layout_name_f.set("Sofa")
+        uil_do(mut st, .SaveLayout)
+        assert load_settings_at(file).layouts.len() == 2u64 && st.settings.layout_name == "Sofa"
+        let after = ActionState { effect: "rainbow", brightness: 100 }
+        let _ = ui_apply_routes(mut st, [.ApplyLayout { name: "desk" }], after, file)
+        assert st.settings.layout.global_w == 64 && load_settings_at(file).layout_name == "Desk"
+        let _ = ui_apply_routes(mut st, [.PreviousLayout], after, file)
+        assert st.settings.layout.global_w == 200
+        let _ = ui_apply_routes(mut st, [.ApplyLayout { name: "nowhere" }], after, file)
+        assert st.settings.layout_name == "Sofa"
+        uil_do(mut st, .RemoveLayout("Desk"))
+        assert st.settings.layouts.len() == 1u64 && st.settings.layout_before.is_empty()
+        let _ = ui_apply_routes(mut st, [.View { page: "Devices" }], after, file)
+        assert st.page is .Devices && st.raise
+        let _ = ui_apply_routes(mut st, [.View { page: "marketplace" }], after, file)
+        assert st.page is .Devices && !st.settings_open
+        let _ = ui_apply_routes(mut st, [.View { page: "settings" }], after, file)
+        assert st.settings_open
+        let _ = ui_apply_routes(mut st, [.ApplyEffectPreset { effect: "Wave", preset: "Gone" }], after, file)
+        assert ui_effect_spec(st) == "wave"
+        let _ = ui_apply_routes(mut st, [.ApplyEffectPreset { effect: "Wave", preset: "Calm" }], after, file)
+        assert ui_effect_spec(st) == "solid:#0000ff"
+    }
+}
+
+test "macros start, stop and shuffle playlists by name" {
+    provide { std.sys.MemFs } {
+        let file = "/cfg/settings.json"
+        std.sys.Fs.make_dir_all("/cfg/playlists")?
+        let items: Vec<PlayItem> = []
+        for e in ["wave", "rainbow", "scanner", "twinkle", "breathing", "gradient"] { items.push(PlayItem { effect: e.clone(), seconds: 5u32 }) }
+        std.sys.write_text("/cfg/playlists/Party.json", std.json.encode<Playlist>(Playlist { name: "Loud", items: items.clone() }))?
+        std.sys.write_text("/secret.json", std.json.encode<Playlist>(Playlist { name: "secret", items }))?
+        let st = UiState {}
+        let after = ActionState { effect: "rainbow", brightness: 100 }
+        // Paused, so it also has to start playing.
+        assert ui_apply_routes(mut st, [.PlayPlaylist { name: "Party" }], after, file)
+        assert load_settings_at(file).playlist.contains("Party.json") && st.playlist.items.len() == 6u64
+        assert ui_apply_routes(mut st, [.PlayPlaylist { name: "loud" }], after, file)
+        assert !ui_play_named(mut st, "../secret", file) && !ui_play_named(mut st, "/secret", file) && !ui_play_named(mut st, "nothing", file)
+        let _ = ui_apply_routes(mut st, [.SetEffectShuffle { on: true }], after, file)
+        assert load_settings_at(file).shuffle
+        st.running = true
+        // Every effect plays once a round, in an order that is not always the same.
+        let orders: Vec<str> = []
+        for _ in 0..6 {
+            let round = ""
+            let list = st.playlist.clone()
+            let _ = ui_playlist_restart(mut st, list, file)
+            for _ in 0..6 {
+                let spec = ui_effect_spec(st)
+                assert !round.contains(spec)
+                round = "${round} ${spec}"
+                let _ = ui_playlist_next(mut st, list, file)
+            }
+            if !orders.contains(round) { orders.push(round) }
+        }
+        assert orders.len() > 1u64
+        let _ = ui_apply_routes(mut st, [.StopPlaylist], after, file)
+        assert st.settings.playlist.is_empty() && std.sys.Fs.exists("/cfg/playlists/Party.json")?
+    }
+}
+
+test "macro scripts can ask what is playing" {
+    provide { std.sys.SystemFs, Macro } {
+        let dir = std.test.TempDir.new_in(std.path.resolve("testdata") ?? "", "macrostate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.test.TempDir.join(dir, "ask.js")?
+        std.sys.write_text(file, "export function Action() { this.Name = \"Ask\"; this.Options = []; this.onExecute = function () { system.action([signalrgb.LastEffectName(), signalrgb.EffectShuffle(), signalrgb.GetDeviceEnabled('Keys'), signalrgb.GetDeviceEnabled('Mouse')].join('|')); }; }")?
+        macro_tell_state(MacroAppState { effect: "Wave \"1\"", shuffle: true, off: ["Keys"] })
+        let got = execute_action(file)
+        macro_tell_state(MacroAppState {})
+        let plain = execute_action(file)
+        assert got == ["Wave \"1\"|true|false|true"]
+        assert plain == ["|false|true|true"]
+    }
+}
+
+test "every address of a bus plugin gets its own switch" {
+    let a = UiBusTarget { addr: 0x58, real: true }
+    let b = UiBusTarget { addr: 0x5a, real: true }
+    assert ui_bus_light_id("Ram", a) != ui_bus_light_id("Ram", b) && ui_bus_label(a).contains("58")
+    assert ui_bus_label(UiBusTarget { gpu: 1, addr: 0x49, is_gpu: true, real: true }).starts_with("card 2")
+    let ram = uil_plugin("Ram", 0u32, 0u32)
+    ram.info.io_type = "SMBUS"
+    let st = UiState { page: .Devices, plugins: [ram], smbus_scanned: true, smbus_addr: 0x58, bus_seen: [UiBusSeen { plugin: "Ram", at: [a.clone(), b.clone()] }] }
+    assert ui_smbus_line(st).contains("and 1 more")
+    let w = ui.Scene.open<UiMsg>(1024u64, 1280.0, 2400.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(st, mut sh, text, ui_draw)
+    let all = ui_all_text(w)
+    assert all.contains("MEMORY AND GRAPHICS") && all.contains("Ram at ${ui_bus_label(b)}")
+}

@@ -126,8 +126,8 @@ Everything else is listed for later waves.
       `Syn Scan` → 0x42,0x43; PIIX4 detected; shipped `Asus ENE_RAM` intermittently reports address 0x73 on this
       board; `run --plugin "Syn Scan"` → smbus address 0x42 rendered (simulated) with `--sim`
 - [~] SMBus/bus gaps: GPU-bus plugins are handled by WS-AH below (AMD GPU bus still unsupported); `run`
-      selects the first address unless `--address N`; UI has no multi-address selector and its SMBus render
-      ignores layout/brightness<100/ParamOverrides and counts frames only; `--sim` still routes bus ops to real
+      selects the first address unless `--address N`; the window lights every address a plugin finds, one switch
+      each on the Devices page, but ignores the layout; `--sim` still routes bus ops to real
       PawnIO when available (address 0); full-dir Scan reloads QuickJS per plugin and runs official probes;
       `FetchRamInfo()` stubbed "";
       block transfers 1..32 bytes; i801/Nuvoton untested hardware; ReadBlockWithoutRegister/WriteBlockWithoutRegister
@@ -234,12 +234,14 @@ Everything else is listed for later waves.
 - [~] audio level comes from the winmm waveIn RMS probe (`capture_win.c`); silence on this machine → black frames
 - [~] LCD profiles: config store (`lcd_profiles.blood` → `%LOCALAPPDATA%/bloodrgb/lcd_profiles.json`,
       name/face/device/effect/orientation/brightness + active profile; `bloodrgb lcd-profiles
-      save|apply|remove|list`); [x] LCD Button/Dial macro triggers (see §4); [~] LCD face rendering/web host:
-      no local face/builder host or assets ship locally (faces/builder content is remote/cloud-hosted,
-      out of scope per §6), so only the profile store + plugin-side LCD frames exist here
+      save|apply|remove|list`); [x] LCD Button/Dial macro triggers (see §4); [x] faces (`lcd_faces.blood`): the lighting, a
+      clock, the GPU temperature or a local `.html` page, drawn at the shape the plugin asks for, turned and
+      dimmed per profile; [~] SignalRGB's own face builder is a web service and stays out of scope per §6
 - [~] LCD plugins: `@SignalRGB/lcd` (`initialize`/`getFrame`) drives LCD plugins in sim — ASRock LCD
       4 writes, Corsair XC7 5, Lian Li Galahad II 8, ID-Cooling FX-LCD 4, CoolerMaster Atmos II 56;
-      HTML LCD face renderer is not implemented (out of scope)
+      [x] `device.getImageBuffer`, `ConvertColorToImageBuffer` and `LCD.getFrame` return the face (else the
+      lighting) as JPEG (`vendor/image_enc.c`), BMP or raw pixels: Corsair Elite Capellix LCD 23 writes for 2
+      frames (5 before), Stream Deck 361 for 20 (1 before); [~] simulated only, never seen on a real screen; no PNG
 
 ## 4. Macros — WS-D
 - [x] Macroscripts Actions loader: QuickJS host evaluates `Action()` with fresh `this`, applies option
@@ -301,7 +303,9 @@ Everything else is listed for later waves.
       inputs + key stream + synthesized app events, persists effect to settings.json
       (`bloodrgb macro-daemon`); [x] `ticks = 0` runs continuously until Ctrl+C (foreground process, not a Windows service); only effect persisted;
       [x] the window runs the bindings itself, open or in the tray, and edits trigger and action options
-      (`action_options`); [~] playlist, view and layout routes of an action are ignored there
+      (`action_options`); [x] every route works there: playlists by name (the one in
+      use, or `NAME.json` in the settings folder or its `playlists`), shuffle (playlists only), saved layouts,
+      pages, presets, LCD profiles; [x] `LastEffectName`, `EffectShuffle` and `GetDeviceEnabled` answer truthfully
 - [x] Word Typed / Key Pressed via real onKey sessions (live: `macro-keys RGB` fires, `XYZ` doesn't);
       window title polling; Foreground App Match title + TriggerOnLeave via persistent JS state
 
@@ -313,7 +317,7 @@ Everything else is listed for later waves.
       LCD, Settings dialog. Not offered because bloodrgb has no such feature: Discover, Cooling, accounts, Pro
 - [x] playback keeps the plugin open between frames (one `Initialize`, `Shutdown` on pause) and advances the
       effect's tick; [x] every matched device plays at once and JS plugins render on their own threads, so
-      `device.pause` no longer blocks the window; [~] native (DLL) plugins still render on the window's thread
+      `device.pause` no longer blocks the window; [x] native (DLL) plugins have a thread each too
 - [x] native `pkg/ui` window (`bloodrgb ui`): HID device list, plugin list, effect choice for all native kinds,
       Start/Stop toggle with `.Tick` timer, Render-frame button, Quit, status line; headless tests cover draw
 - [x] real device binding: renders to the matched HID device with saved layout/params, sim fallback
@@ -325,7 +329,7 @@ Everything else is listed for later waves.
 - [x] layout editor (Lighting → Layout): select entry / "Add <plugin>" (creates from descriptor defaults),
       X/Y ±5, scale ±0.1 (clamp 0.25..4.0), rotate 90°, flip H/V, auto-persist to settings.json
 - [x] editable settings: param overrides add (plugin/property/value text fields) + Remove per row, persisted;
-      layout global size W/H ±8/±4 (clamp 8..1024 / 4..1024) persisted
+      layout global size W/H ±8/±4 (clamp 8..1024 / 4..1024) persisted; layouts saved by name and switched
 - [x] presets on Lighting and in Library (click applies + persists; non-menu specs kept in
       `custom_effect`); playlist controls Prev/Next/Restart with `name pos/n` display applying item effects
 - [x] playlist timed auto-advance on `.Tick`: `ui_playlist_tick` accumulates frame ms while running and
@@ -333,7 +337,8 @@ Everything else is listed for later waves.
       new item's effect when it changes
 - [x] inline param edit: per-row `Edit` button loads the row into the plugin/property/value text
       fields; Save replaces the matching plugin+property entry in place and persists
-- [x] LCD page (`UiPage.Lcd`): lists `lcd_profiles.json` rows (ACTIVE tag), Apply/Remove buttons persist via `ui_apply_lcd_at`/`ui_remove_lcd_at`
+- [x] LCD page (`UiPage.Lcd`): makes profiles (face, screen, name), shows the active one, and
+      applies, stops, turns, dims and removes the rows of `lcd_profiles.json`
 - [x] first-run Welcome dialog (`UiState.welcome`; `ui_main` opens with it while
       `Settings.onboarding_done` is false; "Get started" sets the flag, closes it, persists)
 - [x] tray icon (`vendor/tray_win.c` + `tray.blood`, dyn Win32 hidden message window + Shell_NotifyIconW):
@@ -400,7 +405,8 @@ Reference: OpenRGB master (Documentation/OpenRGBSDK.md, Controllers/) and freeRG
       count=6 rgbw=false v0.15.0, `run --all --frames 2` -> 5 devices/13 packets, receiver validated
       ddp=4, e131=2 data + e131term=3, lifxPower=1/lifxColor=1, yeelight=2, wledInfo=2/wledDdp=4
 - [x] the window plays network lights, Fusion 2 headers and Dynamic Lighting devices from a background thread
-      (`outputs.blood`), off until added or switched on; [~] a light that stops answering is retried on Refresh only
+      (`outputs.blood`), off until added or switched on; [x] a network light that stops answering is asked again
+      every 5 s on another thread (`outputs_retry`); [~] Fusion 2 and Dynamic Lighting ones on Refresh only
 - [~] network LED gaps: no real strip/lamp hardware — loopback receivers only; explicit addresses (no mDNS/SSDP);
       WLED run path fetches info from fixed port 80 (probe allows a port); Yeelight replies not drained;
       no IPv6 targets; fixed "bloodrgb" E1.31 CID; LIFX unchanged colour repeats after a 5 s wall-clock check
@@ -426,7 +432,8 @@ Reference: OpenRGB master (Documentation/OpenRGBSDK.md, Controllers/) and freeRG
       (8-band Goertzel capture 60..3400 Hz returned packed u64, bottom-up bars coloured low->high, injected
       band canvas unit-tested), labels/wire names in UI/MCP/CLI display, CLI smoke all 5 specs via `run --sim`
       (32 writes each); full suite 382 tests; live audio probe returns 8 bands (machine input is silent)
-- [~] effect gaps: all 12 kinds are in the window; HTML effects are added in the Library, without editing their properties; no
+- [~] effect gaps: all 12 kinds are in the window; HTML effects are added in the Library and their properties edited on
+      Lighting (sliders, switches, choices, colors; saved per effect); no
       timeline/layers effects; audio capture opens the recording device per frame (40 ms burst probe, no
       continuous FFT thread); audio_spectrum output verifies structurally on a silent input
 

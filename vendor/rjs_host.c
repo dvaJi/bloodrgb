@@ -5,6 +5,9 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#include "image_enc.h"
+#include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +70,10 @@ typedef struct RjsHost {
     int32_t product_id;
     uint8_t *canvas;
     int32_t cw, ch;
+    // What an LCD shows instead of the canvas, and the size its plugin last asked for.
+    uint8_t *screen;
+    int32_t sw, sh;
+    int32_t want_w, want_h;
     int32_t last_read_size;
     int32_t endpoint_interface, endpoint_usage, endpoint_usage_page;
     uint64_t write_count;
@@ -79,6 +86,7 @@ typedef struct RjsHost {
     char serial_port[64];
     int64_t rawusb;
     int gpu_bus;
+    int smbus;
     int32_t gpu_index;
     int32_t gpu_port;
     int32_t gpu_port_set;
@@ -174,6 +182,114 @@ static JSValue js_device_color(JSContext *ctx, JSValueConst th, int argc, JSValu
     JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, g));
     JS_SetPropertyUint32(ctx, a, 2, JS_NewInt32(ctx, b));
     return a;
+}
+
+// Pixel (fx, fy), each 0..1, of what an LCD shows, blended from its neighbours.
+static void screen_at(const RjsHost *h, double fx, double fy, uint8_t *out) {
+    const uint8_t *src = h->screen ? h->screen : h->canvas;
+    int w = h->screen ? h->sw : h->cw, ht = h->screen ? h->sh : h->ch;
+    if (!src) {
+        out[0] = out[1] = out[2] = 0;
+        return;
+    }
+    double x = fx * w - 0.5, y = fy * ht - 0.5;
+    x = x < 0 ? 0 : x > w - 1 ? w - 1 : x;
+    y = y < 0 ? 0 : y > ht - 1 ? ht - 1 : y;
+    int x0 = (int)x, y0 = (int)y;
+    int x1 = x0 + 1 < w ? x0 + 1 : x0, y1 = y0 + 1 < ht ? y0 + 1 : y0;
+    double ax = x - x0, ay = y - y0;
+    for (int k = 0; k < 3; k++) {
+        double a = src[((size_t)y0 * w + x0) * 3 + k] * (1 - ax) + src[((size_t)y0 * w + x1) * 3 + k] * ax;
+        double b = src[((size_t)y1 * w + x0) * 3 + k] * (1 - ax) + src[((size_t)y1 * w + x1) * 3 + k] * ax;
+        out[k] = (uint8_t)(a * (1 - ay) + b * ay + 0.5);
+    }
+}
+
+// The bytes of `rgb` in the format a plugin asked for; [] when it is not one we have.
+static JSValue image_bytes(JSContext *ctx, const uint8_t *rgb, int w, int h, const char *format) {
+    size_t n = (size_t)w * (size_t)h, len = 0;
+    if (!_stricmp(format, "JPEG") || !_stricmp(format, "JPG") || !_stricmp(format, "BMP")) {
+        uint8_t *enc = toupper((unsigned char)format[0]) == 'B' ? img_bmp(rgb, w, h, &len) : img_jpeg(rgb, w, h, 90, &len);
+        JSValue a = enc ? js_array_of_len(ctx, enc, (int32_t)len) : JS_NewArray(ctx);
+        free(enc);
+        return a;
+    }
+    JSValue a = JS_NewArray(ctx);
+    uint32_t at = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *p = rgb + i * 3;
+        uint8_t o[4] = {p[0], p[1], p[2], 255};
+        int m = 3;
+        if (!_stricmp(format, "RGBA")) m = 4;
+        else if (!_stricmp(format, "BGR")) o[0] = p[2], o[2] = p[0];
+        else if (!_stricmp(format, "GRB")) o[0] = p[1], o[1] = p[0];
+        else if (!_stricmp(format, "RGB565")) {
+            int v = (p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3;
+            o[0] = (uint8_t)v;
+            o[1] = (uint8_t)(v >> 8);
+            m = 2;
+        } else if (_stricmp(format, "RGB")) break;
+        for (int k = 0; k < m; k++) JS_SetPropertyUint32(ctx, a, at++, JS_NewInt32(ctx, o[k]));
+    }
+    return a;
+}
+
+#define IMAGE_MAX 1024
+
+// __bloodrgb_image(x, y, w, h, deviceW, deviceH, outW, outH, flipH, flipV, format): the
+// part of the device's picture from (x, y) to (x + w, y + h), as a file or raw pixels.
+static JSValue js_host_image(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
+    (void)th;
+    RjsHost *h = (RjsHost *)JS_GetContextOpaque(ctx);
+    double v[10] = {0};
+    if (argc < 11) return JS_NewArray(ctx);
+    for (int i = 0; i < 10; i++)
+        if (JS_ToFloat64(ctx, &v[i], argv[i]) || !isfinite(v[i])) return JS_NewArray(ctx);
+    if (v[2] <= 0 || v[3] <= 0 || v[4] <= 0 || v[5] <= 0 || v[6] < 1 || v[7] < 1 || v[6] > IMAGE_MAX || v[7] > IMAGE_MAX) return JS_NewArray(ctx);
+    int ow = (int)v[6], oh = (int)v[7];
+    // The whole picture at this scale; a Stream Deck asks for one button at a time.
+    double ww = ow * v[4] / v[2], wh = oh * v[5] / v[3];
+    h->want_w = (int32_t)(ww > IMAGE_MAX ? IMAGE_MAX : ww < 1 ? 1 : ww);
+    h->want_h = (int32_t)(wh > IMAGE_MAX ? IMAGE_MAX : wh < 1 ? 1 : wh);
+    uint8_t *rgb = (uint8_t *)malloc((size_t)ow * (size_t)oh * 3);
+    const char *format = JS_ToCString(ctx, argv[10]);
+    JSValue out = JS_UNDEFINED;
+    if (rgb && format) {
+        for (int y = 0; y < oh; y++)
+            for (int x = 0; x < ow; x++) {
+                double px = ((v[8] != 0 ? ow - 1 - x : x) + 0.5) / ow, py = ((v[9] != 0 ? oh - 1 - y : y) + 0.5) / oh;
+                screen_at(h, (v[0] + px * v[2]) / v[4], (v[1] + py * v[3]) / v[5], rgb + ((size_t)y * ow + x) * 3);
+            }
+        out = image_bytes(ctx, rgb, ow, oh, format);
+    }
+    if (format) JS_FreeCString(ctx, format);
+    free(rgb);
+    return JS_IsUndefined(out) ? JS_NewArray(ctx) : out;
+}
+
+// __bloodrgb_flat_image("#rrggbb", w, h, format): one color all over.
+static JSValue js_host_flat_image(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
+    (void)th;
+    int32_t w = 0, h = 0;
+    int r = 0, g = 0, b = 0;
+    if (argc < 4 || JS_ToInt32(ctx, &w, argv[1]) || JS_ToInt32(ctx, &h, argv[2]) || w < 1 || h < 1 || w > IMAGE_MAX || h > IMAGE_MAX) return JS_NewArray(ctx);
+    const char *color = JS_ToCString(ctx, argv[0]), *format = JS_ToCString(ctx, argv[3]);
+    size_t n = (size_t)w * (size_t)h;
+    uint8_t *rgb = (uint8_t *)malloc(n * 3);
+    JSValue out = JS_UNDEFINED;
+    if (color && format && rgb) {
+        parse_hex_color(color, &r, &g, &b);
+        for (size_t i = 0; i < n; i++) {
+            rgb[i * 3] = (uint8_t)r;
+            rgb[i * 3 + 1] = (uint8_t)g;
+            rgb[i * 3 + 2] = (uint8_t)b;
+        }
+        out = image_bytes(ctx, rgb, w, h, format);
+    }
+    if (color) JS_FreeCString(ctx, color);
+    if (format) JS_FreeCString(ctx, format);
+    free(rgb);
+    return JS_IsUndefined(out) ? JS_NewArray(ctx) : out;
 }
 
 static JSValue js_device_write(JSContext *ctx, JSValueConst th, int argc, JSValueConst *argv) {
@@ -1191,8 +1307,17 @@ static const char BOOTSTRAP_JS[] =
     "      return Array.isArray(out) ? out : [];\n"
     "    } catch (e) { return []; }\n"
     "  };\n"
-    "  D.getImageBuffer = () => [];\n"
-    "  D.ConvertColorToImageBuffer = () => [];\n"
+    "  // (x, y, w, h, { outputWidth, outputHeight, flipH, flipV, format }), or the older\n"
+    "  // (x, y, w, h, outputWidth, outputHeight, format).\n"
+    "  D.getImageBuffer = (x, y, w, h, opts, outH, format) => {\n"
+    "    const o = (opts && typeof opts === 'object') ? opts : { outputWidth: opts, outputHeight: outH, format };\n"
+    "    const size = D.__canvasSize();\n"
+    "    const dw = Math.max(int(state.size && state.size[0], 0) || size[0] || 0, num(x, 0) + num(w, 0));\n"
+    "    const dh = Math.max(int(state.size && state.size[1], 0) || size[1] || 0, num(y, 0) + num(h, 0));\n"
+    "    return __bloodrgb_image(num(x, 0), num(y, 0), num(w, 0), num(h, 0), dw, dh,\n"
+    "      int(o.outputWidth, 0) || int(w, 0), int(o.outputHeight, 0) || int(h, 0), o.flipH ? 1 : 0, o.flipV ? 1 : 0, str(o.format) || 'JPEG');\n"
+    "  };\n"
+    "  D.ConvertColorToImageBuffer = (color, w, h, format) => __bloodrgb_flat_image(str(color), int(w, 0), int(h, 0), str(format) || 'JPEG');\n"
     "  D.createTemperatureSensor = (name) => { state.temperatures[str(name)] = 0; };\n"
     "  D.removeTemperatureSensor = (name) => { delete state.temperatures[str(name)]; };\n"
     "  D.SetTemperature = (name, celsius) => { state.temperatures[str(name)] = num(celsius, 0); };\n"
@@ -1772,17 +1897,7 @@ static const char MOD_LCD_JS[] =
     "    initialized: false, width: 0, height: 0, circular: false, circularPreview: false,\n"
     "    frameCalls: 0, lastOptions: null, options: null,\n"
     "  };\n"
-    "  const D = globalThis.device;\n"
     "  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };\n"
-    "  const rgbAt = (x, y) => {\n"
-    "    try {\n"
-    "      if (D && typeof D.color === 'function') {\n"
-    "        const c = D.color(x, y);\n"
-    "        return [num(c[0], 0) | 0, num(c[1], 0) | 0, num(c[2], 0) | 0];\n"
-    "      }\n"
-    "    } catch (e) {}\n"
-    "    return [0, 0, 0];\n"
-    "  };\n"
     "  const LCD = {\n"
     "    initialize(opts) {\n"
     "      opts = opts || {};\n"
@@ -1804,28 +1919,7 @@ static const char MOD_LCD_JS[] =
     "      const format = String((opts && opts.format) || 'RGB').toUpperCase();\n"
     "      const w = st.width | 0, h = st.height | 0;\n"
     "      if (w <= 0 || h <= 0) return [];\n"
-    "      if (format !== 'RGB' && format !== 'RGBA' && format !== 'RGB565' && format !== 'BGR' && format !== 'GRB') {\n"
-    "        // JPEG / PNG / BMP: no image encoder in the host; empty buffer keeps writers idle.\n"
-    "        return [];\n"
-    "      }\n"
-    "      const out = [];\n"
-    "      let count = w * h;\n"
-    "      const maxPixels = 480 * 480;\n"
-    "      if (count > maxPixels) count = maxPixels;\n"
-    "      for (let i = 0; i < count; i++) {\n"
-    "        const x = i % w;\n"
-    "        const y = Math.floor(i / w);\n"
-    "        const c = rgbAt(x, y);\n"
-    "        if (format === 'RGBA') out.push(c[0], c[1], c[2], 255);\n"
-    "        else if (format === 'RGB565') {\n"
-    "          const v = (((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3)) & 0xFFFF;\n"
-    "          out.push(v & 0xFF, (v >> 8) & 0xFF);\n"
-    "        }\n"
-    "        else if (format === 'BGR') out.push(c[2], c[1], c[0]);\n"
-    "        else if (format === 'GRB') out.push(c[1], c[0], c[2]);\n"
-    "        else out.push(c[0], c[1], c[2]);\n"
-    "      }\n"
-    "      return out;\n"
+    "      return __bloodrgb_image(0, 0, 1, 1, 1, 1, w, h, 0, 0, format);\n"
     "    },\n"
     "    isInitialized() { return !!st.initialized; },\n"
     "    getSize() { return { width: st.width, height: st.height }; },\n"
@@ -2699,6 +2793,8 @@ int64_t rjs_new(void) {
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_bios", JS_NewCFunction(h->ctx, js_host_bios_json, "__bloodrgb_bios", 0));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_ram", JS_NewCFunction(h->ctx, js_host_ram_json, "__bloodrgb_ram", 0));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_gpu_names", JS_NewCFunction(h->ctx, js_host_gpu_names_json, "__bloodrgb_gpu_names", 0));
+    JS_SetPropertyStr(h->ctx, g, "__bloodrgb_image", JS_NewCFunction(h->ctx, js_host_image, "__bloodrgb_image", 11));
+    JS_SetPropertyStr(h->ctx, g, "__bloodrgb_flat_image", JS_NewCFunction(h->ctx, js_host_flat_image, "__bloodrgb_flat_image", 4));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_serial_ports", JS_NewCFunction(h->ctx, js_host_serial_ports, "__bloodrgb_serial_ports", 0));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_serial_info", JS_NewCFunction(h->ctx, js_host_serial_info, "__bloodrgb_serial_info", 1));
     JS_SetPropertyStr(h->ctx, g, "__bloodrgb_serial_open", JS_NewCFunction(h->ctx, js_host_serial_open, "__bloodrgb_serial_open", 5));
@@ -2762,6 +2858,7 @@ void rjs_free(int64_t hh) {
     }
     if (h->rt) JS_FreeRuntime(h->rt);
     free(h->canvas);
+    free(h->screen);
     free(h);
 }
 
@@ -2889,6 +2986,9 @@ int32_t rjs_call(int64_t hh, const char *fn, char *out, int32_t cap) {
 
 // GPU plugins share one NVAPI port, so their background calls take turns.
 static SRWLOCK g_gpu_turn = SRWLOCK_INIT;
+// Memory sticks share one SMBus. A plugin's whole call takes its turn, so what it writes
+// in several steps is not mixed with another stick's.
+static SRWLOCK g_smbus_turn = SRWLOCK_INIT;
 
 static DWORD WINAPI rjs_worker(LPVOID arg) {
     RjsHost *h = (RjsHost *)arg;
@@ -2897,10 +2997,10 @@ static DWORD WINAPI rjs_worker(LPVOID arg) {
         WaitForSingleObject(h->kick, INFINITE);
         if (h->quit) return 0;
         JS_UpdateStackTop(h->rt);
-        int gpu = h->gpu_bus;
-        if (gpu) AcquireSRWLockExclusive(&g_gpu_turn);
+        SRWLOCK *turn = h->gpu_bus ? &g_gpu_turn : h->smbus ? &g_smbus_turn : NULL;
+        if (turn) AcquireSRWLockExclusive(turn);
         rjs_call_now(h, h->start_fn, out, sizeof out);
-        if (gpu) ReleaseSRWLockExclusive(&g_gpu_turn);
+        if (turn) ReleaseSRWLockExclusive(turn);
         SetEvent(h->idle);
     }
 }
@@ -3038,6 +3138,7 @@ int32_t rjs_bus_bind(int64_t hh, int32_t addr) {
         return -3;
     }
     JS_FreeValue(h->ctx, res);
+    h->smbus = 1;
     return 0;
 }
 
@@ -3354,6 +3455,29 @@ void rjs_set_param(int64_t hh, const char *name, const char *json_literal) {
         }
     }
     JS_FreeValue(h->ctx, arg);
+}
+
+// Gives the plugin's LCD this picture instead of the canvas; w = 0 takes it back.
+void rjs_set_screen(int64_t hh, const uint8_t *rgb, size_t len, int32_t w, int32_t hgt) {
+    RjsHost *h = (RjsHost *)(intptr_t)hh;
+    if (!h) return;
+    rjs_sync(h);
+    size_t n = w > 0 && hgt > 0 ? (size_t)w * (size_t)hgt * 3 : 0;
+    uint8_t *p = n && rgb && len >= n ? (uint8_t *)malloc(n) : NULL;
+    if (n && !p) return;
+    if (p) memcpy(p, rgb, n);
+    free(h->screen);
+    h->screen = p;
+    h->sw = w;
+    h->sh = hgt;
+}
+
+// Width << 16 | height of the picture the plugin asked for last, 0 before it did.
+int32_t rjs_screen_size(int64_t hh) {
+    RjsHost *h = (RjsHost *)(intptr_t)hh;
+    if (!h) return 0;
+    rjs_sync(h);
+    return h->want_w << 16 | h->want_h;
 }
 
 void rjs_set_canvas(int64_t hh, const uint8_t *rgb, size_t len, int32_t w, int32_t hgt) {

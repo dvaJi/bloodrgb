@@ -17,6 +17,8 @@ extern service Qjs {
     fn bus_state(h: i64, mut out: [u8]) -> i32 = "rjs_bus_state_json"
     fn validate(h: i64, iface: i32, usage: i32, usage_page: i32) -> i32 = "rjs_validate"
     fn set_param(h: i64, name: std.ffi.CStr, json_literal: std.ffi.CStr) = "rjs_set_param"
+    fn set_screen(h: i64, rgb: [u8], w: i32, hgt: i32) = "rjs_set_screen"
+    fn screen_size(h: i64) -> i32 = "rjs_screen_size"
     fn set_canvas(h: i64, rgb: [u8], w: i32, hgt: i32) = "rjs_set_canvas"
     fn bind_device(h: i64, path: std.ffi.CStr, vid: i32, pid: i32) -> i32 = "rjs_bind_device"
     fn bind_rawusb(h: i64, path: std.ffi.CStr) -> i32 = "rjs_bind_rawusb"
@@ -155,6 +157,17 @@ pub fn qjs_unbind(h: i64) needs { Qjs } {
 
 pub fn qjs_set_canvas(h: i64, rgb: [u8], w: i32, hgt: i32) needs { Qjs } {
     Qjs.set_canvas(h, rgb, w, hgt)
+}
+
+/// Shows `rgb` on the plugin's LCD instead of the lighting; an empty one ends that.
+pub fn qjs_set_screen(h: i64, c: Canvas) needs { Qjs } {
+    Qjs.set_screen(h, c.rgb, if c.rgb.is_empty() { 0 } else { c.w }, c.h)
+}
+
+/// The size of the picture the plugin last drew its LCD with, (0, 0) before it did.
+pub fn qjs_screen_size(h: i64) -> (i32, i32) needs { Qjs } {
+    let n = Qjs.screen_size(h)
+    (n / 65536, n % 65536)
 }
 
 pub fn qjs_defaults(h: i64) -> i32 needs { Qjs } {
