@@ -210,6 +210,7 @@ pub fn effect_kind_name(e: Effect) -> str {
         .Ambience => "ambience",
         .Audio => "audio",
         .AudioSpectrum => "audio_spectrum",
+        .Beats => "beats",
         .ColorCycle => "colorcycle",
         .RadialRainbow => "radial",
         .Scanner => "scanner",

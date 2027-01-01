@@ -1,4 +1,4 @@
-/// The bloodrgb window's drawing (`ui_draw`): SignalRGB's layout (collapsible
+/// The bloodrgb window's drawing (`ui_draw`): a shell (collapsible
 /// sidebar, one page at a time, a player bar along the bottom, a Settings dialog
 /// over everything) in the look of blood-lang.org: near-black, OpenMono, square
 /// edges, underlined tabs, hatched bars and rough red ink stamps. Pure: reads `UiState`, sends `UiMsg`.
@@ -402,6 +402,13 @@ pub fn ui_art_rgb(e: Effect, x: u32, y: u32, gw: u32, gh: u32, tick: u32) -> (u8
             ((30u32 + k).to_u8(), (60u32 + k * 2u32).to_u8(), (150u32 + k).to_u8())
         },
         .Audio => hue_rgb(x * 10u32),
+        .Beats => {
+            // Shortly after a beat.
+            let far = beats_far(x, y, gw, gh)
+            let (r, g, b) = hue_rgb(if far <= 110u32 { 320u32 } else { 200u32 })
+            let light = 255u32 - far * 3u32 / 4u32
+            ((r.to_u32() * light / 255u32).to_u8(), (g.to_u32() * light / 255u32).to_u8(), (b.to_u32() * light / 255u32).to_u8())
+        },
         .AudioSpectrum => {
             // Eight sample bars, low to high, in the effect's own two colors.
             let bar: u32 = if gw == 0u32 || x >= gw { 7u32 } else { x * 8u32 / gw }
@@ -861,7 +868,7 @@ fn ui_effect_card(s: UiState, mut v: ui.View<UiMsg>, key: str, name: str, tag: s
 fn ui_draw_lib_html(s: UiState, mut v: ui.View<UiMsg>, cols: u64, card_w: f32) {
     let p = ui_pal()
     v.row("html_top", ui.Box { align: .End, gap: 14.0 }) { mut v =>
-        ui_section(mut v, "html_head", "HTML Effects", "SignalRGB effect files (.html) you added.")
+        ui_section(mut v, "html_head", "HTML Effects", ".html effect files you added or brought over.")
         ui_fill_button(mut v, "html_add", "Add effect", p.field, .Pick(.HtmlEffect))
     }
     let shown: Vec<u64> = []
@@ -1037,7 +1044,7 @@ fn ui_draw_canvas(s: UiState, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     v.stack("canvas", ui.Box { w: .Fixed(w), h: .Fixed(h), style: box }) { mut v =>
         let path = ui_html_path(ui_effect_spec(s))
         // The live picture, or an HTML effect's still one before it has played.
-        let live = !path.is_empty() || e.kind is .Ambience || e.kind is .Audio || e.kind is .AudioSpectrum
+        let live = !path.is_empty() || e.kind is .Ambience || effect_hears(e.kind)
         let picture = if live && s.running { s.picture.clone() } else { Canvas { w: 0, h: 0, rgb: [] } }
         if picture.w == 0 && !path.is_empty() {
             picture = Canvas { w: 1, h: 1, rgb: [0u8, 0u8, 0u8].to_vec() }
@@ -1766,7 +1773,7 @@ fn ui_draw_macros(s: UiState, mut v: ui.View<UiMsg>, h: f32) {
                     ui_icon_button(mut v, "remove", UI_ICON_DELETE, "Remove ${ui_script_name(b.input)}", 32.0, 15.0, p.muted, .RemoveMacro(i))
                 }
             }
-            ui_section(mut v, "macro_new", "New Binding", "both are SignalRGB macro scripts, from its Macroscripts folder: one in Inputs, one in Actions.")
+            ui_section(mut v, "macro_new", "New Binding", "both are scripts in the Macroscripts folder next to bloodrgb: one in Inputs, one in Actions.")
             ui_draw_macro_script(s, mut v, "macro_input", false)
             ui_draw_macro_script(s, mut v, "macro_action", true)
             if !s.macro_input.is_empty() && !s.macro_action.is_empty() {
@@ -2189,7 +2196,7 @@ fn ui_draw_set_folders(s: UiState, mut v: ui.View<UiMsg>) {
 }
 
 fn ui_draw_set_about(s: UiState, mut v: ui.View<UiMsg>) {
-    ui_note(mut v, "about_1", "bloodrgb is a free, local-only SignalRGB alternative written in Blood.")
+    ui_note(mut v, "about_1", "bloodrgb is free, local-only RGB lighting, written in Blood.")
     ui_note(mut v, "about_2", "no accounts, no cloud, no Pro features.")
     ui_fact(mut v, "plugins", "plugins loaded", "${s.plugins.len()}")
     ui_fact(mut v, "hid", "HID interfaces", "${s.devices.len()}")
@@ -2208,7 +2215,7 @@ fn ui_draw_signal(s: UiState, mut v: ui.View<UiMsg>) {
                 .Working => ui_note(mut v, "signal_busy", "reading your setup. the first time takes a few seconds."),
                 _ => {
                     ui_note(mut v, "signal_1", "bring your setup over? bloodrgb takes its plugins, effects and their settings, where your devices are on the canvas, the LEDs on each header, and the brightness.")
-                    ui_note(mut v, "signal_2", "plugins and effects are used from SignalRGB's folder, so keep it installed. nothing in SignalRGB changes. this can take a few seconds.")
+                    ui_note(mut v, "signal_2", "plugins and effects are copied, so you can uninstall SignalRGB afterwards. nothing in SignalRGB changes. this can take a few seconds.")
                     if !s.settings.layout.entries.is_empty() { ui_note(mut v, "signal_3", "your present layout is kept under saved layouts.") }
                 },
             }
@@ -2235,7 +2242,7 @@ fn ui_draw_welcome(mut v: ui.View<UiMsg>) {
             let big = ui_ink(mut v, 24.0, UI_FACE_COND, p.text)
             v.text("welcome_title", "WELCOME TO BLOODRGB", big)
             v.describe_heading()
-            ui_note(mut v, "welcome_1", "coming from SignalRGB? everything is where you expect it.")
+            ui_note(mut v, "welcome_1", "one place for the lights of your keyboard, mouse, fans and the rest.")
             ui_note(mut v, "welcome_2", "pick what to light in Devices, choose an effect in Library, then tune it in Lighting.")
             ui_note(mut v, "welcome_3", "no accounts, no cloud, no Pro features.")
             v.spacer("gap", .Fixed(0.0), .Fixed(4.0))

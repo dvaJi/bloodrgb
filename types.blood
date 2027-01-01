@@ -52,7 +52,7 @@ pub struct PluginEntry {
 /// sample: its canvas comes from `capture.sample_screen` (see `engine.run_js_ambience`
 /// / `engine.run_native_ambience`), not from `effect_color`.
 @derive(Copy)
-pub enum EffectKind { Solid, Rainbow, Wave, Breathing, Gradient, Ambience, Audio, ColorCycle, RadialRainbow, Scanner, Twinkle, AudioSpectrum, Proof }
+pub enum EffectKind { Solid, Rainbow, Wave, Breathing, Gradient, Ambience, Audio, ColorCycle, RadialRainbow, Scanner, Twinkle, AudioSpectrum, Beats, Proof }
 
 /// Parameterized native effect. `r,g,b` is the primary color; `r2,g2,b2` is the
 /// gradient end color (unused by the other kinds). For `Ambience`, `r` holds the

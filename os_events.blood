@@ -3,8 +3,7 @@
 ///
 ///   Audio Playing - `vendor/os_events_win.c` `osev_audio_playing` reads the
 ///                   WASAPI peak meter of the default render endpoint (1 sound,
-///                   0 silent, -1 unknown), falling back to the winmm waveIn RMS
-///                   probe only when COM/WASAPI fails. SignalRGB's
+///                   0 silent, -1 unknown). SignalRGB's
 ///                   `Audio Playing.js` says "This input has a 1 second debounce
 ///                   period", so the host debounces the raw probe here
 ///                   (`AudioDebounce`, `AUDIO_DEBOUNCE_MS`) before firing an
@@ -45,7 +44,7 @@ pub const RESUME_JUMP_MS: u64 = 5000u64
 
 /// Raw audio probe, normalized to the C contract: 1 when the default render
 /// endpoint is producing sound, 0 when silent, -1 when the probe is unavailable
-/// (COM/WASAPI failed and the winmm fallback found no recording device). Any
+/// (COM/WASAPI failed). Any
 /// unexpected backend value is reported as unknown (-1) rather than trusted.
 pub fn audio_playing_raw() -> i32 needs { OsEvents } {
     let r = OsEvents.audio_playing()

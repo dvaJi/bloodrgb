@@ -29,11 +29,6 @@ extern HRESULT WINAPI CoInitializeEx(void *pv_reserved, DWORD coinit);
 extern HRESULT WINAPI CoCreateInstance(const GUID *rclsid, void *outer, DWORD clsctx, const GUID *riid, void **ppv);
 extern void WINAPI CoUninitialize(void);
 
-// Fallback probe from vendor/capture_win.c (winmm waveIn RMS, 0..255, -1 when
-// no recording device opens). Only consulted when WASAPI/COM fails; see
-// osev_audio_playing_fallback below.
-extern int32_t capture_audio_level(void);
-
 #define OSEV_COINIT_MULTITHREADED 0x0u
 #define OSEV_CLSCTX_ALL 23u // INPROC_SERVER(1) | INPROC_HANDLER(2) | LOCAL_SERVER(4) | REMOTE_SERVER(16)
 #define OSEV_E_RENDER 0     // EDataFlow::eRender
@@ -94,23 +89,9 @@ static void osev_com_release(void *obj) {
     if (rel != NULL) { (void)rel(obj); }
 }
 
-// Last-resort fallback when WASAPI/COM fails: reuse the winmm waveIn RMS probe
-// of vendor/capture_win.c (level 0..255, -1 when no recording device opens,
-// RMS >= 2 counts as playing). It samples the default RECORDING device, not the
-// render endpoint, so it cannot see audio that is only being rendered without a
-// microphone hearing it; it exists only so a machine without a usable WASAPI
-// meter still gets a best-effort probe. Never returns anything but -1/0/1.
-static int32_t osev_audio_playing_fallback(void) {
-    int32_t level = capture_audio_level();
-    if (level < 0) { return -1; }
-    return (level >= 2) ? 1 : 0;
-}
-
 // 1 when the default render endpoint's peak meter is above 0.001, 0 when silent,
 // -1 when CoInitializeEx / CoCreateInstance / any COM step fails (no audio
-// endpoint, COM unavailable, ...). When the COM path fails, the winmm recording
-// fallback above is tried before reporting -1. Balanced CoUninitialize; all COM
-// objects released.
+// endpoint, COM unavailable, ...). Balanced CoUninitialize; all COM objects released.
 int32_t osev_audio_playing(void) {
     HRESULT hr = CoInitializeEx(NULL, OSEV_COINIT_MULTITHREADED);
     // S_OK (0) and S_FALSE (1) both mean this thread now holds a COM init that
@@ -153,9 +134,6 @@ int32_t osev_audio_playing(void) {
     osev_com_release(device);
     osev_com_release(enumerator);
     if (did_init != 0) { CoUninitialize(); }
-    if (result < 0) {
-        result = osev_audio_playing_fallback();
-    }
     return result;
 }
 

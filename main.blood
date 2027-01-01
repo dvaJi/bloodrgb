@@ -1,4 +1,4 @@
-/// bloodrgb - a SignalRGB alternative in Blood.
+/// bloodrgb - RGB lighting in Blood.
 /// Supports SignalRGB JS plugins (signalrgb/signal-plugins and others, via QuickJS)
 /// and its own native Blood plugin system (.dll cdylib plugins).
 namespace bloodrgb
@@ -13,7 +13,7 @@ fn say_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    say_line("bloodrgb ${APP_VERSION} - SignalRGB alternative in Blood")?
+    say_line("bloodrgb ${APP_VERSION} - RGB lighting in Blood")?
     say_line("")?
     say_line("usage:")?
     say_line("  bloodrgb                 open the window")?
@@ -130,6 +130,7 @@ fn effect_display_name(spec: str) -> str {
         .Ambience => "Screen Ambience",
         .Audio => "Audio Reactive",
         .AudioSpectrum => "Audio Spectrum",
+        .Beats => "Beats",
         .ColorCycle => "Color Cycle",
         .RadialRainbow => "Radial Rainbow",
         .Scanner => "Scanner",
@@ -1079,7 +1080,10 @@ fn dispatch() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std
     } else if cmd == "screens" {
         say_line("screens: ${screen_count()}")?
     } else if cmd == "audio" {
-        say_line("audio_level: ${audio_level()}")?
+        let _ = sound_now()
+        std.time.sleep(std.time.millis(300i64))
+        let heard = sound_now()
+        say_line("playing: ${heard.level.to_i32()} dB")?
     } else if cmd == "powerplan" {
         let plan = power_plan()
         if plan.is_empty() {

@@ -227,11 +227,9 @@ Everything else is listed for later waves.
       Ambience covers it
 - [~] Screen Ambience: GDI capture sampling (`capture.blood`, `EffectKind.Ambience`, `ambience[:monitor]`,
       `run_js_ambience`/`run_native_ambience`, `bloodrgb screens`); nearest-neighbour sampling, no layout transform
-- [x] audio-reactive native effect: `EffectKind.Audio` — specs `audio` (rainbow base) / `audio:#rrggbb`
-      (solid base) modulated by live `audio_level()` RMS via `audio_scale_canvas` (level 0..255 scales RGB),
-      engine `frame_canvas` routes `.Audio` through `Capture` for every render path; display name
-      "Audio Reactive"; live `run --effect audio` renders (`--effect audio:#ff0000` parses)
-- [~] audio level comes from the winmm waveIn RMS probe (`capture_win.c`); silence on this machine → black frames
+- [x] native sound effects: `audio[:#rrggbb]`, `audio_spectrum[:#low[:#high]]` and `beats`. They draw what the PC is
+      playing (loopback in `vendor/audio_win.c`, no microphone); loudness, FFT, bands and beats are found in
+      `sound.blood`, relative to the loudest of the last seconds, so the volume does not matter
 - [~] LCD profiles: config store (`lcd_profiles.blood` → `%LOCALAPPDATA%/bloodrgb/lcd_profiles.json`,
       name/face/device/effect/orientation/brightness + active profile; `bloodrgb lcd-profiles
       save|apply|remove|list`); [x] LCD Button/Dial macro triggers (see §4); [x] faces (`lcd_faces.blood`): the lighting, a
@@ -340,11 +338,11 @@ Everything else is listed for later waves.
 - [x] LCD page (`UiPage.Lcd`): makes profiles (face, screen, name), shows the active one, and
       applies, stops, turns, dims and removes the rows of `lcd_profiles.json`
 - [x] import from an installed SignalRGB (`signalrgb.blood`): offered once, and again from Settings > Folders; plugins
-      and effects stay in its folder and follow its updates; positions, header LED counts (`channel:NAME` parameter),
+      and effects are copied to `%LOCALAPPDATA%/bloodrgb/imported`, so it can be uninstalled; positions, header LED counts (`channel:NAME` parameter),
       effect settings and brightness are copied; [~] not taken: memory (left off), playlists, macros, LCD faces,
       cooling, separate positions of headers and zones, and effects that use `engine.*` other than `engine.audio` (screen, sensors)
-- [x] `engine.audio` for HTML effects (`level`, `density`, `freq`): WASAPI loopback of the default playback device,
-      listening only while an effect asks (`vendor/audio_win.c`); `freq` is linear, 47 Hz per value, at most 127, a scale
+- [x] `engine.audio` for HTML effects (`level`, `density`, `freq`): the same sound as the native effects (`sound.blood`),
+      listening only while an effect asks; `freq` is linear, 47 Hz per value, at most 127, a scale
       worked out from SignalRGB's own effects; with it `Path2D`, `DOMMatrix`, `getTransform` and `clip` (to the path's
       bounding box) in the canvas
 - [x] one copy of a plugin drives a whole HID device: `device.set_endpoint` switches between its collections,
@@ -442,13 +440,11 @@ Reference: OpenRGB master (Documentation/OpenRGBSDK.md, Controllers/) and freeRG
       `colorcycle`/`color_cycle` (uniform 300-tick hue cycle), `radial`/`radial_rainbow` (canvas-centre rings
       via f32 sqrt), `scanner[#color[#bg]]` (3-column fading head on 36-column span), `twinkle[#color[#bg]]`
       (hashed 48-tick phases, 12-tick fade, deterministic u64 hash), `audio_spectrum`/`spectrum[#low[#high]]`
-      (8-band Goertzel capture 60..3400 Hz returned packed u64, bottom-up bars coloured low->high, injected
+      (eight bands from `sound.blood`, bottom-up bars coloured low->high, injected
       band canvas unit-tested), labels/wire names in UI/MCP/CLI display, CLI smoke all 5 specs via `run --sim`
-      (32 writes each); full suite 382 tests; live audio probe returns 8 bands (machine input is silent)
-- [~] effect gaps: all 12 kinds are in the window; HTML effects are added in the Library and their properties edited on
-      Lighting (sliders, switches, choices, colors; saved per effect); no
-      timeline/layers effects; audio capture opens the recording device per frame (40 ms burst probe, no
-      continuous FFT thread); audio_spectrum output verifies structurally on a silent input
+      (32 writes each); full suite 382 tests
+- [~] effect gaps: all 13 kinds are in the window; HTML effects are added in the Library and their properties edited on
+      Lighting (sliders, switches, choices, colors; saved per effect); no timeline/layers effects
 
 ## Beyond SignalRGB (ours)
 - [x] native Blood plugin system: compiled `bloodrgb_native_*` cdylib ABI (no JS engine, faster default)

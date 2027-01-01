@@ -1,0 +1,93 @@
+/// Tests for what is made of the sound: levels, bands and beats.
+namespace bloodrgb
+
+/// `SOUND_N` samples of a tone at frequency step `step`, `peak` high.
+priv fn so_tone(step: f64, peak: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0u64..SOUND_N { out.push((std.f64.sin(6.283185307179586 * step * i.to_f64() / 1024.0) * peak).to_f32()) }
+    out
+}
+
+test "a tone is heard at its own frequency and level" {
+    let s = sound_analyse(so_tone(20.0, 0.5))
+    assert std.f64.abs(s.level + 6.02) < 0.01
+    assert std.f64.abs(s.steps[20] - 0.5) < 0.001 && s.steps[40] < 0.001
+    assert s.density < 0.1
+    let bytes = sound_bytes(s)
+    assert bytes.len() == SOUND_STEPS && bytes[20] == 127u8 && bytes[40] == 0u8
+    assert sound_bytes(sound_analyse(so_tone(20.0, 0.1)))[20] == 26u8
+}
+
+test "silence and too few samples are quiet" {
+    for s in [sound_analyse([]), sound_analyse(Vec.filled<f32>(SOUND_N, 0.0))] {
+        assert s.level == -100.0 && s.steps.is_empty() && sound_bytes(s).len() == SOUND_STEPS
+        let m = SoundMeter {}
+        let l = sound_step(mut m, s)
+        assert l.level == 0 && l.bands.len() == 8u64 && l.flash == 0u32
+        for b in l.bands { assert b == 0u32 }
+    }
+}
+
+test "quiet music fills the bands like loud music" {
+    for peak in [0.8f64, 0.02] {
+        let m = SoundMeter {}
+        let l = sound_step(mut m, sound_analyse(so_tone(70.0, peak)))
+        assert l.level == 255 && l.bands[6] == 255u32 && l.bands[0] < 20u32
+        // Bars sink slowly.
+        assert sound_step(mut m, Sound {}).bands[6] == 204u32
+    }
+    // Hiss is not blown up.
+    let m = SoundMeter {}
+    assert sound_step(mut m, sound_analyse(so_tone(70.0, 0.0002))).level < 20
+}
+
+test "a kick is a beat, a held bass note is not" {
+    let m = SoundMeter {}
+    let kick = sound_analyse(so_tone(2.0, 0.6))
+    let beats: i32 = 0
+    let hues: Vec<u32> = []
+    for i in 0..60 {
+        let l = sound_step(mut m, if i % 15 == 0 { kick.clone() } else { Sound {} })
+        if l.since == 0u32 {
+            beats += 1
+            hues.push(l.hue)
+            assert i % 15 == 0 && l.flash == 255u32
+        }
+    }
+    assert beats == 4 && hues[0] != hues[1]
+    beats = 0
+    for _i in 0..60 { if sound_step(mut m, kick).since == 0u32 { beats += 1 } }
+    assert beats <= 4
+    beats = 0
+    for _i in 0..60 { if sound_step(mut m, kick).since == 0u32 { beats += 1 } }
+    assert beats == 0
+}
+
+test "fast beats do not flash faster than the limit" {
+    let m = SoundMeter {}
+    let kick = sound_analyse(so_tone(2.0, 0.6))
+    let last: i32 = -100
+    for i in 0i32..90i32 {
+        if sound_step(mut m, if i % 4 == 0 { kick.clone() } else { Sound {} }).since == 0u32 {
+            assert i - last >= SOUND_BEAT_GAP.to_i32()
+            last = i
+        }
+    }
+    assert last > 0
+}
+
+test "beats spread a new color from the middle" {
+    let e = parse_effect("beats")
+    assert e.kind is .Beats && effect_kind_name(e) == "beats"
+    let s = LiveSample { level: 255, bands: Vec.filled<u32>(8u64, 255u32), flash: 255u32, since: 2u32, hue: 0u32 }
+    let c = sampled_canvas(e, s, 21, 1, 0u32)
+    // The middle has the new color, the ends still the one before.
+    assert c.rgb[30] == 255u8 && c.rgb[31] == 0u8 && c.rgb[32] == 0u8
+    assert c.rgb[2] > 100u8 && c.rgb[62] == c.rgb[2]
+    s.since = 9u32
+    let later = sampled_canvas(e, s, 21, 1, 0u32)
+    assert later.rgb[0] == 255u8 && later.rgb[2] == 0u8
+    // Nothing heard is black, and odd sizes are fine.
+    for v in sampled_canvas(e, LiveSample {}, 4, 2, 0u32).rgb { assert v == 0u8 }
+    assert sampled_canvas(e, s, 0, 0, 0u32).rgb.is_empty() && sampled_canvas(e, s, 1, 1, 0u32).rgb.len() == 3u64
+}

@@ -1,6 +1,6 @@
-// audio_win.c - what the PC is playing, for HTML effects (engine.audio).
+// audio_win.c - the samples of what the PC is playing; sound.blood makes sense of them.
 // WASAPI loopback of the default playback device: no microphone, nothing stored. A
-// thread listens only while somebody asks (audio_hear) and ends AUDIO_IDLE_MS later.
+// thread listens only while somebody asks (audio_take) and ends AUDIO_IDLE_MS later.
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
@@ -8,86 +8,27 @@
 #include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
-#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
-#define AUDIO_N 1024      // samples looked at: 47 Hz per value at 48 kHz
-#define AUDIO_BANDS 200
+#define AUDIO_N 1024      // the newest samples, about 48000 a second; SOUND_N
 #define AUDIO_IDLE_MS 3000
 #define AUDIO_QUIET_MS 80 // loopback sends nothing at all while nothing plays
-#define AUDIO_TAU 6.28318530717958647692
 
 static const GUID AUDIO_CLSID_ENUM = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
 static const GUID AUDIO_IID_ENUM = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
 static const GUID AUDIO_IID_CLIENT = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
 static const GUID AUDIO_IID_CAPTURE = {0xC8ADBD64, 0xE71E, 0x48A0, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
 
-typedef struct {
-    double level;   // dB, -100 (nothing) .. just under 0
-    double density; // 0 a pure tone .. 1 noise
-    uint8_t freq[AUDIO_BANDS];
-} AudioHeard;
-
 static SRWLOCK g_lock = SRWLOCK_INIT; // guards everything below
-static AudioHeard g_heard = {-100.0, 0.0, {0}};
+static float g_heard[AUDIO_N]; // oldest first
 static ULONGLONG g_asked;
 static int g_listening;
 static int g_fed; // tests gave the sound: do not listen
 
-// Level, density and frequencies of AUDIO_N samples (-1..1).
-static void audio_analyse(const float *in, AudioHeard *out) {
-    double re[AUDIO_N], im[AUDIO_N], sum = 0.0;
-    memset(out, 0, sizeof *out);
-    for (int i = 0; i < AUDIO_N; i++) {
-        sum += (double)in[i] * in[i];
-        re[i] = in[i] * (0.5 - 0.5 * cos(AUDIO_TAU * i / AUDIO_N));
-        im[i] = 0.0;
-    }
-    // A full-scale tone is 0 dB. Effects take 0 for "no data", so stay under it.
-    double db = sum > 0.0 ? 10.0 * log10(2.0 * sum / AUDIO_N) : -100.0;
-    out->level = db < -100.0 ? -100.0 : db > -0.01 ? -0.01 : db;
-    if (sum <= 0.0) return;
-    for (int i = 1, j = 0; i < AUDIO_N; i++) {
-        int bit = AUDIO_N >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            double t = re[i];
-            re[i] = re[j];
-            re[j] = t;
-        }
-    }
-    for (int len = 2; len <= AUDIO_N; len <<= 1) {
-        for (int k = 0; k < len / 2; k++) {
-            double wr = cos(AUDIO_TAU * k / len), wi = -sin(AUDIO_TAU * k / len);
-            for (int a = k; a < AUDIO_N; a += len) {
-                int b = a + len / 2;
-                double xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
-                re[b] = re[a] - xr;
-                im[b] = im[a] - xi;
-                re[a] += xr;
-                im[a] += xi;
-            }
-        }
-    }
-    double logs = 0.0, powers = 0.0;
-    for (int i = 0; i < AUDIO_BANDS; i++) {
-        double power = re[i] * re[i] + im[i] * im[i];
-        // Effects read these as signed or unsigned bytes: 127 is the most both agree on.
-        double v = 255.0 * sqrt(power) * 4.0 / AUDIO_N;
-        out->freq[i] = (uint8_t)(v > 127.0 ? 127.0 : v + 0.5);
-        logs += log(power + 1e-12);
-        powers += power + 1e-12;
-    }
-    // Spectral flatness; white noise measures 0.56 in a single window.
-    double flat = exp(logs / AUDIO_BANDS) / (powers / AUDIO_BANDS) / 0.56;
-    out->density = flat > 1.0 ? 1.0 : flat;
-}
-
-static void audio_publish(const AudioHeard *a) {
+static void audio_publish(const float *line) {
     AcquireSRWLockExclusive(&g_lock);
-    if (!g_fed) g_heard = *a;
+    if (!g_fed) memcpy(g_heard, line, sizeof g_heard);
     ReleaseSRWLockExclusive(&g_lock);
 }
 
@@ -148,7 +89,7 @@ static void audio_listen(IMMDeviceEnumerator *en) {
         is_float = ((WAVEFORMATEXTENSIBLE *)wf)->SubFormat.Data1 == WAVE_FORMAT_IEEE_FLOAT;
     }
     int ch = wf->nChannels, bytes = wf->nBlockAlign / ch;
-    // 96 and 192 kHz come down to about 48 kHz, so values keep their frequency.
+    // 96 and 192 kHz come down to about 48 kHz, so frequencies stay in place.
     int group = (int)((wf->nSamplesPerSec + 24000u) / 48000u);
     if (group < 1) group = 1;
     float ring[AUDIO_N] = {0}, line[AUDIO_N];
@@ -188,10 +129,8 @@ static void audio_listen(IMMDeviceEnumerator *en) {
             last = now;
         }
         if (fresh) {
-            AudioHeard a;
             for (int i = 0; i < AUDIO_N; i++) line[i] = ring[(at + i) % AUDIO_N];
-            audio_analyse(line, &a);
-            audio_publish(&a);
+            audio_publish(line);
         }
         if (now - checked > 1000) {
             checked = now;
@@ -214,9 +153,9 @@ static DWORD WINAPI audio_thread(LPVOID arg) {
     IMMDeviceEnumerator *en = NULL;
     (void)CoCreateInstance(&AUDIO_CLSID_ENUM, NULL, CLSCTX_ALL, &AUDIO_IID_ENUM, (void **)&en);
     while (audio_wanted()) {
-        const AudioHeard none = {-100.0, 0.0, {0}};
+        static const float none[AUDIO_N];
         if (en) audio_listen(en);
-        audio_publish(&none);
+        audio_publish(none);
         Sleep(200); // the device went away: look for the new default one
     }
     if (en) IMMDeviceEnumerator_Release(en);
@@ -224,20 +163,17 @@ static DWORD WINAPI audio_thread(LPVOID arg) {
     return 0;
 }
 
-// What is playing right now; starts to listen on the first call. `freq` takes
-// AUDIO_BANDS bytes. Never waits for the sound device.
-void audio_hear(double *level, double *density, uint8_t *freq) {
+// The newest AUDIO_N samples (-1..1) of what is playing; starts to listen on the first
+// call, which is silent. Never waits for the sound device.
+void audio_take(float *out, size_t n) {
     int start = 0;
     AcquireSRWLockExclusive(&g_lock);
     g_asked = GetTickCount64();
     if (!g_listening && !g_fed) {
-        // The last sound may be minutes old.
-        g_heard = (AudioHeard){-100.0, 0.0, {0}};
+        memset(g_heard, 0, sizeof g_heard); // the last sound may be minutes old
         g_listening = start = 1;
     }
-    if (level) *level = g_heard.level;
-    if (density) *density = g_heard.density;
-    if (freq) memcpy(freq, g_heard.freq, AUDIO_BANDS);
+    memcpy(out, g_heard, (n < AUDIO_N ? n : AUDIO_N) * sizeof *out);
     ReleaseSRWLockExclusive(&g_lock);
     if (!start) return;
     HANDLE t = CreateThread(NULL, 0, audio_thread, NULL, 0, NULL);
@@ -250,15 +186,11 @@ void audio_hear(double *level, double *density, uint8_t *freq) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-// For tests: hear these 16-bit samples (the first AUDIO_N, 48 kHz) from now on instead
-// of the PC. No samples goes back to listening.
+// For tests: hear these 16-bit samples from now on instead of the PC. No samples goes
+// back to listening.
 void audio_feed(const int16_t *samples, size_t n) {
-    float line[AUDIO_N] = {0};
-    AudioHeard a;
-    for (size_t i = 0; i < n && i < AUDIO_N; i++) line[i] = (float)samples[i] / 32768.0f;
-    audio_analyse(line, &a);
     AcquireSRWLockExclusive(&g_lock);
+    for (size_t i = 0; i < AUDIO_N; i++) g_heard[i] = i < n ? (float)samples[i] / 32768.0f : 0.0f;
     g_fed = n > 0;
-    g_heard = a;
     ReleaseSRWLockExclusive(&g_lock);
 }

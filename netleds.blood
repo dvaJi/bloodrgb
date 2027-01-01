@@ -800,9 +800,10 @@ pub fn netled_run(devices: Vec<NetLedDevice>, effect: Effect, frames: u32, fps: 
     let fds = Vec.new_linear<std.os.Fd>()
     for d in devices { netled_open(d, mut sessions, mut fds) }
     let tick: u32 = 0u32
+    let meter = SoundMeter {}
     while tick < frames && sessions.len() > 0u64 {
         let started: u64 = std.sys.Clock.now()
-        let sample = live_sample(effect)
+        let sample = live_sample(effect, mut meter)
         let alive: bool = false
         let i: u64 = 0u64
         while i < sessions.len() {

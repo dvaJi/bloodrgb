@@ -37,14 +37,6 @@ test "sample_screen rejects out-of-range monitors and bad sizes" {
     }
 }
 
-test "audio_level is callable and in range" {
-    provide { Capture } {
-        let lv = audio_level()
-        assert lv >= -1
-        assert lv <= 255
-    }
-}
-
 test "ambience effect spec parses monitor index into r" {
     let e = parse_effect("ambience")
     assert e.kind is .Ambience

@@ -362,6 +362,11 @@ extern service HtmlFx {
     fn new(script: std.ffi.CStr, props: std.ffi.CStr, w: i32, h: i32) -> i64 = "htmlfx_new"
     fn frame(h: i64, mut out: [u8], w: i32, hh: i32) -> i32 = "htmlfx_frame"
     fn set_prop(h: i64, name: std.ffi.CStr, lit: std.ffi.CStr) -> i32 = "htmlfx_set_prop"
+    /// What `h` hears in its next frame.
+    fn sound(h: i64, level: f64, density: f64, freq: [u8]) = "htmlfx_sound"
+    /// 1 when `h` asked for the sound since the last call.
+    fn hears(h: i64) -> i32 = "htmlfx_hears"
+    fn listen(mut samples: [f32]) = "audio_take"
     /// From now on `h` hears a made-up chord instead of the PC, for still pictures.
     fn demo_sound(h: i64) = "htmlfx_demo_sound"
     fn free(h: i64) = "htmlfx_free"
@@ -381,12 +386,19 @@ pub fn html_effect_open(e: HtmlEffect) -> i64 needs { HtmlFx } {
 }
 
 /// Runs one animation frame of effect `h` and returns the `w` x `hh` RGB canvas
-/// (nearest-neighbour sample of the effect's RGBA framebuffer).
+/// (nearest-neighbour sample of the effect's RGBA framebuffer). An effect that reads
+/// `engine.audio` hears what the PC is playing from its second frame on.
 pub fn html_effect_frame(h: i64, w: i32, hh: i32) -> Canvas needs { HtmlFx } {
     let out: Vec<u8> = []
     if w > 0 && hh > 0 {
         let n = w.to_u64() * hh.to_u64() * 3u64
         let buf = Vec.filled<u8>(n, 0)
+        if HtmlFx.hears(h) == 1 {
+            let samples = Vec.filled<f32>(SOUND_N, 0.0)
+            HtmlFx.listen(mut samples)
+            let heard = sound_analyse(samples)
+            HtmlFx.sound(h, heard.level, heard.density, sound_bytes(heard))
+        }
         let rc = HtmlFx.frame(h, mut buf, w, hh)
         if rc == 0 { return Canvas { w, h: hh, rgb: buf } }
         return Canvas { w, h: hh, rgb: out }

@@ -1,6 +1,6 @@
 /// Brings a SignalRGB setup over: where its plugins and effects are, and what its
-/// registry settings say about devices, headers, effects and brightness. It only reads;
-/// nothing of SignalRGB is changed or copied.
+/// registry settings say about devices, headers, effects and brightness. The files are
+/// copied, so SignalRGB is not needed afterwards; nothing of it is changed.
 namespace bloodrgb
 
 /// Where SignalRGB keeps its settings, under the current user.
@@ -179,22 +179,56 @@ pub fn signal_root() -> str needs { std.sys.Env } {
     "${(std.sys.Env.var("LOCALAPPDATA") ?? ".").replace("\\", "/")}/VortxEngine"
 }
 
-/// SignalRGB moves to a new folder with each update. Points `path` at `home` when it is
-/// in the folder of another version.
-pub fn signal_follow(path: str, root: str, home: str) -> str {
-    let start = "${root}/app-"
-    if home.is_empty() || !path.starts_with(start) || path.starts_with("${home}/") { return path.clone() }
-    let mark = "/Signal-x64/"
-    let at: Option<u64> = try path.find(mark)
-    if at is .Some(i) { "${home}/${path[i + mark.len()..]}" } else { path.clone() }
+/// Copies every file under `from` to the same place under `to`. Returns how many were
+/// copied and how many could not be.
+pub fn signal_copy(from: str, to: str) -> (u64, u64) needs { std.sys.Fs } {
+    let done: u64 = 0u64
+    let failed: u64 = 0u64
+    for e in std.sys.Fs.list(from) ?? Vec.new<std.sys.DirEntry>() {
+        if e.kind is .Dir {
+            let (d, f) = signal_copy("${from}/${e.name}", "${to}/${e.name}")
+            done += d
+            failed += f
+        } else if e.kind is .File {
+            if signal_copy_file("${from}/${e.name}", to, e.name) { done += 1u64 } else { failed += 1u64 }
+        }
+    }
+    (done, failed)
 }
 
-/// Moves every saved path of `settings` to the SignalRGB version in `home`.
-pub fn signal_follow_settings(mut settings: Settings, root: str, home: str) {
-    for i in 0..settings.plugin_dirs.len() { settings.plugin_dirs[i] = signal_follow(settings.plugin_dirs[i], root, home) }
-    for i in 0..settings.html_effects.len() { settings.html_effects[i] = signal_follow(settings.html_effects[i], root, home) }
-    for i in 0..settings.html_params.len() { settings.html_params[i].plugin = signal_follow(settings.html_params[i].plugin, root, home) }
-    if settings.effect.starts_with("html:") { settings.effect = "html:${signal_follow(settings.effect[5u64..].clone(), root, home)}" }
+priv fn signal_copy_file(from: str, dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let ok = true
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let bytes = std.sys.Fs.read(from) ?? { ok = false; Vec.new<u8>() }
+    if !ok { return false }
+    std.sys.Fs.write("${dir}/${name}", bytes) ?? { ok = false }
+    ok
+}
+
+/// Copies the effects to `dir` and returns the copies; one that cannot be copied is left
+/// out.
+pub fn signal_keep_effects(effects: Vec<SignalEffect>, dir: str) -> Vec<SignalEffect> needs { std.sys.Fs } {
+    let out: Vec<SignalEffect> = []
+    for e in effects {
+        let parts: Vec<str> = []
+        for p in e.path.split("/") { parts.push(p.clone()) }
+        if parts.len() < 2u64 { continue }
+        let file = parts[parts.len() - 1u64].clone()
+        let to = "${dir}/${parts[parts.len() - 2u64]}"
+        // The user's own effects may be called like the ones that came with SignalRGB.
+        for o in out { if o.path == "${to}/${file}" { to = "${to}-${out.len()}"; break } }
+        if signal_copy_file(e.path, to, file) { out.push(SignalEffect { name: e.name.clone(), path: "${to}/${file}" }) }
+    }
+    out
+}
+
+/// Takes everything under `folder` out of the plugin folders and the Library: an earlier
+/// import used the files where SignalRGB keeps them.
+pub fn signal_forget(mut settings: Settings, folder: str) {
+    let start = "${folder}/"
+    settings.plugin_dirs.retain(|d: str| { !d.starts_with(start) })
+    settings.html_effects.retain(|p: str| { !p.starts_with(start) })
+    settings.html_params.retain(|o: ParamOverride| { !o.plugin.starts_with(start) })
 }
 
 /// The HTML effects SignalRGB has: its own, the downloaded ones and the user's.

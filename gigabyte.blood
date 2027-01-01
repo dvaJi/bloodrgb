@@ -682,12 +682,13 @@ pub fn fusion2_run_all(
         sessions.push(fusion2_session_open(d.path, d.vendor_id, d.product_id, leds, write_lengths))
     }
     let tick: u32 = 0u32
+    let meter = SoundMeter {}
     while tick < frames {
         let alive: bool = false
         for s in sessions { if s.ok { alive = true } }
         if !alive { break }
         let started: u64 = std.sys.Clock.now()
-        let sample = live_sample(effect)
+        let sample = live_sample(effect, mut meter)
         let i: u64 = 0u64
         while i < sessions.len() {
             if sessions[i].ok { fusion2_session_frame(mut sessions[i], effect, sample, tick) }

@@ -47,7 +47,7 @@ Package {
             ]
             include_dirs: ["vendor", "vendor/quickjs"]
             c_flags: ["-D_GNU_SOURCE", "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0601", "-DQUICKJS_NG_BUILD"]
-            libs: ["setupapi", "hid", "advapi32", "user32", "gdi32", "winmm", "ole32", "winhttp", "ws2_32", "shell32"]
+            libs: ["setupapi", "hid", "advapi32", "user32", "gdi32", "ole32", "winhttp", "ws2_32", "shell32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

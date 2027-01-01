@@ -190,7 +190,7 @@ test "apply_brightness scales canvas bytes at 0, 50 and 100 percent" {
 }
 
 test "effect choices cover every native effect kind" {
-    assert UI_EFFECT_LABELS.len() == 12u64
+    assert UI_EFFECT_LABELS.len() == 13u64
     assert UI_EFFECT_SPECS.len() == UI_EFFECT_LABELS.len()
     let e0 = parse_effect(UI_EFFECT_SPECS[0])
     assert e0.kind is .Solid
@@ -1125,7 +1125,7 @@ test "player bar shows playlist controls and Next/Prev persist via dispatch" {
         assert bad.effect_choice == 1u64
         wb.input_with(mut bad, .Activate { id: prev_id }, ui_draw, ui_test_on)
         wb.input_with(mut bad, .Activate { id: prev_id }, ui_draw, ui_test_on)
-        assert bad.effect_choice == 11u64
+        assert bad.effect_choice == 12u64
     }
 }
 

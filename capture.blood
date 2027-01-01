@@ -1,12 +1,11 @@
-/// Screen ambience capture: GDI monitor sampling plus the default recording
-/// device's RMS level (see `vendor/capture_win.c`).
+/// What the effects take from the PC: the picture on a monitor (`vendor/capture_win.c`)
+/// and the sound it plays (`vendor/audio_win.c`).
 namespace bloodrgb
 
 shareable extern service Capture {
     fn screen_count() -> i32 = "capture_screen_count"
     fn sample(index: i32, mut out: [u8], w: i32, h: i32) -> i32 = "capture_screen_sample"
-    fn audio_level() -> i32 = "capture_audio_level"
-    fn audio_spectrum_packed() -> u64 = "capture_audio_spectrum"
+    fn listen(mut samples: [f32]) = "audio_take"
 }
 
 /// Number of attached display monitors (0 when no desktop is available).
@@ -26,22 +25,9 @@ pub fn sample_screen(index: i32, w: i32, h: i32) -> Option<Canvas> needs { Captu
     .Some(Canvas { w, h, rgb: buf })
 }
 
-/// RMS level (0..255) of the default recording device, or -1 when no recording
-/// device is available.
-pub fn audio_level() -> i32 needs { Capture } {
-    Capture.audio_level()
-}
-
-/// Eight 0..255 Goertzel band energies from the default recording device,
-/// bass (index 0) to treble (index 7); all zeros when no recording device is
-/// available.
-pub fn audio_spectrum_bands() -> Vec<u32> needs { Capture } {
-    let packed = Capture.audio_spectrum_packed()
-    let out: Vec<u32> = []
-    let i: u64 = 0
-    while i < 8u64 {
-        out.push(((packed >> (i * 8u64)) & 0xFFu64).to_u32())
-        i += 1u64
-    }
-    out
+/// What the PC is playing right now. The first look only starts to listen and is silent.
+pub fn sound_now() -> Sound needs { Capture } {
+    let samples = Vec.filled<f32>(SOUND_N, 0.0)
+    Capture.listen(mut samples)
+    sound_analyse(samples)
 }
