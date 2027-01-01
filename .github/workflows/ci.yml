@@ -15,7 +15,7 @@ on:
         description: Version of the package
         value: ${{ jobs.windows.outputs.version }}
       sha256:
-        description: SHA-256 of the zip in the "package" artifact
+        description: SHA-256 of SHA256SUMS.txt in the "package" artifact
         value: ${{ jobs.windows.outputs.sha256 }}
 
 permissions:
@@ -62,6 +62,9 @@ jobs:
       - name: Install Blood
         run: .github/scripts/install-toolchain.ps1
 
+      - name: Install Inno Setup
+        run: .github/scripts/install-inno.ps1
+
       - name: Check
         run: blood check
 
@@ -76,7 +79,7 @@ jobs:
         env:
           VERSION: ${{ steps.package.outputs.version }}
           SHA256: ${{ steps.package.outputs.sha256 }}
-        run: .github/scripts/verify-package.ps1 -Dir "$env:RUNNER_TEMP/package" -Version $env:VERSION -Sha256 $env:SHA256 -Run
+        run: .github/scripts/verify-package.ps1 -Dir "$env:RUNNER_TEMP/package" -Version $env:VERSION -Sha256 $env:SHA256 -Run -Install
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

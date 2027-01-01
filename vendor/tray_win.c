@@ -19,6 +19,7 @@ static HICON g_icon = NULL;
 static DWORD g_owner = 0;            // thread whose message loop an event wakes
 static UINT g_msg_taskbar = 0;       // the taskbar was (re)created: add the icon again
 static UINT g_msg_show = 0;          // a second bloodrgb was started (app_win.c)
+static UINT g_msg_quit = 0;          // the installer wants to replace or remove the program
 static wchar_t g_tip[128] = L"bloodrgb";
 static volatile LONG g_ready = 0; // 1 running, 2 failed
 static volatile LONG g_event = 0; // 0 none, 1 show, 2 exit
@@ -39,6 +40,10 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
     }
     if (msg == g_msg_show && g_msg_show) {
         tray_push(1);
+        return 0;
+    }
+    if (msg == g_msg_quit && g_msg_quit) {
+        tray_push(2);
         return 0;
     }
     if (msg == TRAY_MSG) {
@@ -114,6 +119,7 @@ static DWORD WINAPI tray_thread(LPVOID param) {
     RegisterClassExW(&wc);
     g_msg_taskbar = RegisterWindowMessageW(L"TaskbarCreated");
     g_msg_show = RegisterWindowMessageW(L"bloodrgb.show");
+    g_msg_quit = RegisterWindowMessageW(L"bloodrgb.quit");
 
     g_hwnd = CreateWindowExW(0, TRAY_CLASS, L"bloodrgb", WS_OVERLAPPED, 0, 0, 0, 0,
                              NULL, NULL, wc.hInstance, NULL);

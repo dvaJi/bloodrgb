@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/verify-package.ps1" -Dir $Dir -Version $Version -Sha256 $Sha256
-gh release create "v$Version" "$Dir/bloodrgb-$Version-windows-x64.zip" "$Dir/SHA256SUMS.txt" `
+gh release create "v$Version" "$Dir/bloodrgb-$Version-setup.exe" "$Dir/bloodrgb-$Version-windows-x64.zip" "$Dir/SHA256SUMS.txt" `
     --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "bloodrgb $Version" `
     --notes-file "$PSScriptRoot/../../changelog/$Version.md"
 if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)." }

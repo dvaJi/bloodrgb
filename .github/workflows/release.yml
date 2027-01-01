@@ -48,7 +48,7 @@ jobs:
     needs: plan
     uses: ./.github/workflows/ci.yml
 
-  # The downloaded zip on another machine, where nothing was built.
+  # The downloaded files on another machine, where nothing was built.
   verify:
     needs: build
     runs-on: windows-2025
@@ -62,7 +62,7 @@ jobs:
         with:
           name: package
           path: package
-      - run: .github/scripts/verify-package.ps1 -Dir package -Version $env:VERSION -Sha256 $env:SHA256 -Run
+      - run: .github/scripts/verify-package.ps1 -Dir package -Version $env:VERSION -Sha256 $env:SHA256 -Run -Install
         env:
           VERSION: ${{ needs.build.outputs.version }}
           SHA256: ${{ needs.build.outputs.sha256 }}

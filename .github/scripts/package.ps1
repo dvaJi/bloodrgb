@@ -1,5 +1,6 @@
-# Builds the release program and packs it: <Out>/bloodrgb-<version>-windows-x64.zip
-# and <Out>/SHA256SUMS.txt. Needs blood.exe and LLVM on PATH, and Visual Studio.
+# Builds the release program and packs it in <Out>: bloodrgb-<version>-setup.exe,
+# bloodrgb-<version>-windows-x64.zip and SHA256SUMS.txt, whose own SHA-256 is the output
+# "sha256". Needs blood.exe, LLVM and ISCC.exe (install-inno.ps1) on PATH, and Visual Studio.
 [CmdletBinding()]
 param([Parameter(Mandatory)] [string]$Out)
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,8 @@ if (Test-Path $Out) { throw "$Out already exists." }
 $stage = Join-Path $Out $name
 New-Item -ItemType Directory $stage | Out-Null
 $Out = (Resolve-Path $Out).Path
+
+if (-not (Get-Command ISCC.exe -ErrorAction Ignore)) { throw 'ISCC.exe was not found: run install-inno.ps1 and add its folder to PATH.' }
 
 Push-Location $root
 try {
@@ -35,7 +38,15 @@ $new = @($needs | Where-Object { $_ -notin $known -and $_ -notlike 'api-ms-win-*
 if ($needs -notcontains 'kernel32') { throw 'Could not read which DLLs the program needs.' }
 if ($new) { throw "The program now needs $($new -join ', '). If Windows includes it, add it to the list in package.ps1; if not, pack it." }
 
-Copy-Item "$root/README.md", "$root/PARITY.md" $stage
+Copy-Item "$root/LICENSE" $stage
+@"
+bloodrgb $version - free, local RGB lighting for Windows
+
+Close other RGB programs, then open bloodrgb.exe. It keeps running in the tray when you
+close its window; exit it from the tray icon.
+
+Help, devices and news: https://github.com/dvaJi/bloodrgb
+"@ | Set-Content "$stage/README.txt"
 $blood = Split-Path (Split-Path (Get-Command blood.exe).Source)
 $notices = [ordered]@{
     'QuickJS-ng' = "$root/vendor/quickjs/LICENSE"
@@ -51,8 +62,11 @@ $text = foreach ($part in $notices.GetEnumerator()) {
 $text | Set-Content "$stage/THIRD-PARTY-NOTICES.txt"
 
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, "$Out/$name.zip", 'Optimal', $true)
+ISCC.exe /Qp "/DStage=$stage" "/DVersion=$version" "/O$Out" "$root/installer/bloodrgb.iss"
+if ($LASTEXITCODE -ne 0) { throw "The installer could not be made ($LASTEXITCODE)." }
 Remove-Item -Recurse $stage
-$hash = (Get-FileHash "$Out/$name.zip" -Algorithm SHA256).Hash.ToLower()
-"$hash  $name.zip" | Set-Content "$Out/SHA256SUMS.txt"
-Write-Output "$name.zip $hash"
+$sums = foreach ($file in "bloodrgb-$version-setup.exe", "$name.zip") { "$((Get-FileHash "$Out/$file" -Algorithm SHA256).Hash.ToLower())  $file" }
+$sums | Set-Content "$Out/SHA256SUMS.txt"
+$sums | Write-Output
+$hash = (Get-FileHash "$Out/SHA256SUMS.txt" -Algorithm SHA256).Hash.ToLower()
 if ($env:GITHUB_OUTPUT) { "version=$version", "sha256=$hash" | Add-Content $env:GITHUB_OUTPUT }
