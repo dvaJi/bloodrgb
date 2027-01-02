@@ -264,6 +264,17 @@ static HWND app_window(void) {
     return h;
 }
 
+// How much of the window there is to see: 0 minimized, 1 behind or beside another program's
+// window, 2 in use.
+int32_t app_window_seen(void) {
+    static HWND h = NULL;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    if (pid == GetCurrentProcessId()) return 2;
+    if (!h || !IsWindow(h)) h = app_window();
+    return h && IsIconic(h) ? 0 : 1;
+}
+
 void app_place_keep(void) {
     HWND h = app_window();
     g_place.length = sizeof g_place;

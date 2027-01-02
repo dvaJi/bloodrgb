@@ -101,3 +101,25 @@ test "in the tray playback goes on without a window until it is asked for" {
         let _ = std.sync.Mutex.into_inner(move closing)
     }
 }
+
+test "frames come thirty times a second, one at a time, and only while playing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, Qjs, Native, Hid, Capture, HtmlFx, std.sys.Clock.Live, Tray, Bus, NvBus, Sys, Providers, Fonts, Desktop, WinRtLights, Macro, OsEvents } {
+        let st = UiState {}
+        ui_set_effect_spec(mut st, "solid:#102030")
+        assert !ui_play(mut st)
+        st.running = true
+        let started = std.sys.Clock.now()
+        let frames: u64 = 0
+        while std.sys.Clock.now() - started < 500_000_000u64 {
+            if ui_play(mut st) { frames += 1u64 }
+            std.time.sleep(std.time.millis(1i64))
+        }
+        assert frames >= 8u64 && frames <= 17u64
+        assert st.tick.to_u64() == frames
+        // After a pause there is one frame, not all that were missed.
+        st.next_tick_ns = 1u64
+        assert ui_play(mut st) && !ui_play(mut st)
+        st.running = false
+        assert !ui_play(mut st)
+    }
+}
