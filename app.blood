@@ -12,6 +12,7 @@ extern service Desktop {
     fn claim(show: i32) -> i32 = "app_claim"
     fn light_text() = "app_light_text"
     fn trim() = "app_trim"
+    fn window_seen() -> i32 = "app_window_seen"
     fn place_keep() = "app_place_keep"
     fn place_kept() -> i32 = "app_place_kept"
     fn place_back() = "app_place_back"

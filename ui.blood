@@ -72,8 +72,14 @@ pub const UI_BRIGHTNESS_STEP: i32 = 10
 
 /// Target frame interval of the timed loop, in milliseconds.
 pub const UI_FRAME_MS: i64 = 33i64
+/// How often the window is drawn while playing, in use and behind other windows. Drawing
+/// costs far more than the lights, which keep to `UI_FRAME_MS`.
+const UI_DRAW_MS: u64 = 66u64
+const UI_DRAW_BEHIND_MS: u64 = 250u64
 /// How often `ui_in_tray` looks at the tray icon when nothing else is due.
 const UI_TRAY_LOOK_MS: u64 = 50u64
+/// How long the window waits for input when nothing plays.
+const UI_IDLE_MS: u64 = 60_000u64
 
 /// Tick after which the animation starts over, keeping `effect_color` far from u32
 /// overflow. A multiple of the 360-degree hue and 62-tick breathing periods.
@@ -359,6 +365,8 @@ pub struct UiState {
     pub sensors: Option<SysReport> = .None
     /// bloodrgb runs in the tray, without a window.
     pub hidden: bool = false
+    /// When the next frame is due while playing, see `ui_play`.
+    pub next_tick_ns: u64 = 0
     /// The new window is not shown yet, because it still has to go where the last one was.
     pub settling: bool = false
     /// The tray icon exists, so hiding the window is safe.
@@ -2219,17 +2227,12 @@ pub fn ui_apply(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> bo
                 return false
             }
             s.running = !s.running
-            if s.running {
-                cmds.after(std.time.millis(UI_FRAME_MS), .Tick)
-                true
-            } else {
-                false
-            }
+            s.next_tick_ns = 0u64
+            s.running
         }
         .Tick => {
             if s.running {
                 s.tick = if s.tick >= UI_TICK_WRAP { 0u32 } else { s.tick + 1u32 }
-                cmds.after(std.time.millis(UI_FRAME_MS), .Tick)
                 true
             } else {
                 false
@@ -3225,7 +3228,8 @@ priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
         ui_macro_arm(mut s, mut cmds)
         return
     }
-    if msg is .Tick { ui_frame_time(mut s) }
+    let frame = msg is .Tick
+    if frame { ui_frame_time(mut s) }
     let refresh_click = msg is .Refresh
     let toggle = msg is .ToggleRun
     let sense = ui_sense_on(msg)
@@ -3246,7 +3250,8 @@ priv fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
         s.frame_at_ns = 0u64
     }
     if s.page is .Lcd { ui_lcd_preview(mut s) }
-    ui_macro_arm(mut s, mut cmds)
+    // `ui_play` drops what a frame asks for.
+    if !frame { ui_macro_arm(mut s, mut cmds) }
     if s.hidden && !was_hidden && !s.settings.tray_hint_done {
         let _ = tray_hint("bloodrgb is still running", "Click the tray icon to open it again, or right-click it to exit.")
         s.settings.tray_hint_done = true
@@ -3421,6 +3426,28 @@ pub fn ui_main(plugin_dirs: Vec<str>, background: bool) -> u8
     code
 }
 
+/// Plays the next frame when it is due: true when it did. The lights keep their own time
+/// this way, and the window does not have to be drawn for each frame.
+pub fn ui_play(mut s: UiState) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Qjs, Native, Hid, Capture, HtmlFx, std.sys.Clock, Bus, NvBus, Sys, Providers, Tray, Desktop, WinRtLights, Macro, OsEvents } {
+    if !s.running { return false }
+    let now = std.sys.Clock.now()
+    if now < s.next_tick_ns { return false }
+    // Late frames are not made up for.
+    let step = UI_FRAME_MS.to_u64() * 1_000_000u64
+    s.next_tick_ns = if s.next_tick_ns + step > now { s.next_tick_ns + step } else { now + step }
+    let none = ui.Cmds.new<UiMsg>()
+    ui_on(mut s, .Tick, mut none)
+    true
+}
+
+/// Milliseconds until `at_ns`, at least 1 and at most `most`.
+fn ui_wait_ms(at_ns: u64, now_ns: u64, most: u64) -> u64 {
+    if at_ns <= now_ns { return 1u64 }
+    let ms = (at_ns - now_ns + 999_999u64) / 1_000_000u64
+    if ms > most { most } else { ms }
+}
+
 /// How `ui_shown` ended.
 enum UiShown { Quit, Tray, Failed }
 
@@ -3463,7 +3490,7 @@ pub fn ui_in_tray(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers:
     let cmds = ui.Cmds.new<UiMsg>()
     let later: Vec<UiLater> = []
     state.macro_armed = false
-    if resume { cmds.send(.ToggleRun) } else if state.running { cmds.send(.Tick) }
+    if resume { cmds.send(.ToggleRun) }
     cmds.send(.MacroTick)
     while true {
         let now = std.sys.Clock.now()
@@ -3485,6 +3512,8 @@ pub fn ui_in_tray(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers:
             }
         }
         later = wait
+        let _ = ui_play(mut state)
+        if state.running && state.next_tick_ns < next_ns { next_ns = state.next_tick_ns }
         ui_exchange(mut state, post, mut sent)
         ui_exchange_drivers(mut state, drivers)
         ui_exchange_closing(mut state, closing)
@@ -3525,7 +3554,9 @@ priv fn ui_shown(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers: 
     if again { runner.wake_now() }
     state.settling = again
     state.macro_armed = false
+    let next_draw: u64 = 0u64
     while open {
+        runner.set_idle_wait_ms(if state.running { ui_wait_ms(state.next_tick_ns, std.sys.Clock.now(), UI_IDLE_MS) } else { UI_IDLE_MS })
         open = runner.next(mut state,
             |s: UiState, mut sh: ui.app.Shell<ui.app.Main, UiMsg>| {
                 sh.window_with(ui.app.MAIN, "bloodrgb", ui.app.WindowSpec {
@@ -3548,19 +3579,21 @@ priv fn ui_shown(mut state: UiState, post: std.sync.Mutex<OutputPost>, drivers: 
                 state.settling = false
             }
             splash_end()
-            let ticking = state.running
             if resume {
                 let _ = runner.send(mut state, ui.app.MAIN, .ToggleRun,
-                    |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
-            }
-            // Goes on with what played in the tray.
-            if ticking {
-                let _ = runner.send(mut state, ui.app.MAIN, .Tick,
                     |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
             }
             // Starts the macro bindings, if any.
             let _ = runner.send(mut state, ui.app.MAIN, .MacroTick,
                 |mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>| { ui_on(mut s, move msg, mut cmds) })
+        }
+        if ui_play(mut state) {
+            let now = std.sys.Clock.now()
+            let seen = Desktop.window_seen()
+            if seen > 0 && now >= next_draw {
+                next_draw = now + (if seen == 2 { UI_DRAW_MS } else { UI_DRAW_BEHIND_MS }) * 1_000_000u64 - 5_000_000u64
+                runner.invalidate(ui.app.MAIN)
+            }
         }
         ui_exchange(mut state, post, mut sent)
         ui_exchange_drivers(mut state, drivers)
