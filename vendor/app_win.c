@@ -240,10 +240,54 @@ void app_light_text(void) {
         SetEnvironmentVariableW(L"BLOOD_UI_CLEARTYPE", L"0");
 }
 
-// Gives Windows back the memory that is not in use, like the window's while it is hidden.
-// What is needed again comes back by itself.
+// Gives Windows back the memory that is not in use. What is needed again comes back by itself.
 void app_trim(void) {
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+// The window is closed while bloodrgb is in the tray. These put the next one where it was.
+static WINDOWPLACEMENT g_place;
+static int g_placed = 0, g_zoomed = 0;
+
+static BOOL CALLBACK app_is_window(HWND h, LPARAM out) {
+    DWORD pid = 0;
+    wchar_t name[32];
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId() || !GetClassNameW(h, name, 32) || wcscmp(name, L"BloodUiWindowClass")) return TRUE;
+    *(HWND *)out = h;
+    return FALSE;
+}
+
+static HWND app_window(void) {
+    HWND h = NULL;
+    EnumWindows(app_is_window, (LPARAM)&h);
+    return h;
+}
+
+void app_place_keep(void) {
+    HWND h = app_window();
+    g_place.length = sizeof g_place;
+    g_placed = h && GetWindowPlacement(h, &g_place);
+    if (g_placed) g_zoomed = IsZoomed(h) || (g_place.flags & WPF_RESTORETOMAXIMIZED);
+}
+
+// 1 when the new window should stay hidden until app_place_back has moved it.
+int32_t app_place_kept(void) { return g_placed; }
+
+void app_place_back(void) {
+    HWND h = app_window();
+    if (!h || !g_placed) return;
+    g_place.flags = 0;
+    g_place.showCmd = SW_HIDE;
+    SetWindowPlacement(h, &g_place);
+}
+
+// Once it is visible: in front, and maximized when it was.
+void app_place_show(void) {
+    HWND h = app_window();
+    if (!h) return;
+    if (g_placed && g_zoomed) ShowWindow(h, SW_MAXIMIZE);
+    SetForegroundWindow(h);
 }
 
 void app_error(const char *text) {
