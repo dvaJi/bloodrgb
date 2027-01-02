@@ -35,6 +35,20 @@ Windows may say it "protected your PC", because bloodrgb is not code signed. Cho
 You need Windows 11 (64-bit). Windows 10 should work too, but was not tried. If you would rather not install anything,
 the same page has a zip: unpack it and open `bloodrgb.exe`.
 
+## Small and fast
+
+Playing the same effect on the same PC:
+
+| | bloodrgb | SignalRGB |
+| --- | --- | --- |
+| Opens in | **about 1 second** | 5 to 8 seconds |
+| Memory, window open | **82 MB** | 447 to 526 MB |
+| Memory, in the tray | **45 MB** or less | 439 MB or more |
+| Processor, in the tray | **about 0.5%** | about 2% |
+| Size on disk | **7 MB** | 746 MB |
+
+SignalRGB also does more, and comes with plugins for many more devices. [How we measured, and all the numbers](docs/benchmark.md).
+
 ## Does it work with my lights?
 
 bloodrgb is new, and most lights were never tried with it. If yours is missing from the first two rows, it may still
@@ -94,6 +108,7 @@ do not own the hardware.
 
 - [Contributing](CONTRIBUTING.md): what a pull request needs
 - [Development](docs/development.md): building it, writing native plugins, how the code is organized
+- [Speed and memory](docs/benchmark.md): how it was measured
 - [Commands](docs/commands.md): using it from a terminal
 - [What works and what is missing](docs/parity.md), in detail
 
