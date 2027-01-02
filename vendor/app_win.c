@@ -233,6 +233,19 @@ int32_t app_claim(int32_t show) {
     return 0;
 }
 
+// Before the window opens: smooth text in gray instead of ClearType, whose copies of every
+// letter take 32 MB. BLOOD_UI_CLEARTYPE=1 brings it back.
+void app_light_text(void) {
+    if (GetEnvironmentVariableW(L"BLOOD_UI_CLEARTYPE", NULL, 0) == 0)
+        SetEnvironmentVariableW(L"BLOOD_UI_CLEARTYPE", L"0");
+}
+
+// Gives Windows back the memory that is not in use, like the window's while it is hidden.
+// What is needed again comes back by itself.
+void app_trim(void) {
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 void app_error(const char *text) {
     wchar_t w[512];
     if (text && MultiByteToWideChar(CP_UTF8, 0, text, -1, w, 512))

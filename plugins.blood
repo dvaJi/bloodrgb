@@ -140,6 +140,56 @@ fn cache_hit(cache: ScanCache, path: str, size: u64, mtime: i64) -> Option<Cache
     .None
 }
 
+/// How many plugins `warm_plugin_cache` reads at once.
+const SCAN_WORKERS: u64 = 6u64
+
+/// Reads the plugins that the scan cache at `cache_path` does not know yet, several at
+/// once, and adds them to it. `load_plugins_cached` finds them there. Mostly waiting for
+/// files, so a first start with hundreds of plugins takes a fraction of the time.
+pub fn warm_plugin_cache(dirs: Vec<str>, cache_path: str) needs { std.sys.Fs, Qjs, std.sys.Stdio, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    for d in dirs { collect_files(d, ".js", mut files) }
+    let cache = load_scan_cache(cache_path)
+    let todo: Vec<str> = []
+    for f in files {
+        let (size, mtime) = file_meta(f)
+        if cache_hit(cache, f, size, mtime) is .None { todo.push(f.clone()) }
+    }
+    if todo.len() < SCAN_WORKERS { return }
+    let found = std.sync.Mutex.new<Vec<CachedEntry>>([])
+    scope {
+        let a = fork { scan_part(todo, 0u64, found) }
+        let b = fork { scan_part(todo, 1u64, found) }
+        let c = fork { scan_part(todo, 2u64, found) }
+        let d = fork { scan_part(todo, 3u64, found) }
+        let e = fork { scan_part(todo, 4u64, found) }
+        scan_part(todo, 5u64, found)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
+    }
+    for e in std.sync.Mutex.into_inner(move found) { cache.entries.push(e.clone()) }
+    std.sys.Fs.make_dir_all(std.path.parent(cache_path) ?? "") ?? ()
+    std.sys.write_text(cache_path, std.json.encode<ScanCache>(cache)) ?? ()
+}
+
+/// Reads every `SCAN_WORKERS`th file of `todo`, starting with number `first`.
+priv fn scan_part(todo: Vec<str>, first: u64, found: std.sync.Mutex<Vec<CachedEntry>>) needs { std.sys.Fs, Qjs, std.sys.Stdio } {
+    let i = first
+    while i < todo.len() {
+        let path = todo[i].clone()
+        let (size, mtime) = file_meta(path)
+        let one: Vec<PluginEntry> = []
+        if add_js_plugin(path, mut one) {
+            let entry = CachedEntry { path, size, mtime, native: false, info: one[0].info.clone() }
+            found.with { mut all => { all.push(entry.clone()) } }
+        }
+        i += SCAN_WORKERS
+    }
+}
+
 /// Like `load_plugins_from`, but backed by a JSON scan cache at `cache_path`:
 /// files whose path, byte size and mtime match a cached entry replay the cached
 /// descriptor without loading QuickJS or the DLL (SignalRGB-style scan cache);

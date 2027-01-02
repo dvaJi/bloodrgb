@@ -10,6 +10,8 @@ extern service Desktop {
     fn autostart_set(base: std.ffi.CStr, on: i32) -> i32 = "app_autostart_set"
     fn autostart_repair(base: std.ffi.CStr) -> i32 = "app_autostart_repair"
     fn claim(show: i32) -> i32 = "app_claim"
+    fn light_text() = "app_light_text"
+    fn trim() = "app_trim"
     fn pick_start(title: std.ffi.CStr, kind: std.ffi.CStr, spec: std.ffi.CStr) -> i32 = "app_pick_start"
     fn pick_poll(mut out: [u8]) -> i32 = "app_pick_poll"
     fn error(text: std.ffi.CStr) = "app_error"

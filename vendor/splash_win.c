@@ -11,8 +11,9 @@
 #define SPLASH_W 420
 #define SPLASH_H 220
 
-static int64_t g_elapsed = 0;
-static int64_t g_duration = 0;
+static ULONGLONG g_started = 0;
+static HANDLE g_splash_thread = NULL;
+static HANDLE g_splash_stop = NULL; // set when the window is there
 
 void font_load_gdi(void); // fonts_win.c
 
@@ -86,9 +87,8 @@ static void splash_paint(HWND hwnd) {
     HGDIOBJ old_bmp = SelectObject(dc, bmp);
     splash_fill(dc, 0, 0, w, h, SPLASH_BG);
 
-    double p = g_duration > 0 ? (double)g_elapsed / (double)g_duration : 1.0;
-    if (p < 0.0) p = 0.0;
-    if (p > 1.0) p = 1.0;
+    // How long loading takes is not known, so the bar slows down and never looks finished.
+    double p = 1.0 - exp(-(double)(GetTickCount64() - g_started) / 900.0);
 
     HFONT word = CreateFontW(-52, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Anton");
@@ -135,12 +135,8 @@ static LRESULT CALLBACK splash_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
-// Shows the animated splash for duration_ms milliseconds (message-pumped), then closes it.
-// Returns 1 when shown, 0 when skipped (duration <= 0, BLOODRGB_NO_SPLASH set, or window failed).
-int32_t splash_show(int32_t duration_ms) {
-    if (duration_ms <= 0) return 0;
-    char env[8];
-    if (GetEnvironmentVariableA("BLOODRGB_NO_SPLASH", env, (DWORD)sizeof(env)) > 0) return 0;
+static DWORD WINAPI splash_thread(LPVOID param) {
+    (void)param;
     font_load_gdi();
     HINSTANCE inst = GetModuleHandleA(NULL);
     WNDCLASSEXW wc;
@@ -151,29 +147,44 @@ int32_t splash_show(int32_t duration_ms) {
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.lpszClassName = SPLASH_CLASS;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    int x = (sw - SPLASH_W) / 2;
-    int y = (sh - SPLASH_H) / 2;
+    int x = (GetSystemMetrics(SM_CXSCREEN) - SPLASH_W) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - SPLASH_H) / 2;
+    g_started = GetTickCount64();
     HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, SPLASH_CLASS, L"bloodrgb",
         WS_POPUP | WS_VISIBLE, x, y, SPLASH_W, SPLASH_H, NULL, NULL, inst, NULL);
     if (!hwnd) return 0;
-    g_duration = (int64_t)duration_ms;
-    g_elapsed = 0;
-    ULONGLONG start = GetTickCount64();
-    for (;;) {
+    do {
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        int64_t elapsed = (int64_t)(GetTickCount64() - start);
-        if (elapsed >= (int64_t)duration_ms) break;
-        g_elapsed = elapsed;
         InvalidateRect(hwnd, NULL, FALSE);
         UpdateWindow(hwnd);
-        Sleep(16);
-    }
+    } while (WaitForSingleObject(g_splash_stop, 16) == WAIT_TIMEOUT);
     DestroyWindow(hwnd);
-    return 1;
+    return 0;
+}
+
+// Shows the splash from a thread of its own until splash_end. Returns 1 when it started.
+int32_t splash_begin(void) {
+    if (g_splash_thread) return 1;
+    g_splash_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_splash_stop) return 0;
+    g_splash_thread = CreateThread(NULL, 0, splash_thread, NULL, 0, NULL);
+    if (g_splash_thread) return 1;
+    CloseHandle(g_splash_stop);
+    g_splash_stop = NULL;
+    return 0;
+}
+
+// Takes the splash away; does nothing when it is not shown.
+void splash_end(void) {
+    if (!g_splash_thread) return;
+    SetEvent(g_splash_stop);
+    WaitForSingleObject(g_splash_thread, 2000);
+    CloseHandle(g_splash_thread);
+    g_splash_thread = NULL;
+    CloseHandle(g_splash_stop);
+    g_splash_stop = NULL;
 }

@@ -134,7 +134,7 @@ test "read clamp bounds text without splitting utf8" {
 
 test "app state json reports version effect and counts" {
     let j = app_state_json(APP_VERSION, "wave", 2u64, 3u64)
-    assert j.contains("\"version\":\"0.1.0\"")
+    assert j.contains("\"version\":\"0.1.1\"")
     assert j.contains("\"effect\":\"wave\"")
     assert j.contains("\"device_count\":2")
     assert j.contains("\"plugin_count\":3")
@@ -225,7 +225,7 @@ test "mcp exchange serves initialize tools/list sensors presets and held GET sse
         let .Some(call_first) = call_content.at(0) else { assert false; return }
         let .Some(call_text_node) = call_first.get("text") else { assert false; return }
         let .Some(app_json) = call_text_node.as_str() else { assert false; return }
-        assert app_json.contains("\"version\":\"0.1.0\"")
+        assert app_json.contains("\"version\":\"0.1.1\"")
         assert app_json.contains("\"effect\":\"rainbow\"")
         assert app_json.contains("\"device_count\":")
         assert app_json.contains("\"plugin_count\":0")

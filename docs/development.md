@@ -95,7 +95,7 @@ Blood cdylib teardown); the OS unloads them at exit.
 | `os_events.blood` | OS probes (`OsEvents`): WASAPI `audio_playing` + 1 s `AudioDebounce`, wall/unbiased clocks + `PowerTracker` resume-jump, `fire_audio_event`/`fire_resume_event`; real hooks (`hooks_start/running/stop`, `os_hook_event`, `hook_test_post`, `fire_os_hook_event`) |
 | `html_effect.blood` | HTML effect format: `parse_html_effect`, props JSON, `HtmlFx` host (`html_effect_open/frame/set_prop/error`; canvas-2D depth: gradients, GDI+ text, paths/stroke, drawImage, getImageData), `run_js_html` |
 | `fonts.blood` | `Fonts` service wrapper: OpenMono and Anton, compiled into the program and written to `%LOCALAPPDATA%\bloodrgb\fonts` at start for the UI host (`font_file`) |
-| `splash.blood` | `Splash` service wrapper: animated Win32 GDI splash before the main window (`splash_show`, `splash_enabled`) |
+| `splash.blood` | `Splash` service wrapper: animated Win32 GDI splash on its own thread until the window is drawn (`splash_begin`, `splash_end`, `splash_enabled`) |
 | `dynamic_lighting.blood` | Windows Dynamic Lighting LampArray backend (`WinRtLights`, `LampDevice`, `wdl_devices/set_colors/set_color/enabled/set_enabled/set_canvas`) |
 | `services_net.blood` | Network service plugins: `ServiceController`, `discover_service_controllers`, `discover_network_mdns`, `run_network_plugin` (WLED/WLC over UDP) |
 | `signalrgb.blood` | Brings a SignalRGB setup over: `signal_home`, `signal_setup` (registry), `signal_effects`, `signal_copy` / `signal_keep_effects` (own copies), `signal_forget` |

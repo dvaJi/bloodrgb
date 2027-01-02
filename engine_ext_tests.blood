@@ -353,6 +353,34 @@ export function Render() { device.write([0, 0, 0], 3); }
     }
 }
 
+test "warm_plugin_cache reads many new plugins at once and load_plugins_cached replays them in order" {
+    provide { std.sys.SystemFs, Qjs, Native, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let base = std.path.resolve("testdata") ?? ""
+        let t = std.test.TempDir.new_in(base, "warm_cache")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cache_path = std.test.TempDir.join(t, "plugins.cache.json")?
+        for i in 10u64..27u64 {
+            let src = "export function Name() { return \"Device ${i}\"; }\nexport function VendorId() { return 0x1234; }\nexport function ProductId() { return [0x5678]; }\nexport function Size() { return [2, 2]; }\n"
+            std.sys.write_text(std.test.TempDir.join(t, "p${i}.js")?, src)?
+        }
+        std.sys.write_text(std.test.TempDir.join(t, "broken.js")?, "export function (")?
+        let dirs: Vec<str> = [std.test.TempDir.path(t).clone()]
+        let plain: Vec<PluginEntry> = []
+        load_plugins_from(dirs, mut plain)
+        assert plain.len() == 17u64
+        warm_plugin_cache(dirs, cache_path)
+        let cache = std.json.decode<ScanCache>(std.sys.Fs.read_text(cache_path)?)?
+        assert cache.entries.len() == 17u64
+        let got: Vec<PluginEntry> = []
+        load_plugins_cached(dirs, cache_path, mut got)
+        assert got.len() == 17u64
+        for i in 0u64..17u64 {
+            assert got[i].path == plain[i].path
+            assert got[i].info.name == plain[i].info.name
+        }
+    }
+}
+
 test "load_plugins_cached rescans a changed plugin file (size change misses the cache)" {
     provide { std.sys.SystemFs, Qjs, Native, std.sys.Stdio.Capture } {
         let base = std.path.resolve("testdata") ?? ""
